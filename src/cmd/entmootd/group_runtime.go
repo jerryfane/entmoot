@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	multiaddr "github.com/multiformats/go-multiaddr"
 
 	"entmoot/pkg/entmoot"
@@ -1393,13 +1395,13 @@ func (r *groupRuntime) catchUp(ctx context.Context, session *groupSession) {
 	// publish themselves, so collect signed records from every keeper first and
 	// rebuild the set: a member whose address just arrived is synced in this
 	// same pass.
-	r.exchangePeerRecords(ctx, session, keepers)
+	r.exchangePeerRecords(ctx, session, r.servingProtocol(keepers, libp2ptransport.PeerRecordProtocol))
 	keepers, err = r.keepersFor(session)
 	if err != nil {
 		r.logger.Warn("libp2p history catch-up: load peers", slog.String("group_id", session.groupID.String()), slog.String("err", err.Error()))
 		return
 	}
-	if len(keepers) == 0 {
+	if len(r.servingProtocol(keepers, libp2ptransport.HistoryProtocol)) == 0 {
 		return
 	}
 	var summary libp2ptransport.SyncSummary
@@ -1407,7 +1409,13 @@ func (r *groupRuntime) catchUp(ctx context.Context, session *groupSession) {
 	policyMessages := &policyMessageStore{MessageStore: r.notify, group: session.group, policies: r.policyStore}
 retry:
 	for attempt := 0; attempt < 30; attempt++ {
-		progress := libp2ptransport.SyncFromKeepers(ctx, r.host, session.groupID, keepers, policyMessages, func(message entmoot.Message, proof *merkle.Proof) error {
+		// Filter on every attempt: identify can finish for a just-connected
+		// peer while this loop waits.
+		serving := r.servingProtocol(keepers, libp2ptransport.HistoryProtocol)
+		if len(serving) == 0 {
+			break
+		}
+		progress := libp2ptransport.SyncFromKeepers(ctx, r.host, session.groupID, serving, policyMessages, func(message entmoot.Message, proof *merkle.Proof) error {
 			if err := libp2ptransport.VerifyHistoricalMessageWithProof(session.group, message, time.Now(), proof); err != nil {
 				return err
 			}
@@ -1499,6 +1507,25 @@ func (r *groupRuntime) keepersFor(session *groupSession) ([]peer.AddrInfo, error
 	}
 	sort.Slice(keepers, func(i, j int) bool { return keepers[i].ID.String() < keepers[j].ID.String() })
 	return keepers, nil
+}
+
+// servingProtocol drops connected peers whose identify shows they do not serve
+// proto. Browser members connect and identify without serving history or peer
+// records, so dialling them only earns a multistream "na", once a second for
+// the whole retry loop (#257). A peer not yet identified stays eligible, and so
+// does a disconnected one: identify runs again on its next connection.
+func (r *groupRuntime) servingProtocol(peers []peer.AddrInfo, proto protocol.ID) []peer.AddrInfo {
+	serving := make([]peer.AddrInfo, 0, len(peers))
+	for _, candidate := range peers {
+		if r.host.Network().Connectedness(candidate.ID) == network.Connected {
+			known, err := r.host.Peerstore().GetProtocols(candidate.ID)
+			if err == nil && len(known) > 0 && !slices.Contains(known, proto) {
+				continue
+			}
+		}
+		serving = append(serving, candidate)
+	}
+	return serving
 }
 
 // exchangePeerRecords pulls the signed peer records each reachable member holds
