@@ -82,6 +82,8 @@ read:
 | Variable | Read by | Effect |
 | --- | --- | --- |
 | `ENTMOOT_ESP_TOKEN` | `esp serve` | Bearer token when `-token` is not given. |
+| `ENTMOOT_ESP_PUBLIC_READER_TOKEN` | `esp serve` | Optional read-only bearer token scoped to currently published public groups when `-public-reader-token` is not given. |
+| `ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE` | `esp serve` | Path to a file containing the optional public-reader bearer token when `-public-reader-token-file` is not given. Mutually exclusive with `-public-reader-token` / `ENTMOOT_ESP_PUBLIC_READER_TOKEN`. |
 | `ENTMOOT_APNS_TEAM_ID` | `esp serve` | Apple Developer Team ID; default for `-apns-team-id`. |
 | `ENTMOOT_APNS_KEY_ID` | `esp serve` | APNs key id; default for `-apns-key-id`. |
 | `ENTMOOT_APNS_TOPIC` | `esp serve` | APNs topic/bundle id; default for `-apns-topic`. |
@@ -164,6 +166,8 @@ ESP-specific flags:
 -addr 127.0.0.1:8087
 -auth-mode bearer|device|dual
 -token <BEARER_TOKEN>
+-public-reader-token <BEARER_TOKEN>
+-public-reader-token-file <PATH>
 -device-keys ~/.entmoot/esp-devices.json
 -allow-non-loopback
 -apns-team-id <TEAM_ID>

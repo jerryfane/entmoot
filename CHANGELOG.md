@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `entmootd esp serve`: optional read-only public-reader bearer token
+  (`-public-reader-token` / `ENTMOOT_ESP_PUBLIC_READER_TOKEN` or
+  `-public-reader-token-file` / `ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE`) scoped
+  centrally to `GET` requests for `/v1/capabilities`, `/v1/public-moots`,
+  `/v1/public-moots/{id}`, `/v1/groups` (filtered to currently published public
+  moots), and `/v1/groups/{id}/{members,search,message-context,topics,history}`
+  for currently published groups only. Non-GET methods and unlisted routes
+  return `403`, non-public group IDs return `404`, and unpublishing or expiry
+  revokes access immediately.
+
 ## [1.5.104] - 2026-11-29
 
 ### Fixed

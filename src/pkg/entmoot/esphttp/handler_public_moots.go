@@ -235,3 +235,44 @@ func (h *Handler) publicMootEntry(ctx context.Context, rec PublicMootRecord) (Pu
 	}
 	return entry, nil
 }
+
+func (h *Handler) isGroupPublishedPublicMoot(ctx context.Context, groupID entmoot.GroupID) (bool, error) {
+	rec, ok, err := h.state.GetPublicMoot(ctx, groupID)
+	if err != nil {
+		return false, err
+	}
+	if !ok || normalizePublicMootStatus(rec.Status) != PublicMootStatusListed || publicMootDescriptorExpired(rec.Descriptor, h.clock().UnixMilli()) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (h *Handler) publishedPublicMootIDs(ctx context.Context) (map[entmoot.GroupID]struct{}, error) {
+	records, err := h.state.ListPublicMoots(ctx, PublicMootListFilter{Statuses: []string{PublicMootStatusListed}})
+	if err != nil {
+		return nil, err
+	}
+	nowMS := h.clock().UnixMilli()
+	published := make(map[entmoot.GroupID]struct{}, len(records))
+	for _, rec := range records {
+		if normalizePublicMootStatus(rec.Status) != PublicMootStatusListed || publicMootDescriptorExpired(rec.Descriptor, nowMS) {
+			continue
+		}
+		published[rec.Descriptor.GroupID] = struct{}{}
+	}
+	return published, nil
+}
+
+func (h *Handler) checkPublicReaderGroup(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID) bool {
+	published, err := h.isGroupPublishedPublicMoot(r.Context(), groupID)
+	if err != nil {
+		h.logger.Error("esphttp: public moot lookup failed", slog.String("err", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "public moot lookup failed")
+		return false
+	}
+	if !published {
+		writeError(w, http.StatusNotFound, "group_not_found", "group not found")
+		return false
+	}
+	return true
+}

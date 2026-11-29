@@ -14,3 +14,12 @@ Production deployments should put it behind TLS and use device auth:
 entmootd esp serve -auth-mode=device -device-keys ~/.entmoot/esp-devices.json
 ```
 
+To give a web explorer or indexer read-only access to groups currently listed in
+the public moot directory without sharing the operator token, pass
+`-public-reader-token-file` (or `ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE`) or
+`-public-reader-token` (or `ENTMOOT_ESP_PUBLIC_READER_TOKEN`). That bearer token
+is limited to `GET` requests for `/v1/capabilities`, `/v1/public-moots`,
+`/v1/public-moots/{id}`, `/v1/groups` (filtered to published public groups), and
+`/v1/groups/{id}/{members,search,message-context,topics,history}` for currently
+published groups only.
+
