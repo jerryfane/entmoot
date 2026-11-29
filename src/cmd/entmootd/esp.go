@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"flag"
 	"fmt"
@@ -51,17 +52,19 @@ func cmdESP(gf *globalFlags, args []string) int {
 }
 
 type espServeConfig struct {
-	addr             string
-	token            string
-	authMode         string
-	deviceKeysPath   string
-	allowNonLoopback bool
-	apnsTeamID       string
-	apnsKeyID        string
-	apnsTopic        string
-	apnsKeyPath      string
-	apnsSandbox      bool
-	bonjourName      string
+	addr                  string
+	token                 string
+	publicReaderToken     string
+	publicReaderTokenFile string
+	authMode              string
+	deviceKeysPath        string
+	allowNonLoopback      bool
+	apnsTeamID            string
+	apnsKeyID             string
+	apnsTopic             string
+	apnsKeyPath           string
+	apnsSandbox           bool
+	bonjourName           string
 	// allowMemberConnect enables POST /v1/devices/connect, letting a current
 	// group member enroll its own device without operator approval.
 	allowMemberConnect bool
@@ -72,7 +75,8 @@ func cmdESPServe(gf *globalFlags, args []string) int {
 	if !ok {
 		return code
 	}
-	if err := validateESPServeConfig(cfg); err != nil {
+	cfg, err := prepareESPServeConfig(cfg)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "esp serve: %v\n", err)
 		return exitInvalidArgument
 	}
@@ -85,6 +89,8 @@ func parseESPServeConfig(args []string) (espServeConfig, int, bool) {
 	fs.StringVar(&cfg.addr, "addr", "127.0.0.1:8087", "HTTP listen address")
 	fs.StringVar(&cfg.authMode, "auth-mode", string(esphttp.AuthModeBearer), "auth mode: bearer, device, or dual")
 	fs.StringVar(&cfg.token, "token", "", "bearer token (defaults to ENTMOOT_ESP_TOKEN)")
+	fs.StringVar(&cfg.publicReaderToken, "public-reader-token", "", "read-only bearer token scoped to published public groups (defaults to ENTMOOT_ESP_PUBLIC_READER_TOKEN)")
+	fs.StringVar(&cfg.publicReaderTokenFile, "public-reader-token-file", "", "path to file containing the public-reader bearer token (defaults to ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE)")
 	fs.StringVar(&cfg.deviceKeysPath, "device-keys", "", "ESP device registry JSON path (default: <data>/esp-devices.json)")
 	fs.BoolVar(&cfg.allowNonLoopback, "allow-non-loopback", false, "allow binding to a non-loopback interface")
 	fs.StringVar(&cfg.apnsTeamID, "apns-team-id", "", "Apple Developer Team ID (defaults to ENTMOOT_APNS_TEAM_ID)")
@@ -102,6 +108,12 @@ func parseESPServeConfig(args []string) (espServeConfig, int, bool) {
 	}
 	if cfg.token == "" {
 		cfg.token = os.Getenv("ENTMOOT_ESP_TOKEN")
+	}
+	if cfg.publicReaderToken == "" {
+		cfg.publicReaderToken = os.Getenv("ENTMOOT_ESP_PUBLIC_READER_TOKEN")
+	}
+	if cfg.publicReaderTokenFile == "" {
+		cfg.publicReaderTokenFile = os.Getenv("ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE")
 	}
 	if cfg.apnsTeamID == "" {
 		cfg.apnsTeamID = os.Getenv("ENTMOOT_APNS_TEAM_ID")
@@ -122,30 +134,46 @@ func parseESPServeConfig(args []string) (espServeConfig, int, bool) {
 }
 
 func validateESPServeConfig(cfg espServeConfig) error {
+	_, err := prepareESPServeConfig(cfg)
+	return err
+}
+
+func prepareESPServeConfig(cfg espServeConfig) (espServeConfig, error) {
 	mode := esphttp.AuthMode(cfg.authMode)
 	switch mode {
 	case esphttp.AuthModeBearer, esphttp.AuthModeDevice, esphttp.AuthModeDual:
 	default:
-		return fmt.Errorf("unknown -auth-mode %q", cfg.authMode)
+		return espServeConfig{}, fmt.Errorf("unknown -auth-mode %q", cfg.authMode)
 	}
 	if (mode == esphttp.AuthModeBearer || mode == esphttp.AuthModeDual) && cfg.token == "" {
-		return errors.New("-token or ENTMOOT_ESP_TOKEN is required")
+		return espServeConfig{}, errors.New("-token or ENTMOOT_ESP_TOKEN is required")
 	}
+	publicReaderToken, err := resolvePublicReaderToken(cfg)
+	if err != nil {
+		return espServeConfig{}, err
+	}
+	if (mode == esphttp.AuthModeBearer || mode == esphttp.AuthModeDual) && publicReaderToken != "" &&
+		(subtle.ConstantTimeCompare([]byte(publicReaderToken), []byte(cfg.token)) == 1 ||
+			subtle.ConstantTimeCompare([]byte(publicReaderToken), []byte(strings.TrimSpace(cfg.token))) == 1) {
+		return espServeConfig{}, errors.New("public reader token must not match operator token")
+	}
+	cfg.publicReaderToken = publicReaderToken
+	cfg.publicReaderTokenFile = ""
 	if cfg.allowMemberConnect && mode != esphttp.AuthModeDevice && mode != esphttp.AuthModeDual {
-		return errors.New("-allow-member-connect requires -auth-mode device or dual")
+		return espServeConfig{}, errors.New("-allow-member-connect requires -auth-mode device or dual")
 	}
 	if !cfg.allowNonLoopback && !addrIsLoopback(cfg.addr) {
-		return fmt.Errorf("-addr %s is not loopback; pass -allow-non-loopback only behind TLS/auth infrastructure", cfg.addr)
+		return espServeConfig{}, fmt.Errorf("-addr %s is not loopback; pass -allow-non-loopback only behind TLS/auth infrastructure", cfg.addr)
 	}
 	if strings.TrimSpace(cfg.bonjourName) != "" {
 		if _, err := espServePort(cfg.addr); err != nil {
-			return fmt.Errorf("-bonjour-name requires a TCP port in -addr: %w", err)
+			return espServeConfig{}, fmt.Errorf("-bonjour-name requires a TCP port in -addr: %w", err)
 		}
 	}
 	if err := validateAPNsConfig(cfg); err != nil {
-		return err
+		return espServeConfig{}, err
 	}
-	return nil
+	return cfg, nil
 }
 
 func validateAPNsConfig(cfg espServeConfig) error {
@@ -159,6 +187,28 @@ func validateAPNsConfig(cfg espServeConfig) error {
 		return errors.New("APNs config requires all of -apns-team-id, -apns-key-id, -apns-topic, and -apns-key")
 	}
 	return nil
+}
+
+func resolvePublicReaderToken(cfg espServeConfig) (string, error) {
+	if strings.TrimSpace(cfg.publicReaderToken) != "" && strings.TrimSpace(cfg.publicReaderTokenFile) != "" {
+		return "", errors.New("cannot set both -public-reader-token and -public-reader-token-file")
+	}
+	if path := strings.TrimSpace(cfg.publicReaderTokenFile); path != "" {
+		expanded, err := expandHome(path)
+		if err != nil {
+			return "", fmt.Errorf("public reader token file path: %w", err)
+		}
+		raw, err := os.ReadFile(expanded)
+		if err != nil {
+			return "", fmt.Errorf("read public reader token file: %w", err)
+		}
+		token := strings.TrimSpace(string(raw))
+		if token == "" {
+			return "", errors.New("public reader token file is empty")
+		}
+		return token, nil
+	}
+	return strings.TrimSpace(cfg.publicReaderToken), nil
 }
 
 func runESPServe(gf *globalFlags, cfg espServeConfig) int {
@@ -221,11 +271,12 @@ func runESPServe(gf *globalFlags, cfg espServeConfig) int {
 	}
 
 	handler, err := esphttp.NewHandler(esphttp.Config{
-		Token:     cfg.token,
-		AuthMode:  esphttp.AuthMode(cfg.authMode),
-		Devices:   devices,
-		Service:   resources.service,
-		Publisher: controlSocketSignedPublisher{socketPath: controlSocketPath(gf.data), timeout: 30 * time.Second},
+		Token:             cfg.token,
+		PublicReaderToken: cfg.publicReaderToken,
+		AuthMode:          esphttp.AuthMode(cfg.authMode),
+		Devices:           devices,
+		Service:           resources.service,
+		Publisher:         controlSocketSignedPublisher{socketPath: controlSocketPath(gf.data), timeout: 30 * time.Second},
 		Operations: espOperationExecutor{
 			dataDir:       gf.data,
 			identity:      setupRes.identity,

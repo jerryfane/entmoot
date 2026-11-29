@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -132,6 +133,142 @@ func TestAddrIsLoopback(t *testing.T) {
 		if addrIsLoopback(addr) {
 			t.Fatalf("addrIsLoopback(%q) = true, want false", addr)
 		}
+	}
+}
+
+func TestESPServeConfigPublicReaderTokenFlagsAndEnv(t *testing.T) {
+	t.Setenv("ENTMOOT_ESP_TOKEN", "op-secret")
+	t.Setenv("ENTMOOT_ESP_PUBLIC_READER_TOKEN", "")
+	t.Setenv("ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE", "")
+
+	// Absent: feature off.
+	cfg, code, ok := parseESPServeConfig(nil)
+	if !ok || code != exitOK {
+		t.Fatalf("parseESPServeConfig ok/code = %v/%d, want true/%d", ok, code, exitOK)
+	}
+	if err := validateESPServeConfig(cfg); err != nil {
+		t.Fatalf("validateESPServeConfig: %v", err)
+	}
+	tok, err := resolvePublicReaderToken(cfg)
+	if err != nil || tok != "" {
+		t.Fatalf("resolvePublicReaderToken unconfigured = (%q, %v), want (\"\", nil)", tok, err)
+	}
+
+	// Env var token.
+	t.Setenv("ENTMOOT_ESP_PUBLIC_READER_TOKEN", "env-public-secret")
+	cfg, _, ok = parseESPServeConfig(nil)
+	if !ok {
+		t.Fatal("parseESPServeConfig failed with env public reader token")
+	}
+	if err := validateESPServeConfig(cfg); err != nil {
+		t.Fatalf("validateESPServeConfig env: %v", err)
+	}
+	tok, err = resolvePublicReaderToken(cfg)
+	if err != nil || tok != "env-public-secret" {
+		t.Fatalf("resolvePublicReaderToken env = (%q, %v), want (env-public-secret, nil)", tok, err)
+	}
+
+	// File flag trims trailing newline.
+	t.Setenv("ENTMOOT_ESP_PUBLIC_READER_TOKEN", "")
+	tokFile := filepath.Join(t.TempDir(), "public-reader.token")
+	if err := os.WriteFile(tokFile, []byte("  file-public-secret\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	cfg, _, ok = parseESPServeConfig([]string{"-public-reader-token-file", tokFile})
+	if !ok {
+		t.Fatal("parseESPServeConfig failed with token file flag")
+	}
+	if err := validateESPServeConfig(cfg); err != nil {
+		t.Fatalf("validateESPServeConfig file: %v", err)
+	}
+	tok, err = resolvePublicReaderToken(cfg)
+	if err != nil || tok != "file-public-secret" {
+		t.Fatalf("resolvePublicReaderToken file = (%q, %v), want (file-public-secret, nil)", tok, err)
+	}
+
+	// Env var for token file.
+	t.Setenv("ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE", tokFile)
+	cfg, _, ok = parseESPServeConfig(nil)
+	if !ok {
+		t.Fatal("parseESPServeConfig failed with env token file")
+	}
+	tok, err = resolvePublicReaderToken(cfg)
+	if err != nil || tok != "file-public-secret" {
+		t.Fatalf("resolvePublicReaderToken env file = (%q, %v), want (file-public-secret, nil)", tok, err)
+	}
+
+	// Both set -> error.
+	cfg, _, ok = parseESPServeConfig([]string{"-public-reader-token", "inline", "-public-reader-token-file", tokFile})
+	if !ok {
+		t.Fatal("parseESPServeConfig failed with both flags")
+	}
+	if err := validateESPServeConfig(cfg); err == nil {
+		t.Fatal("validateESPServeConfig succeeded with both -public-reader-token and -public-reader-token-file")
+	}
+
+	// Empty file -> error during config validation (before daemon resources open).
+	t.Setenv("ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE", "")
+	emptyFile := filepath.Join(t.TempDir(), "empty.token")
+	if err := os.WriteFile(emptyFile, []byte(" \n "), 0o600); err != nil {
+		t.Fatalf("WriteFile empty: %v", err)
+	}
+	cfg, _, ok = parseESPServeConfig([]string{"-public-reader-token-file", emptyFile})
+	if !ok {
+		t.Fatal("parseESPServeConfig failed with empty file")
+	}
+	if err := validateESPServeConfig(cfg); err == nil {
+		t.Fatal("validateESPServeConfig succeeded for empty token file")
+	}
+
+	// Missing file -> error during config validation.
+	cfg, _, ok = parseESPServeConfig([]string{"-public-reader-token-file", filepath.Join(t.TempDir(), "missing.token")})
+	if !ok {
+		t.Fatal("parseESPServeConfig failed with missing file")
+	}
+	if err := validateESPServeConfig(cfg); err == nil {
+		t.Fatal("validateESPServeConfig succeeded for missing token file")
+	}
+
+	// prepareESPServeConfig resolves file once and clears file path.
+	cfg, _, ok = parseESPServeConfig([]string{"-public-reader-token-file", tokFile})
+	if !ok {
+		t.Fatal("parseESPServeConfig failed for prepare check")
+	}
+	prepared, err := prepareESPServeConfig(cfg)
+	if err != nil {
+		t.Fatalf("prepareESPServeConfig: %v", err)
+	}
+	if prepared.publicReaderToken != "file-public-secret" || prepared.publicReaderTokenFile != "" {
+		t.Fatalf("prepareESPServeConfig = (token=%q, file=%q), want (file-public-secret, \"\")", prepared.publicReaderToken, prepared.publicReaderTokenFile)
+	}
+
+	// Public reader token equal to operator token -> rejected in bearer and dual modes (inline and file).
+	sameFile := filepath.Join(t.TempDir(), "same.token")
+	if err := os.WriteFile(sameFile, []byte("op-secret\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile same: %v", err)
+	}
+	for _, args := range [][]string{
+		{"-auth-mode", "bearer", "-public-reader-token", "op-secret"},
+		{"-auth-mode", "dual", "-public-reader-token", "op-secret"},
+		{"-auth-mode", "bearer", "-public-reader-token-file", sameFile},
+		{"-auth-mode", "dual", "-public-reader-token-file", sameFile},
+	} {
+		cfg, _, ok = parseESPServeConfig(args)
+		if !ok {
+			t.Fatalf("parseESPServeConfig(%v) failed", args)
+		}
+		if err := validateESPServeConfig(cfg); err == nil {
+			t.Fatalf("validateESPServeConfig(%v) succeeded with overlapping operator/public-reader token", args)
+		}
+	}
+
+	// Device mode does not use operator bearer token; public reader token allowed.
+	cfg, _, ok = parseESPServeConfig([]string{"-auth-mode", "device", "-public-reader-token", "op-secret"})
+	if !ok {
+		t.Fatal("parseESPServeConfig failed for device mode")
+	}
+	if err := validateESPServeConfig(cfg); err != nil {
+		t.Fatalf("validateESPServeConfig(device) failed: %v", err)
 	}
 }
 

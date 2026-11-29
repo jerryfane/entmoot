@@ -70,9 +70,11 @@ const (
 )
 
 // MemberRoster answers from the authoritative roster whether a member is in
-// a group right now. Removed and banned members are not active.
+// a group right now, and identifies the group's founder. Removed and banned
+// members are not active.
 type MemberRoster interface {
 	ActiveMember(ctx context.Context, groupID entmoot.GroupID, memberID entmoot.MemberID) (entmoot.NodeInfo, bool, error)
+	GroupFounder(ctx context.Context, groupID entmoot.GroupID) (entmoot.NodeInfo, bool, error)
 }
 
 // MemberConnectConfig enables member self-enrollment.
@@ -200,6 +202,22 @@ func (m *MembershipRoster) ActiveMember(_ context.Context, groupID entmoot.Group
 	}
 	info, ok := group.MemberInfoByID(memberID)
 	return info, ok, nil
+}
+
+// GroupFounder implements MemberRoster. It returns (zero, false, nil) when the
+// group is not locally served.
+func (m *MembershipRoster) GroupFounder(_ context.Context, groupID entmoot.GroupID) (entmoot.NodeInfo, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !membership.Exists(m.Root, groupID) {
+		return entmoot.NodeInfo{}, false, nil
+	}
+	group, err := membership.Open(m.Root, groupID)
+	if err != nil {
+		return entmoot.NodeInfo{}, false, err
+	}
+	defer group.Close()
+	return group.Founder(), true, nil
 }
 
 func (h *Handler) handleMemberConnect(w http.ResponseWriter, r *http.Request) {
