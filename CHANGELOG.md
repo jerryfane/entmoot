@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.104] - 2026-11-29
+
 ### Fixed
 
 - History catch-up no longer asks browser members for history or peer records.
