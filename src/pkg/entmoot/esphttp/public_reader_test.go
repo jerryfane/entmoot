@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -19,16 +20,56 @@ import (
 	"entmoot/pkg/entmoot/store/storetest"
 )
 
+type fakePublicReaderRoster struct {
+	founders      map[entmoot.GroupID]entmoot.NodeInfo
+	founderErr    map[entmoot.GroupID]error
+	founderCalls  map[entmoot.GroupID]int
+}
+
+func (r *fakePublicReaderRoster) ActiveMember(context.Context, entmoot.GroupID, entmoot.MemberID) (entmoot.NodeInfo, bool, error) {
+	return entmoot.NodeInfo{}, false, nil
+}
+
+func (r *fakePublicReaderRoster) GroupFounder(_ context.Context, groupID entmoot.GroupID) (entmoot.NodeInfo, bool, error) {
+	if r.founderCalls != nil {
+		r.founderCalls[groupID]++
+	}
+	if err, ok := r.founderErr[groupID]; ok {
+		return entmoot.NodeInfo{}, false, err
+	}
+	info, ok := r.founders[groupID]
+	return info, ok, nil
+}
+
+func nodeInfoForIdentity(t *testing.T, id *keystore.Identity) entmoot.NodeInfo {
+	t.Helper()
+	memberID, err := entmoot.MemberIDFromPublicKey(id.PublicKey)
+	if err != nil {
+		t.Fatalf("MemberIDFromPublicKey: %v", err)
+	}
+	peerID, err := entmoot.PeerIDFromPublicKey(id.PublicKey)
+	if err != nil {
+		t.Fatalf("PeerIDFromPublicKey: %v", err)
+	}
+	return entmoot.NodeInfo{
+		MemberID:      &memberID,
+		PeerID:        peerID,
+		EntmootPubKey: append([]byte(nil), id.PublicKey...),
+	}
+}
+
 type publicReaderFixture struct {
-	handler    *Handler
-	state      *MemoryStateStore
-	founderID  *keystore.Identity
-	pubGID     entmoot.GroupID
-	privGID    entmoot.GroupID
-	unknownGID entmoot.GroupID
-	pubMsgID   entmoot.MessageID
-	privMsgID  entmoot.MessageID
-	now        time.Time
+	handler       *Handler
+	state         *MemoryStateStore
+	roster        *fakePublicReaderRoster
+	founderID     *keystore.Identity
+	privFounderID *keystore.Identity
+	pubGID        entmoot.GroupID
+	privGID       entmoot.GroupID
+	unknownGID    entmoot.GroupID
+	pubMsgID      entmoot.MessageID
+	privMsgID     entmoot.MessageID
+	now           time.Time
 }
 
 func newPublicReaderFixture(t *testing.T, authMode AuthMode, opToken, pubToken string) *publicReaderFixture {
@@ -53,14 +94,28 @@ func newPublicReaderFixture(t *testing.T, authMode AuthMode, opToken, pubToken s
 	state := NewMemoryStateStore()
 	now := time.UnixMilli(2_000)
 
+	founderID := mustPublicMootIdentity(t)
+	privFounderID := mustPublicMootIdentity(t)
+	roster := &fakePublicReaderRoster{
+		founders: map[entmoot.GroupID]entmoot.NodeInfo{
+			pubGID:  nodeInfoForIdentity(t, founderID),
+			privGID: nodeInfoForIdentity(t, privFounderID),
+		},
+		founderErr:   map[entmoot.GroupID]error{},
+		founderCalls: map[entmoot.GroupID]int{},
+	}
+
 	f := &publicReaderFixture{
-		state:      state,
-		pubGID:     pubGID,
-		privGID:    privGID,
-		unknownGID: unknownGID,
-		pubMsgID:   pubMsg.ID,
-		privMsgID:  privMsg.ID,
-		now:        now,
+		state:         state,
+		roster:        roster,
+		founderID:     founderID,
+		privFounderID: privFounderID,
+		pubGID:        pubGID,
+		privGID:       privGID,
+		unknownGID:    unknownGID,
+		pubMsgID:      pubMsg.ID,
+		privMsgID:     privMsg.ID,
+		now:           now,
 	}
 
 	catalog := &fakeCatalog{
@@ -90,6 +145,7 @@ func newPublicReaderFixture(t *testing.T, authMode AuthMode, opToken, pubToken s
 		Service:           svc,
 		State:             state,
 		Groups:            catalog,
+		MemberRoster:      roster,
 		Clock:             func() time.Time { return f.now },
 		GroupExists: func(_ context.Context, gid entmoot.GroupID) (bool, error) {
 			return gid == pubGID || gid == privGID, nil
@@ -100,7 +156,6 @@ func newPublicReaderFixture(t *testing.T, authMode AuthMode, opToken, pubToken s
 	}
 	f.handler = handler
 
-	f.founderID = mustPublicMootIdentity(t)
 	desc := mustPublicMootDescriptor(t, pubGID, f.founderID, 1_000)
 	if _, _, err := state.UpsertPublicMoot(context.Background(), PublicMootRecord{Descriptor: desc}, f.now.UnixMilli()); err != nil {
 		t.Fatalf("UpsertPublicMoot: %v", err)
@@ -238,6 +293,8 @@ func TestPublicReaderReadsPublishedGroupAndFiltersGroupList(t *testing.T) {
 		{"sign-requests", http.MethodGet, "/v1/sign-requests", nil},
 		{"unlisted v1 route", http.MethodGet, "/v1/unlisted", nil},
 		{"unlisted group subroute", http.MethodGet, pubPath + "/unlisted", nil},
+		{"healthz with reader token", http.MethodGet, "/healthz", nil},
+		{"non-v1 path with reader token", http.MethodGet, "/metrics", nil},
 		{"HEAD on allowlisted route", http.MethodHead, "/v1/groups", nil},
 		{"OPTIONS on allowlisted route", http.MethodOptions, "/v1/capabilities", nil},
 		{"DELETE on allowlisted route", http.MethodDelete, pubPath + "/members", nil},
@@ -249,6 +306,10 @@ func TestPublicReaderReadsPublishedGroupAndFiltersGroupList(t *testing.T) {
 				t.Fatalf("%s %s status = %d, want 403\nbody=%s", tc.method, tc.path, r.Code, r.Body.String())
 			}
 		})
+	}
+	// Unauthenticated /healthz probes still succeed.
+	if r := doBearerRequest(f.handler, "", http.MethodGet, "/healthz", nil); r.Code != http.StatusOK {
+		t.Fatalf("unauthenticated GET /healthz status = %d, want 200", r.Code)
 	}
 }
 
@@ -338,14 +399,28 @@ func TestPublicReaderUnconfiguredOperatorAndAuthModes(t *testing.T) {
 		t.Fatalf("operator /v1/groups len = %d, want 2 (both public and private)", len(groups.Groups))
 	}
 
-	// 2. Token equal to operator token keeps full operator rights.
-	fSame := newPublicReaderFixture(t, AuthModeBearer, "shared-secret", "shared-secret")
-	if r := doBearerRequest(fSame.handler, "shared-secret", http.MethodGet, "/v1/status", nil); r.Code != http.StatusOK {
-		t.Fatalf("same-as-operator /v1/status status = %d, want 200", r.Code)
-	}
-	privHist := "/v1/groups/" + url.PathEscape(fSame.privGID.String()) + "/history?client_id=op"
-	if r := doBearerRequest(fSame.handler, "shared-secret", http.MethodGet, privHist, nil); r.Code != http.StatusOK {
-		t.Fatalf("same-as-operator private history status = %d, want 200", r.Code)
+	// 2. Token equal to operator token is rejected at startup in bearer and dual modes.
+	svc := mailboxtest.New(t, storetest.New(t), nil)
+	roster := &fakePublicReaderRoster{}
+	for _, mode := range []AuthMode{AuthModeBearer, AuthModeDual} {
+		var devices *DeviceRegistry
+		if mode == AuthModeDual {
+			var err error
+			devices, err = NewDeviceRegistry(nil)
+			if err != nil {
+				t.Fatalf("NewDeviceRegistry: %v", err)
+			}
+		}
+		if _, err := NewHandler(Config{
+			Token:             "shared-secret",
+			PublicReaderToken: "shared-secret",
+			AuthMode:          mode,
+			Devices:           devices,
+			Service:           svc,
+			MemberRoster:      roster,
+		}); err == nil {
+			t.Fatalf("NewHandler(%s) succeeded when PublicReaderToken == Token", mode)
+		}
 	}
 
 	// 3. Works in device auth mode too (operator bearer disabled, public reader still scoped).
@@ -428,6 +503,8 @@ func TestPublicReaderSeededRouteMatrixFuzz(t *testing.T) {
 		"/v1/notifications/test",
 		"/v1/unlisted",
 		"/v1/groups/..%2Fstatus",
+		"/healthz",
+		"/non-v1",
 	}
 
 	isExpectedAllowed2xx := func(method, rawPath string) bool {
@@ -467,5 +544,201 @@ func TestPublicReaderSeededRouteMatrixFuzz(t *testing.T) {
 		if is2xx && !isExpectedAllowed2xx(method, path) {
 			t.Fatalf("iter %d: public reader got unexpected 2xx (%d) for %s %s\nbody=%s", i, resp.Code, method, path, resp.Body.String())
 		}
+	}
+}
+
+func TestPublicReaderRequiresFounderSignedListing(t *testing.T) {
+	const opToken = "operator-secret"
+	const pubToken = "public-reader-secret"
+	f := newPublicReaderFixture(t, AuthModeBearer, opToken, pubToken)
+
+	// Unauthenticated attacker submits a self-signed directory listing for the
+	// locally joined private group using a non-founder key. The public directory
+	// accepts it, but the public reader must reject it because it is not signed
+	// by the local roster founder.
+	attackerID := mustPublicMootIdentity(t)
+	spoofDesc := mustPublicMootDescriptor(t, f.privGID, attackerID, 1_500)
+	spoofBody, err := json.Marshal(spoofDesc)
+	if err != nil {
+		t.Fatalf("marshal spoof descriptor: %v", err)
+	}
+	postResp := doBearerRequest(f.handler, "", http.MethodPost, "/v1/public-moots", spoofBody)
+	if postResp.Code != http.StatusAccepted {
+		t.Fatalf("POST /v1/public-moots spoof status = %d, want 202\nbody=%s", postResp.Code, postResp.Body.String())
+	}
+
+	// GET /v1/groups lists ONLY the founder-signed public group, never the
+	// non-founder-listed private group.
+	listResp := doBearerRequest(f.handler, pubToken, http.MethodGet, "/v1/groups", nil)
+	if listResp.Code != http.StatusOK {
+		t.Fatalf("GET /v1/groups status = %d, want 200\nbody=%s", listResp.Code, listResp.Body.String())
+	}
+	var groups struct {
+		Groups []GroupSummary `json:"groups"`
+	}
+	if err := json.Unmarshal(listResp.Body.Bytes(), &groups); err != nil {
+		t.Fatalf("unmarshal /v1/groups: %v", err)
+	}
+	if len(groups.Groups) != 1 || groups.Groups[0].GroupID != f.pubGID {
+		t.Fatalf("GET /v1/groups = %+v, want only founder-signed %s", groups.Groups, f.pubGID)
+	}
+
+	// Every allowlisted group read subroute on the spoofed private group returns
+	// the same 404 group_not_found as an unknown group.
+	privPath := "/v1/groups/" + url.PathEscape(f.privGID.String())
+	for _, sub := range []string{
+		"/members",
+		"/history?client_id=web",
+		"/topics?client_id=web",
+		"/search?client_id=web&q=mars",
+		"/message-context?client_id=web&message_id=" + url.QueryEscape(f.privMsgID.String()),
+	} {
+		r := doBearerRequest(f.handler, pubToken, http.MethodGet, privPath+sub, nil)
+		if r.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404\nbody=%s", privPath+sub, r.Code, r.Body.String())
+		}
+		var errEnv struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &errEnv); err != nil {
+			t.Fatalf("unmarshal error: %v", err)
+		}
+		if errEnv.Error.Code != "group_not_found" {
+			t.Fatalf("GET %s error code = %q, want group_not_found", privPath+sub, errEnv.Error.Code)
+		}
+	}
+
+	// The genuinely founder-signed public group remains readable.
+	pubPath := "/v1/groups/" + url.PathEscape(f.pubGID.String())
+	if r := doBearerRequest(f.handler, pubToken, http.MethodGet, pubPath+"/history?client_id=web", nil); r.Code != http.StatusOK {
+		t.Fatalf("founder-signed GET %s/history status = %d, want 200\nbody=%s", pubPath, r.Code, r.Body.String())
+	}
+}
+
+func TestPublicReaderChecksPublicationOncePerGroupRead(t *testing.T) {
+	const opToken = "operator-secret"
+	const pubToken = "public-reader-secret"
+	f := newPublicReaderFixture(t, AuthModeBearer, opToken, pubToken)
+
+	pubPath := "/v1/groups/" + url.PathEscape(f.pubGID.String())
+	for _, sub := range []string{
+		"/members",
+		"/history?client_id=web",
+		"/topics?client_id=web",
+		"/search?client_id=web&q=mars",
+		"/message-context?client_id=web&message_id=" + url.QueryEscape(f.pubMsgID.String()),
+	} {
+		f.roster.founderCalls[f.pubGID] = 0
+		r := doBearerRequest(f.handler, pubToken, http.MethodGet, pubPath+sub, nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200\nbody=%s", pubPath+sub, r.Code, r.Body.String())
+		}
+		if got := f.roster.founderCalls[f.pubGID]; got != 1 {
+			t.Fatalf("GET %s checked publication %d times, want 1", pubPath+sub, got)
+		}
+	}
+}
+
+type failingListCatalog struct {
+	byID      map[entmoot.GroupID]GroupSummary
+	listCalls int
+}
+
+func (c *failingListCatalog) ListGroups(context.Context) ([]GroupSummary, error) {
+	c.listCalls++
+	return nil, errors.New("broken private roster")
+}
+
+func (c *failingListCatalog) GetGroup(_ context.Context, gid entmoot.GroupID) (GroupSummary, bool, error) {
+	g, ok := c.byID[gid]
+	return g, ok, nil
+}
+
+func (c *failingListCatalog) ListMembers(context.Context, entmoot.GroupID) ([]MemberSummary, error) {
+	return nil, nil
+}
+
+func TestPublicReaderGroupListIsolatesBrokenPrivateRosterAndRespectsVisibility(t *testing.T) {
+	const opToken = "operator-secret"
+	const pubToken = "public-reader-secret"
+
+	visibleGID := testGroupID(221)
+	hiddenGID := testGroupID(222)
+	controlGID := testGroupID(223)
+	brokenGID := testGroupID(224)
+
+	visibleFounder := mustPublicMootIdentity(t)
+	hiddenFounder := mustPublicMootIdentity(t)
+	controlFounder := mustPublicMootIdentity(t)
+	brokenAttacker := mustPublicMootIdentity(t)
+
+	roster := &fakePublicReaderRoster{
+		founders: map[entmoot.GroupID]entmoot.NodeInfo{
+			visibleGID: nodeInfoForIdentity(t, visibleFounder),
+			hiddenGID:  nodeInfoForIdentity(t, hiddenFounder),
+			controlGID: nodeInfoForIdentity(t, controlFounder),
+		},
+		founderErr: map[entmoot.GroupID]error{
+			brokenGID: errors.New("corrupt private roster"),
+		},
+	}
+
+	catalog := &failingListCatalog{
+		byID: map[entmoot.GroupID]GroupSummary{
+			visibleGID: {GroupID: visibleGID, Name: "Visible Public"},
+			hiddenGID:  {GroupID: hiddenGID, Name: "Hidden Public", Metadata: map[string]interface{}{"hidden": true}},
+			controlGID: {GroupID: controlGID, Name: "Legacy Control", Metadata: map[string]interface{}{"fleet_control": true}},
+		},
+	}
+
+	state := NewMemoryStateStore()
+	now := time.UnixMilli(2_000)
+	for _, entry := range []struct {
+		gid entmoot.GroupID
+		id  *keystore.Identity
+	}{
+		{visibleGID, visibleFounder},
+		{hiddenGID, hiddenFounder},
+		{controlGID, controlFounder},
+		{brokenGID, brokenAttacker},
+	} {
+		desc := mustPublicMootDescriptor(t, entry.gid, entry.id, 1_000)
+		if _, _, err := state.UpsertPublicMoot(context.Background(), PublicMootRecord{Descriptor: desc}, now.UnixMilli()); err != nil {
+			t.Fatalf("UpsertPublicMoot: %v", err)
+		}
+	}
+
+	svc := mailboxtest.New(t, storetest.New(t), nil)
+	handler, err := NewHandler(Config{
+		Token:             opToken,
+		PublicReaderToken: pubToken,
+		AuthMode:          AuthModeBearer,
+		Service:           svc,
+		State:             state,
+		Groups:            catalog,
+		MemberRoster:      roster,
+		Clock:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	resp := doBearerRequest(handler, pubToken, http.MethodGet, "/v1/groups?include_hidden=true", nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET /v1/groups status = %d, want 200\nbody=%s", resp.Code, resp.Body.String())
+	}
+	if catalog.listCalls != 0 {
+		t.Fatalf("public reader called ListGroups %d times, want 0", catalog.listCalls)
+	}
+	var out struct {
+		Groups []GroupSummary `json:"groups"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal /v1/groups: %v", err)
+	}
+	if len(out.Groups) != 1 || out.Groups[0].GroupID != visibleGID {
+		t.Fatalf("GET /v1/groups = %+v, want only %s", out.Groups, visibleGID)
 	}
 }

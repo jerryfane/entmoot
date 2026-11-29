@@ -15,11 +15,14 @@ entmootd esp serve -auth-mode=device -device-keys ~/.entmoot/esp-devices.json
 ```
 
 To give a web explorer or indexer read-only access to groups currently listed in
-the public moot directory without sharing the operator token, pass
+the public moot directory (with an unexpired descriptor validly signed by the
+local group's roster founder) without sharing the operator token, pass
 `-public-reader-token-file` (or `ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE`) or
 `-public-reader-token` (or `ENTMOOT_ESP_PUBLIC_READER_TOKEN`). That bearer token
 is limited to `GET` requests for `/v1/capabilities`, `/v1/public-moots`,
-`/v1/public-moots/{id}`, `/v1/groups` (filtered to published public groups), and
-`/v1/groups/{id}/{members,search,message-context,topics,history}` for currently
-published groups only.
+`/v1/public-moots/{id}`, `/v1/groups` (filtered to eligible published public
+groups), and `/v1/groups/{id}/{members,search,message-context,topics,history}`
+for eligible published groups only; all other methods and routes return `403`.
+In `bearer` and `dual` auth modes, the public-reader token must differ from the
+operator `-token`.
 

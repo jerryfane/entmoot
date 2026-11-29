@@ -533,6 +533,17 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if (authMode == AuthModeBearer || authMode == AuthModeDual) && cfg.Token == "" {
 		return nil, errors.New("esphttp: token is required")
 	}
+	publicReaderToken := strings.TrimSpace(cfg.PublicReaderToken)
+	if publicReaderToken != "" {
+		if (authMode == AuthModeBearer || authMode == AuthModeDual) &&
+			(subtle.ConstantTimeCompare([]byte(publicReaderToken), []byte(cfg.Token)) == 1 ||
+				subtle.ConstantTimeCompare([]byte(publicReaderToken), []byte(strings.TrimSpace(cfg.Token))) == 1) {
+			return nil, errors.New("esphttp: public reader token must not match operator token")
+		}
+		if cfg.MemberRoster == nil {
+			return nil, errors.New("esphttp: public reader token requires a member roster")
+		}
+	}
 	if (authMode == AuthModeDevice || authMode == AuthModeDual) && cfg.Devices == nil {
 		return nil, errors.New("esphttp: device registry is required")
 	}
@@ -593,7 +604,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 	return &Handler{
 		token:                 cfg.Token,
-		publicReaderToken:     strings.TrimSpace(cfg.PublicReaderToken),
+		publicReaderToken:     publicReaderToken,
 		authMode:              authMode,
 		devices:               cfg.Devices,
 		nonceCache:            newNonceCache(clock),
@@ -617,6 +628,10 @@ func NewHandler(cfg Config) (*Handler, error) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.isPublicReaderOnlyRequest(r) && !publicReaderRouteAllowed(r) {
+		writeError(w, http.StatusForbidden, "public_reader_forbidden", "public reader token may only read published public groups")
+		return
+	}
 	if r.URL.Path == "/healthz" {
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)
@@ -627,10 +642,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !strings.HasPrefix(r.URL.Path, "/v1/") {
 		writeError(w, http.StatusNotFound, "not_found", "not found")
-		return
-	}
-	if h.isPublicReaderOnlyRequest(r) && !publicReaderRouteAllowed(r) {
-		writeError(w, http.StatusForbidden, "public_reader_forbidden", "public reader token may only read published public groups")
 		return
 	}
 	if h.handleOpenInviteRedeem(w, r) {
@@ -771,12 +782,6 @@ func (h *Handler) handleListGroups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	auth, _ := r.Context().Value(authContextKey{}).(authContext)
-	groups, err := h.listGroupsForRequest(r, auth)
-	if err != nil {
-		h.logger.Error("esphttp: list groups", slog.String("err", err.Error()))
-		writeError(w, http.StatusInternalServerError, "internal_error", "group listing failed")
-		return
-	}
 	if auth.publicReader {
 		published, err := h.publishedPublicMootIDs(r.Context())
 		if err != nil {
@@ -784,14 +789,28 @@ func (h *Handler) handleListGroups(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal_error", "public moot listing failed")
 			return
 		}
-		filtered := make([]GroupSummary, 0, len(groups))
-		for _, g := range groups {
-			if _, ok := published[g.GroupID]; ok {
-				filtered = append(filtered, g)
+		groups := make([]GroupSummary, 0, len(published))
+		for _, gid := range published {
+			group, ok, err := h.groups.GetGroup(r.Context(), gid)
+			if err != nil {
+				h.logger.Error("esphttp: get published group summary", slog.String("group_id", gid.String()), slog.String("err", err.Error()))
+				writeError(w, http.StatusInternalServerError, "internal_error", "group listing failed")
+				return
+			}
+			if ok && groupVisibleForPublicList(group.Metadata) {
+				groups = append(groups, group)
 			}
 		}
-		groups = filtered
-	} else if auth.device != nil {
+		h.writeJSON(w, r, http.StatusOK, map[string]any{"groups": groups})
+		return
+	}
+	groups, err := h.listGroupsForRequest(r)
+	if err != nil {
+		h.logger.Error("esphttp: list groups", slog.String("err", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "group listing failed")
+		return
+	}
+	if auth.device != nil {
 		filtered := groups[:0]
 		for _, g := range groups {
 			if !auth.device.FollowAgent && !deviceAllowsGroup(*auth.device, g.GroupID) {
@@ -815,8 +834,21 @@ func (h *Handler) handleListGroups(w http.ResponseWriter, r *http.Request) {
 	h.writeJSON(w, r, http.StatusOK, map[string]any{"groups": groups})
 }
 
-func (h *Handler) listGroupsForRequest(r *http.Request, auth authContext) ([]GroupSummary, error) {
-	if !auth.publicReader && parseBoolQuery(r.URL.Query().Get("include_hidden")) {
+func groupVisibleForPublicList(meta map[string]interface{}) bool {
+	if meta == nil {
+		return true
+	}
+	if control, ok := meta["fleet_control"].(bool); ok && control {
+		return false
+	}
+	if hidden, ok := meta["hidden"].(bool); ok && hidden {
+		return false
+	}
+	return true
+}
+
+func (h *Handler) listGroupsForRequest(r *http.Request) ([]GroupSummary, error) {
+	if parseBoolQuery(r.URL.Query().Get("include_hidden")) {
 		if catalog, ok := h.groups.(GroupCatalogWithOptions); ok {
 			return catalog.ListGroupsWithOptions(r.Context(), GroupListOptions{IncludeHidden: true})
 		}
@@ -846,6 +878,9 @@ func (h *Handler) handleGroupSubroute(w http.ResponseWriter, r *http.Request) bo
 		if !h.checkPublicReaderGroup(w, r, groupID) {
 			return true
 		}
+		auth.publicReaderGroup = groupID
+		auth.publicReaderGroupOK = true
+		r = r.WithContext(context.WithValue(r.Context(), authContextKey{}, auth))
 	}
 	if ok := h.checkGroupExists(w, r, groupID); !ok {
 		return true
@@ -2139,10 +2174,12 @@ func (h *Handler) writeMailboxResult(w http.ResponseWriter, r *http.Request, op 
 type authContextKey struct{}
 
 type authContext struct {
-	bearer       bool
-	publicReader bool
-	device       *Device
-	member       *MemberAuth
+	bearer              bool
+	publicReader        bool
+	publicReaderGroup   entmoot.GroupID
+	publicReaderGroupOK bool
+	device              *Device
+	member              *MemberAuth
 }
 
 type MemberAuth struct {
@@ -2483,11 +2520,11 @@ func (h *Handler) checkDeviceGroup(w http.ResponseWriter, r *http.Request, group
 		return true
 	}
 	if auth.publicReader {
-		if r.Method != http.MethodGet {
-			writeError(w, http.StatusForbidden, "public_reader_forbidden", "public reader token may only read published public groups")
-			return false
+		if r.Method == http.MethodGet && auth.publicReaderGroupOK && auth.publicReaderGroup == groupID {
+			return true
 		}
-		return h.checkPublicReaderGroup(w, r, groupID)
+		writeError(w, http.StatusForbidden, "public_reader_forbidden", "public reader token may only read published public groups")
+		return false
 	}
 	if auth.device != nil && (auth.device.FollowAgent || deviceAllowsGroup(*auth.device, groupID)) {
 		if auth.device.SelfEnrolled {

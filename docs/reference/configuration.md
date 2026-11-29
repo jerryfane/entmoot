@@ -82,8 +82,8 @@ read:
 | Variable | Read by | Effect |
 | --- | --- | --- |
 | `ENTMOOT_ESP_TOKEN` | `esp serve` | Bearer token when `-token` is not given. |
-| `ENTMOOT_ESP_PUBLIC_READER_TOKEN` | `esp serve` | Optional read-only bearer token scoped to currently published public groups when `-public-reader-token` is not given. |
-| `ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE` | `esp serve` | Path to a file containing the optional public-reader bearer token when `-public-reader-token-file` is not given. Mutually exclusive with `-public-reader-token` / `ENTMOOT_ESP_PUBLIC_READER_TOKEN`. |
+| `ENTMOOT_ESP_PUBLIC_READER_TOKEN` | `esp serve` | Optional read-only bearer token scoped to founder-signed published public groups when `-public-reader-token` is not given. Must differ from `ENTMOOT_ESP_TOKEN` / `-token` in `bearer` and `dual` modes. |
+| `ENTMOOT_ESP_PUBLIC_READER_TOKEN_FILE` | `esp serve` | Path to a file containing the optional public-reader bearer token when `-public-reader-token-file` is not given. Mutually exclusive with `-public-reader-token` / `ENTMOOT_ESP_PUBLIC_READER_TOKEN`, and must differ from `ENTMOOT_ESP_TOKEN` / `-token` in `bearer` and `dual` modes. |
 | `ENTMOOT_APNS_TEAM_ID` | `esp serve` | Apple Developer Team ID; default for `-apns-team-id`. |
 | `ENTMOOT_APNS_KEY_ID` | `esp serve` | APNs key id; default for `-apns-key-id`. |
 | `ENTMOOT_APNS_TOPIC` | `esp serve` | APNs topic/bundle id; default for `-apns-topic`. |
