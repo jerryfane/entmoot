@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	libp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/canonical"
@@ -236,6 +239,83 @@ func TestGroupRuntimeRecoversHistoryFromConnectedMemberWithoutAddresses(t *testi
 	}
 	if err := libp2ptransport.VerifyHistoricalMessageWithProof(session.group, recovered[0], time.Now(), nil); err != nil {
 		t.Fatalf("recovered member message failed verification: %v", err)
+	}
+}
+
+func TestGroupRuntimeCatchUpSkipsConnectedMemberWithoutHistory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	founder, _ := mustDaemonIdentity(t)
+	member, memberInfo := mustDaemonIdentity(t)
+	groupID := entmoot.GroupID{0x72}
+	mustCreateGroup(t, root, groupID, founder, membership.DefaultPolicy())
+	group := mustOpenGroup(t, root, groupID)
+	mustJoinWithInvite(t, group, member, mustDaemonInvite(t, group, founder, memberInfo, 1))
+	mustCloseGroup(t, group)
+
+	node, binding, err := libp2ptransport.NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	// A browser member: connected and identified, serving neither history nor
+	// peer records. The match function counts what the node proposes and
+	// refuses everything, so each proposal earns a multistream "na".
+	browser, _, err := libp2ptransport.NewHost(ctx, member, libp2p.NoListenAddrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer browser.Close()
+	var proposals atomic.Int32
+	browser.SetStreamHandlerMatch("/test/browser-only/1", func(proposed protocol.ID) bool {
+		if proposed == libp2ptransport.HistoryProtocol || proposed == libp2ptransport.PeerRecordProtocol {
+			proposals.Add(1)
+		}
+		return false
+	}, func(network.Stream) {})
+	if err := browser.Connect(ctx, peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		known, err := node.Peerstore().SupportsProtocols(browser.ID(), "/test/browser-only/1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(known) == 1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("node never identified the browser member")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	messages, err := store.OpenSQLite(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer messages.Close()
+	runtime, err := newGroupRuntime(groupRuntimeConfig{
+		Identity: founder, DataDir: root, Store: messages, Notify: newNotifyingStore(messages, nil),
+		Host: node, Binding: binding, Mode: libp2ptransport.DirectConnectivity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	session, _, err := runtime.AddLocalGroup(ctx, groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Either this call runs a full pass, or the initial background pass holds
+	// the lock; taking the lock afterwards waits for that one to finish.
+	runtime.catchUp(ctx, session)
+	session.catchup.Lock()
+	session.catchup.Unlock()
+	if got := proposals.Load(); got != 0 {
+		t.Fatalf("catch-up proposed history or peer records %d times to a member that serves neither", got)
 	}
 }
 

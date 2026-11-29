@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- History catch-up no longer asks browser members for history or peer records.
+  A connected peer whose identify shows it serves neither is skipped, so the
+  node stops dialling it about once a second for 30 s every minute (#257).
+
 ## [1.5.103] - 2026-11-17
 
 ### Changed
