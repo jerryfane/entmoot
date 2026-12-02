@@ -125,15 +125,25 @@ func groupDir(root string, groupID entmoot.GroupID) (string, error) {
 	return filepath.Join(absRoot, "groups", groupID.DirName()), nil
 }
 
-// Exists reports whether groupID has a committed membership store.
+// Exists reports whether groupID has a committed membership store. A store
+// that cannot be read counts as absent here; Open reports that failure.
 func Exists(root string, groupID entmoot.GroupID) bool {
+	committed, err := storeCommitted(root, groupID)
+	return committed && err == nil
+}
+
+// storeCommitted reports whether groupID has a committed membership store,
+// telling a missing one (false, nil) from one it could not read (an error).
+func storeCommitted(root string, groupID entmoot.GroupID) (bool, error) {
 	dir, err := groupDir(root, groupID)
 	if err != nil {
-		return false
+		return false, err
 	}
 	path := filepath.Join(dir, storeFileName)
-	if _, err := os.Stat(path); err != nil {
-		return false
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("membership: stat %q: %w", path, err)
 	}
 	q := url.Values{}
 	q.Set("mode", "ro")
@@ -142,12 +152,22 @@ func Exists(root string, groupID entmoot.GroupID) bool {
 	q.Add("_pragma", "busy_timeout(100)")
 	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
 	if err != nil {
-		return true
+		return false, fmt.Errorf("membership: open sqlite %q: %w", path, err)
 	}
 	defer db.Close()
+	// A precreated file without the schema is a store that was never committed.
 	var one int
-	err = db.QueryRow(`SELECT 1 FROM membership_meta WHERE group_id = ?;`, groupID[:]).Scan(&one)
-	return err == nil
+	err = db.QueryRow(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'membership_meta';`).Scan(&one)
+	if err == nil {
+		err = db.QueryRow(`SELECT 1 FROM membership_meta WHERE group_id = ?;`, groupID[:]).Scan(&one)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("membership: probe %q: %w", path, err)
+	}
+	return true, nil
 }
 
 // LegacyExists reports whether groupID still has only the linear roster chain,

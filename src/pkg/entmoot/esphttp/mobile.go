@@ -56,6 +56,25 @@ type GroupListOptions struct {
 	IncludeHidden bool
 }
 
+// GroupVisibleForList is the one listing policy for group metadata, used by
+// the daemon catalog and the public-reader group list (which always passes
+// zero options, so a reader can never ask for hidden groups).
+//
+// `hidden: true` is a group opting out of listings; IncludeHidden overrides
+// it. `fleet_control: true` is the leftover marker the removed fleet-create
+// path wrote on its control group. Nothing migrates or clears it, so it is
+// still honoured, and, as before the removal, IncludeHidden does not
+// override it: a control group was never listed.
+func GroupVisibleForList(meta map[string]interface{}, opts GroupListOptions) bool {
+	if control, ok := meta["fleet_control"].(bool); ok && control {
+		return false
+	}
+	if hidden, ok := meta["hidden"].(bool); ok && hidden && !opts.IncludeHidden {
+		return false
+	}
+	return true
+}
+
 type GroupCatalogWithOptions interface {
 	ListGroupsWithOptions(context.Context, GroupListOptions) ([]GroupSummary, error)
 }

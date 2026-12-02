@@ -17,6 +17,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
 	multiaddr "github.com/multiformats/go-multiaddr"
 
 	"entmoot/pkg/entmoot"
@@ -1401,9 +1402,6 @@ func (r *groupRuntime) catchUp(ctx context.Context, session *groupSession) {
 		r.logger.Warn("libp2p history catch-up: load peers", slog.String("group_id", session.groupID.String()), slog.String("err", err.Error()))
 		return
 	}
-	if len(r.servingProtocol(keepers, libp2ptransport.HistoryProtocol)) == 0 {
-		return
-	}
 	var summary libp2ptransport.SyncSummary
 	var lastErr string
 	policyMessages := &policyMessageStore{MessageStore: r.notify, group: session.group, policies: r.policyStore}
@@ -1413,6 +1411,9 @@ retry:
 		// peer while this loop waits.
 		serving := r.servingProtocol(keepers, libp2ptransport.HistoryProtocol)
 		if len(serving) == 0 {
+			if attempt == 0 {
+				return
+			}
 			break
 		}
 		progress := libp2ptransport.SyncFromKeepers(ctx, r.host, session.groupID, serving, policyMessages, func(message entmoot.Message, proof *merkle.Proof) error {
@@ -1509,23 +1510,42 @@ func (r *groupRuntime) keepersFor(session *groupSession) ([]peer.AddrInfo, error
 	return keepers, nil
 }
 
-// servingProtocol drops connected peers whose identify shows they do not serve
-// proto. Browser members connect and identify without serving history or peer
+// servingProtocol drops peers whose identify shows they do not serve proto.
+// Browser members connect and identify without serving history or peer
 // records, so dialling them only earns a multistream "na", once a second for
-// the whole retry loop (#257). A peer not yet identified stays eligible, and so
-// does a disconnected one: identify runs again on its next connection.
+// the whole retry loop (#257). A peer stays eligible until identify has
+// finished on its current connections, and so does a disconnected one:
+// identify runs again on its next connection.
 func (r *groupRuntime) servingProtocol(peers []peer.AddrInfo, proto protocol.ID) []peer.AddrInfo {
 	serving := make([]peer.AddrInfo, 0, len(peers))
 	for _, candidate := range peers {
-		if r.host.Network().Connectedness(candidate.ID) == network.Connected {
-			known, err := r.host.Peerstore().GetProtocols(candidate.ID)
-			if err == nil && len(known) > 0 && !slices.Contains(known, proto) {
-				continue
-			}
+		if !r.identifiedWithout(candidate.ID, proto) {
+			serving = append(serving, candidate)
 		}
-		serving = append(serving, candidate)
 	}
 	return serving
+}
+
+// identifiedWithout reports whether identify has finished on every live
+// connection to id and the peer's protocol list lacks proto. The peerstore
+// keeps a list across a quick reconnect, so before identify on the new
+// connection finishes it may predate a protocol the peer has since gained.
+// Relay circuits count like direct connections: sync opens streams over both.
+func (r *groupRuntime) identifiedWithout(id peer.ID, proto protocol.ID) bool {
+	identifier, ok := r.host.(interface{ IDService() identify.IDService })
+	conns := r.host.Network().ConnsToPeer(id)
+	if !ok || len(conns) == 0 {
+		return false
+	}
+	for _, conn := range conns {
+		select {
+		case <-identifier.IDService().IdentifyWait(conn):
+		default:
+			return false
+		}
+	}
+	known, err := r.host.Peerstore().GetProtocols(id)
+	return err == nil && len(known) > 0 && !slices.Contains(known, proto)
 }
 
 // exchangePeerRecords pulls the signed peer records each reachable member holds

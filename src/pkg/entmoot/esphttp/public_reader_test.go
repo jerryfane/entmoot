@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,9 +23,9 @@ import (
 )
 
 type fakePublicReaderRoster struct {
-	founders      map[entmoot.GroupID]entmoot.NodeInfo
-	founderErr    map[entmoot.GroupID]error
-	founderCalls  map[entmoot.GroupID]int
+	founders     map[entmoot.GroupID]entmoot.NodeInfo
+	founderErr   map[entmoot.GroupID]error
+	founderCalls map[entmoot.GroupID]int
 }
 
 func (r *fakePublicReaderRoster) ActiveMember(context.Context, entmoot.GroupID, entmoot.MemberID) (entmoot.NodeInfo, bool, error) {
@@ -740,5 +742,57 @@ func TestPublicReaderGroupListIsolatesBrokenPrivateRosterAndRespectsVisibility(t
 	}
 	if len(out.Groups) != 1 || out.Groups[0].GroupID != visibleGID {
 		t.Fatalf("GET /v1/groups = %+v, want only %s", out.Groups, visibleGID)
+	}
+}
+
+// An unreadable roster for one published group leaves its eligibility
+// unproven: a direct public-reader read answers the same 404 as an unpublished
+// group, as discovery already omits it, rather than a 500.
+func TestPublicReaderDirectReadOfGroupWithUnreadableRosterIsNotFound(t *testing.T) {
+	const opToken = "operator-secret"
+	const pubToken = "public-reader-secret"
+	f := newPublicReaderFixture(t, AuthModeBearer, opToken, pubToken)
+	f.roster.founderErr[f.pubGID] = errors.New("corrupt roster")
+
+	path := "/v1/groups/" + url.PathEscape(f.pubGID.String()) + "/history?client_id=web"
+	r := doBearerRequest(f.handler, pubToken, http.MethodGet, path, nil)
+	if r.Code != http.StatusNotFound {
+		t.Fatalf("GET %s status = %d, want 404\nbody=%s", path, r.Code, r.Body.String())
+	}
+	var errEnv struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &errEnv); err != nil {
+		t.Fatalf("unmarshal error: %v", err)
+	}
+	if errEnv.Error.Code != "group_not_found" {
+		t.Fatalf("GET %s error code = %q, want group_not_found", path, errEnv.Error.Code)
+	}
+}
+
+// GroupFounder reports a group with no membership store as not found, but a
+// store it cannot read as an error, so a read failure is never taken for a
+// group this node does not serve.
+func TestMembershipRosterGroupFounderTellsMissingStoreFromUnreadableStore(t *testing.T) {
+	root := t.TempDir()
+	roster := &MembershipRoster{Root: root}
+
+	if _, ok, err := roster.GroupFounder(context.Background(), testGroupID(231)); ok || err != nil {
+		t.Fatalf("GroupFounder(missing store) = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+
+	// The store path the membership package uses: <root>/groups/<dir>/membership.sqlite.
+	broken := testGroupID(232)
+	dir := filepath.Join(root, "groups", broken.DirName())
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "membership.sqlite"), bytes.Repeat([]byte("not a database "), 512), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, ok, err := roster.GroupFounder(context.Background(), broken); ok || err == nil {
+		t.Fatalf("GroupFounder(unreadable store) = (ok=%v, err=%v), want an error", ok, err)
 	}
 }

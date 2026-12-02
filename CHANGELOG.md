@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `entmootd esp serve` checks the auth mode and tokens with the same rule the
+  ESP handler enforces: an empty `-auth-mode` means `bearer`, as it already did
+  for the handler, and a missing operator token reports "operator token is
+  required for bearer and dual auth modes" (#267).
+
+### Fixed
+
+- History catch-up skips a peer that does not serve history or peer records
+  only once identify has finished on its current connections, so a peer that
+  gained the protocol and reconnected is no longer skipped on the protocol
+  list of its previous connection. Peers reached over a relay circuit are
+  checked too (#264).
+- A public-reader request for a published group whose local roster cannot be
+  read answers the usual `404 group_not_found` instead of `500`, matching
+  discovery, which already left that group out (#267).
+- A membership store that exists but cannot be read is reported as a read
+  error instead of a missing store; roster commands no longer answer "no
+  checkpoint yet" for it (#267).
+
 ## [1.5.105] - 2026-11-29
 
 ### Added

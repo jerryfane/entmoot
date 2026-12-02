@@ -178,11 +178,10 @@ func SelfEnrolledClientID(deviceID, requested string) string {
 // daemon writes and the ESP group catalog reads. Each call opens the store, so
 // a removal or ban the daemon applies is visible on the next request.
 //
-// Opens are serialized: membership.Open probes the SQLite store without a
-// busy timeout and reports a contended store as absent, so concurrent opens
-// from this process would turn a real member into a spurious refusal. Any
-// failure to read the roster is an error (the caller answers 503), never a
-// "not a member" answer.
+// Opens are serialized so concurrent opens from this process do not contend
+// on the store and turn a real member into a spurious failure. Any failure to
+// read the roster is an error (the caller answers 503), never a "not a member"
+// answer.
 type MembershipRoster struct {
 	Root string
 	mu   sync.Mutex
@@ -205,14 +204,15 @@ func (m *MembershipRoster) ActiveMember(_ context.Context, groupID entmoot.Group
 }
 
 // GroupFounder implements MemberRoster. It returns (zero, false, nil) when the
-// group is not locally served.
+// group has no membership store here, and an error when the store exists but
+// cannot be read.
 func (m *MembershipRoster) GroupFounder(_ context.Context, groupID entmoot.GroupID) (entmoot.NodeInfo, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !membership.Exists(m.Root, groupID) {
+	group, err := membership.Open(m.Root, groupID)
+	if errors.Is(err, membership.ErrNoStore) || errors.Is(err, membership.ErrLegacyOnly) {
 		return entmoot.NodeInfo{}, false, nil
 	}
-	group, err := membership.Open(m.Root, groupID)
 	if err != nil {
 		return entmoot.NodeInfo{}, false, err
 	}
