@@ -116,7 +116,8 @@ func Open(root string, groupID entmoot.GroupID) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	committed, err := storeCommitted(root, groupID)
+	path := filepath.Join(dir, storeFileName)
+	committed, err := storeCommitted(path, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +130,7 @@ func Open(root string, groupID entmoot.GroupID) (*Group, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("membership: mkdir %q: %w", dir, err)
 	}
-	db, err := openStoreDB(filepath.Join(dir, storeFileName))
+	db, err := openStoreDB(path)
 	if err != nil {
 		return nil, err
 	}

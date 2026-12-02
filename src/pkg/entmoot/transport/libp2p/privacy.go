@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/record"
@@ -122,6 +123,11 @@ func (h *relayOnlyHost) Connect(ctx context.Context, remote peer.AddrInfo) error
 	// set. A direct-only identify update must not erase a usable circuit hint.
 	h.addresses.AddAddrs(remote.ID, remote.Addrs, maxPeerAddressAge)
 	return h.Host.Connect(ctx, remote)
+}
+
+func (h *relayOnlyHost) identifiedOn(conn network.Conn) bool {
+	status, ok := h.Host.(identifyStatus)
+	return ok && status.identifiedOn(conn)
 }
 
 func (h *relayOnlyHost) Close() error {

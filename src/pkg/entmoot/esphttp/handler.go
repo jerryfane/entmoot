@@ -872,14 +872,9 @@ func (h *Handler) handleGroupSubroute(w http.ResponseWriter, r *http.Request) bo
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return true
 	}
-	// A public reader's grant is this one publication check; its result is
-	// handed to the read handlers the reader's route allowlist reaches.
-	publicRead := false
-	if authFromContext(r).publicReader {
-		if !h.checkPublicReaderGroup(w, r, groupID) {
-			return true
-		}
-		publicRead = true
+	if read, ok := groupReads[suffix]; ok {
+		h.serveGroupRead(w, r, groupID, read)
+		return true
 	}
 	if ok := h.checkGroupExists(w, r, groupID); !ok {
 		return true
@@ -958,12 +953,6 @@ func (h *Handler) handleGroupSubroute(w http.ResponseWriter, r *http.Request) bo
 		}, func(w http.ResponseWriter, r *http.Request) {
 			h.createSignRequestFromHTTP(w, r, signRequestKindGroupPublicPublish, groupID)
 		})
-	case "members":
-		if r.Method != http.MethodGet {
-			methodNotAllowed(w, http.MethodGet)
-			return true
-		}
-		h.handleListMembers(w, r, groupID, publicRead)
 	case "invites":
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, http.MethodPost)
@@ -1006,30 +995,6 @@ func (h *Handler) handleGroupSubroute(w http.ResponseWriter, r *http.Request) bo
 		default:
 			methodNotAllowed(w, http.MethodGet+", "+http.MethodPost)
 		}
-	case "history":
-		if r.Method != http.MethodGet {
-			methodNotAllowed(w, http.MethodGet)
-			return true
-		}
-		h.handleGroupHistory(w, r, groupID, publicRead)
-	case "message-context":
-		if r.Method != http.MethodGet {
-			methodNotAllowed(w, http.MethodGet)
-			return true
-		}
-		h.handleGroupMessageContext(w, r, groupID, publicRead)
-	case "search":
-		if r.Method != http.MethodGet {
-			methodNotAllowed(w, http.MethodGet)
-			return true
-		}
-		h.handleGroupSearch(w, r, groupID, publicRead)
-	case "topics":
-		if r.Method != http.MethodGet {
-			methodNotAllowed(w, http.MethodGet)
-			return true
-		}
-		h.handleGroupTopics(w, r, groupID, publicRead)
 	case "mailbox":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)
@@ -1083,10 +1048,58 @@ func (h *Handler) handleGetGroupPolicy(w http.ResponseWriter, r *http.Request, g
 	h.writeJSON(w, r, http.StatusOK, raw)
 }
 
-func (h *Handler) handleListMembers(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID, publicRead bool) {
-	if !publicRead && !h.checkDeviceGroup(w, r, groupID) {
+// groupRead is a read subroute of a group. Together they are the whole group
+// surface a public reader's route allowlist reaches.
+type groupRead struct {
+	// byClient reads name a client_id, which a device caller must be
+	// authorized for; listing members needs only access to the group.
+	byClient bool
+	serve    func(*Handler, http.ResponseWriter, *http.Request, entmoot.GroupID)
+}
+
+var groupReads = map[string]groupRead{
+	"members":         {serve: (*Handler).handleListMembers},
+	"history":         {byClient: true, serve: (*Handler).handleGroupHistory},
+	"message-context": {byClient: true, serve: (*Handler).handleGroupMessageContext},
+	"search":          {byClient: true, serve: (*Handler).handleGroupSearch},
+	"topics":          {byClient: true, serve: (*Handler).handleGroupTopics},
+}
+
+// serveGroupRead makes the one authorization decision for a group read and
+// hands the handler the authorized group. A public reader's whole grant is the
+// publication check for groupID; device and bearer callers need access to the
+// group and, for a client read, to its client_id.
+func (h *Handler) serveGroupRead(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID, read groupRead) {
+	auth := authFromContext(r)
+	if auth.publicReader && !h.checkPublicReaderGroup(w, r, groupID) {
 		return
 	}
+	if !h.checkGroupExists(w, r, groupID) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if read.byClient {
+		clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+		if clientID == "" && auth.device != nil {
+			clientID = auth.device.ID
+		}
+		if clientID == "" {
+			writeError(w, http.StatusBadRequest, "bad_request", "client_id is required")
+			return
+		}
+		if !auth.publicReader && !h.checkDeviceClient(w, r, groupID, clientID) {
+			return
+		}
+	} else if !auth.publicReader && !h.checkDeviceGroup(w, r, groupID) {
+		return
+	}
+	read.serve(h, w, r, groupID)
+}
+
+func (h *Handler) handleListMembers(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID) {
 	if h.groups == nil {
 		h.writeJSON(w, r, http.StatusOK, map[string]any{"members": []MemberSummary{}})
 		return
@@ -1220,20 +1233,7 @@ func (h *Handler) handleGroupMessages(w http.ResponseWriter, r *http.Request, gr
 	h.writeMailboxResult(w, r, "group messages", result, err)
 }
 
-func (h *Handler) handleGroupHistory(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID, publicRead bool) {
-	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
-	if clientID == "" {
-		if auth, _ := r.Context().Value(authContextKey{}).(authContext); auth.device != nil {
-			clientID = auth.device.ID
-		}
-	}
-	if clientID == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "client_id is required")
-		return
-	}
-	if !h.checkGroupRead(w, r, groupID, clientID, publicRead) {
-		return
-	}
+func (h *Handler) handleGroupHistory(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID) {
 	limit := 50
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -1264,20 +1264,7 @@ func (h *Handler) handleGroupHistory(w http.ResponseWriter, r *http.Request, gro
 	h.writeMailboxResult(w, r, "group history", result, err)
 }
 
-func (h *Handler) handleGroupSearch(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID, publicRead bool) {
-	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
-	if clientID == "" {
-		if auth, _ := r.Context().Value(authContextKey{}).(authContext); auth.device != nil {
-			clientID = auth.device.ID
-		}
-	}
-	if clientID == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "client_id is required")
-		return
-	}
-	if !h.checkGroupRead(w, r, groupID, clientID, publicRead) {
-		return
-	}
+func (h *Handler) handleGroupSearch(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	normalized, err := store.NormalizeSearchQuery(query)
 	if err != nil {
@@ -1307,20 +1294,7 @@ func (h *Handler) handleGroupSearch(w http.ResponseWriter, r *http.Request, grou
 	h.writeMailboxResult(w, r, "group search", result, err)
 }
 
-func (h *Handler) handleGroupMessageContext(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID, publicRead bool) {
-	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
-	if clientID == "" {
-		if auth, _ := r.Context().Value(authContextKey{}).(authContext); auth.device != nil {
-			clientID = auth.device.ID
-		}
-	}
-	if clientID == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "client_id is required")
-		return
-	}
-	if !h.checkGroupRead(w, r, groupID, clientID, publicRead) {
-		return
-	}
+func (h *Handler) handleGroupMessageContext(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID) {
 	messageID, ok := parseMessageIDQuery(w, r.URL.Query().Get("message_id"))
 	if !ok {
 		return
@@ -1503,20 +1477,7 @@ func searchQueryHash(query string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (h *Handler) handleGroupTopics(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID, publicRead bool) {
-	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
-	if clientID == "" {
-		if auth, _ := r.Context().Value(authContextKey{}).(authContext); auth.device != nil {
-			clientID = auth.device.ID
-		}
-	}
-	if clientID == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "client_id is required")
-		return
-	}
-	if !h.checkGroupRead(w, r, groupID, clientID, publicRead) {
-		return
-	}
+func (h *Handler) handleGroupTopics(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID) {
 	limit := 100
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -2348,11 +2309,8 @@ func publicReaderRouteAllowed(r *http.Request) bool {
 	if escapedGroup == "" || !hasSlash {
 		return false
 	}
-	switch suffix {
-	case "members", "search", "message-context", "topics", "history":
-		return true
-	}
-	return false
+	_, read := groupReads[suffix]
+	return read
 }
 
 func (h *Handler) authorizedDevice(w http.ResponseWriter, r *http.Request, body []byte) (authContext, bool) {
@@ -2557,17 +2515,6 @@ func (h *Handler) checkDeviceClient(w http.ResponseWriter, r *http.Request, grou
 		return false
 	}
 	return h.checkDeviceClientID(w, r, clientID)
-}
-
-// checkGroupRead authorizes reading groupID's messages. publicRead is the
-// result of handleGroupSubroute's publication check for a public reader, whose
-// client id is not bound to any device; every other caller goes through
-// device authorization.
-func (h *Handler) checkGroupRead(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID, clientID string, publicRead bool) bool {
-	if publicRead {
-		return true
-	}
-	return h.checkDeviceClient(w, r, groupID, clientID)
 }
 
 func (h *Handler) checkDeviceClientID(w http.ResponseWriter, r *http.Request, clientID string) bool {

@@ -128,18 +128,18 @@ func groupDir(root string, groupID entmoot.GroupID) (string, error) {
 // Exists reports whether groupID has a committed membership store. A store
 // that cannot be read counts as absent here; Open reports that failure.
 func Exists(root string, groupID entmoot.GroupID) bool {
-	committed, err := storeCommitted(root, groupID)
+	dir, err := groupDir(root, groupID)
+	if err != nil {
+		return false
+	}
+	committed, err := storeCommitted(filepath.Join(dir, storeFileName), groupID)
 	return committed && err == nil
 }
 
-// storeCommitted reports whether groupID has a committed membership store,
-// telling a missing one (false, nil) from one it could not read (an error).
-func storeCommitted(root string, groupID entmoot.GroupID) (bool, error) {
-	dir, err := groupDir(root, groupID)
-	if err != nil {
-		return false, err
-	}
-	path := filepath.Join(dir, storeFileName)
+// storeCommitted reports whether the store at path holds groupID's committed
+// membership, telling a missing one (false, nil) from one it could not read
+// (an error).
+func storeCommitted(path string, groupID entmoot.GroupID) (bool, error) {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	} else if err != nil {

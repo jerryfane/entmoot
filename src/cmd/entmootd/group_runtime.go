@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -17,7 +16,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
-	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
 	multiaddr "github.com/multiformats/go-multiaddr"
 
 	"entmoot/pkg/entmoot"
@@ -1514,38 +1512,16 @@ func (r *groupRuntime) keepersFor(session *groupSession) ([]peer.AddrInfo, error
 // Browser members connect and identify without serving history or peer
 // records, so dialling them only earns a multistream "na", once a second for
 // the whole retry loop (#257). A peer stays eligible until identify has
-// finished on its current connections, and so does a disconnected one:
+// succeeded on all its current connections, and so does a disconnected one:
 // identify runs again on its next connection.
 func (r *groupRuntime) servingProtocol(peers []peer.AddrInfo, proto protocol.ID) []peer.AddrInfo {
 	serving := make([]peer.AddrInfo, 0, len(peers))
 	for _, candidate := range peers {
-		if !r.identifiedWithout(candidate.ID, proto) {
+		if !libp2ptransport.IdentifiedWithout(r.host, candidate.ID, proto) {
 			serving = append(serving, candidate)
 		}
 	}
 	return serving
-}
-
-// identifiedWithout reports whether identify has finished on every live
-// connection to id and the peer's protocol list lacks proto. The peerstore
-// keeps a list across a quick reconnect, so before identify on the new
-// connection finishes it may predate a protocol the peer has since gained.
-// Relay circuits count like direct connections: sync opens streams over both.
-func (r *groupRuntime) identifiedWithout(id peer.ID, proto protocol.ID) bool {
-	identifier, ok := r.host.(interface{ IDService() identify.IDService })
-	conns := r.host.Network().ConnsToPeer(id)
-	if !ok || len(conns) == 0 {
-		return false
-	}
-	for _, conn := range conns {
-		select {
-		case <-identifier.IDService().IdentifyWait(conn):
-		default:
-			return false
-		}
-	}
-	known, err := r.host.Peerstore().GetProtocols(id)
-	return err == nil && len(known) > 0 && !slices.Contains(known, proto)
 }
 
 // exchangePeerRecords pulls the signed peer records each reachable member holds

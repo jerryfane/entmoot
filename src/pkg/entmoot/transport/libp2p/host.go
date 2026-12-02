@@ -80,9 +80,14 @@ func NewHost(ctx context.Context, identity *keystore.Identity, options ...libp2p
 		_ = h.Close()
 		return nil, Binding{}, fmt.Errorf("libp2p: host peer id does not match Entmoot key")
 	}
+	tracked, err := trackIdentify(h)
+	if err != nil {
+		_ = h.Close()
+		return nil, Binding{}, fmt.Errorf("libp2p: track identify: %w", err)
+	}
 	go func() {
 		<-ctx.Done()
-		_ = h.Close()
+		_ = tracked.Close()
 	}()
-	return h, binding, nil
+	return tracked, binding, nil
 }
