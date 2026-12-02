@@ -17,11 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - History catch-up skips a peer that does not serve history or peer records
-  only once identify has succeeded on all its current connections, so a peer
-  that gained the protocol and reconnected is no longer skipped on the
-  protocol list of its previous connection, including when identify on the
-  new connection fails. Peers reached over a relay circuit are checked too,
-  in the relay-only connectivity profile as well (#264).
+  only once identify has succeeded on all its current connections and none of
+  those identify answers advertised the protocol, so a peer that gained the
+  protocol and reconnected is no longer skipped on the protocol list of its
+  previous connection, including when identify on the new connection fails or
+  the peerstore refuses the new list (more than 128 protocols). Peers reached
+  over a relay circuit are checked too, in the relay-only connectivity profile
+  as well (#264).
 - A public-reader request for a published group whose local roster cannot be
   read answers the usual `404 group_not_found` instead of `500`, matching
   discovery, which already left that group out (#267).

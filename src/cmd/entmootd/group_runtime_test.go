@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -483,7 +484,36 @@ func TestServingProtocolChecksRelayedConnections(t *testing.T) {
 			if state := node.Network().Connectedness(member.ID()); state != network.Limited {
 				t.Fatalf("want only a relay circuit to the member, got %s", state)
 			}
-			waitSkipped(t, &groupRuntime{host: node}, member.ID(), libp2ptransport.HistoryProtocol)
+			runtime := &groupRuntime{host: node}
+			waitSkipped(t, runtime, member.ID(), libp2ptransport.HistoryProtocol)
+
+			// The member starts serving history among more protocols than
+			// the peerstore holds (128), and reconnects. The peerstore refuses
+			// the new list and keeps the first connection's, but the new
+			// connection's identify advertised history.
+			if err := node.Network().ClosePeer(member.ID()); err != nil {
+				t.Fatal(err)
+			}
+			if err := member.Network().ClosePeer(node.ID()); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 130 {
+				member.SetStreamHandler(protocol.ID(fmt.Sprintf("/entmoot/test/%d", i)), func(s network.Stream) { _ = s.Reset() })
+			}
+			member.SetStreamHandler(libp2ptransport.HistoryProtocol, func(s network.Stream) { _ = s.Close() })
+			if err := node.Connect(ctx, peer.AddrInfo{ID: member.ID(), Addrs: []multiaddr.Multiaddr{circuit}}); err != nil {
+				t.Fatal(err)
+			}
+			// Skipped for a protocol it lacks: identify finished on every
+			// current connection.
+			waitSkipped(t, runtime, member.ID(), "/entmoot/test/unserved")
+			known, err := node.Peerstore().GetProtocols(member.ID())
+			if err != nil || len(known) == 0 || slices.Contains(known, libp2ptransport.HistoryProtocol) {
+				t.Fatalf("want the first connection's protocol list, got %v (%v)", known, err)
+			}
+			if got := runtime.servingProtocol([]peer.AddrInfo{{ID: member.ID()}}, libp2ptransport.HistoryProtocol); len(got) != 1 {
+				t.Fatal("member skipped on the peerstore's protocol list although its identify advertised history")
+			}
 		})
 	}
 }

@@ -872,7 +872,7 @@ func (h *Handler) handleGroupSubroute(w http.ResponseWriter, r *http.Request) bo
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return true
 	}
-	if read, ok := groupReads[suffix]; ok {
+	if read, ok := publicGroupReads[suffix]; ok {
 		h.serveGroupRead(w, r, groupID, read)
 		return true
 	}
@@ -1048,16 +1048,19 @@ func (h *Handler) handleGetGroupPolicy(w http.ResponseWriter, r *http.Request, g
 	h.writeJSON(w, r, http.StatusOK, raw)
 }
 
-// groupRead is a read subroute of a group. Together they are the whole group
-// surface a public reader's route allowlist reaches.
-type groupRead struct {
+// publicGroupRead is a group read open to public readers. Every entry of
+// publicGroupReads is reachable with a public-reader token for any published
+// group; an operator-only read must be routed elsewhere.
+type publicGroupRead struct {
 	// byClient reads name a client_id, which a device caller must be
 	// authorized for; listing members needs only access to the group.
 	byClient bool
 	serve    func(*Handler, http.ResponseWriter, *http.Request, entmoot.GroupID)
 }
 
-var groupReads = map[string]groupRead{
+// publicGroupReads is the whole group surface a public reader reaches: adding
+// an entry grants public readers that read.
+var publicGroupReads = map[string]publicGroupRead{
 	"members":         {serve: (*Handler).handleListMembers},
 	"history":         {byClient: true, serve: (*Handler).handleGroupHistory},
 	"message-context": {byClient: true, serve: (*Handler).handleGroupMessageContext},
@@ -1069,7 +1072,7 @@ var groupReads = map[string]groupRead{
 // hands the handler the authorized group. A public reader's whole grant is the
 // publication check for groupID; device and bearer callers need access to the
 // group and, for a client read, to its client_id.
-func (h *Handler) serveGroupRead(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID, read groupRead) {
+func (h *Handler) serveGroupRead(w http.ResponseWriter, r *http.Request, groupID entmoot.GroupID, read publicGroupRead) {
 	auth := authFromContext(r)
 	if auth.publicReader && !h.checkPublicReaderGroup(w, r, groupID) {
 		return
@@ -2309,7 +2312,7 @@ func publicReaderRouteAllowed(r *http.Request) bool {
 	if escapedGroup == "" || !hasSlash {
 		return false
 	}
-	_, read := groupReads[suffix]
+	_, read := publicGroupReads[suffix]
 	return read
 }
 

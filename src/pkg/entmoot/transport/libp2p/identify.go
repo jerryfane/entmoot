@@ -1,6 +1,8 @@
 package libp2ptransport
 
 import (
+	"context"
+	"fmt"
 	"slices"
 	"sync"
 
@@ -11,57 +13,52 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 )
 
-// identifiedHost records the live connections on which Identify succeeded.
-// libp2p closes IdentifyWait whether Identify succeeded or failed, and the
-// peerstore keeps a peer's protocol list across reconnects, so only a success
-// on the current connection shows that list is current.
+// identifiedHost records, for each live connection, the protocols the peer
+// advertised in the last successful Identify (or push) on it. The shared
+// peerstore list is no evidence: libp2p closes IdentifyWait whether Identify
+// succeeded or failed, the list survives reconnects, and a peerstore that
+// refuses a long list keeps the old one while libp2p still reports success.
 type identifiedHost struct {
 	host.Host
 	events   event.Subscription
 	notifiee *network.NotifyBundle
 
 	mu         sync.Mutex
-	identified map[network.Conn]struct{}
+	advertised map[network.Conn][]protocol.ID
 }
 
-// identifyStatus is implemented by every host NewHost and NewConfiguredHost
-// return.
-type identifyStatus interface {
-	identifiedOn(network.Conn) bool
-}
-
-func trackIdentify(h host.Host) (*identifiedHost, error) {
+// trackIdentify wraps the host a constructor returns, after every other
+// wrapper, and closes it once ctx ends. On error it closes h.
+func trackIdentify(ctx context.Context, h host.Host) (host.Host, error) {
 	events, err := h.EventBus().Subscribe(new(event.EvtPeerIdentificationCompleted))
 	if err != nil {
-		return nil, err
+		_ = h.Close()
+		return nil, fmt.Errorf("libp2p: track identify: %w", err)
 	}
-	tracked := &identifiedHost{Host: h, events: events, identified: make(map[network.Conn]struct{})}
+	tracked := &identifiedHost{Host: h, events: events, advertised: make(map[network.Conn][]protocol.ID)}
 	tracked.notifiee = &network.NotifyBundle{DisconnectedF: func(_ network.Network, conn network.Conn) {
 		tracked.mu.Lock()
-		delete(tracked.identified, conn)
+		delete(tracked.advertised, conn)
 		tracked.mu.Unlock()
 	}}
 	h.Network().Notify(tracked.notifiee)
 	go func() {
 		for e := range events.Out() {
-			conn := e.(event.EvtPeerIdentificationCompleted).Conn
+			completed := e.(event.EvtPeerIdentificationCompleted)
 			tracked.mu.Lock()
 			// A connection closed before its event arrived has already had
 			// its disconnect notification.
-			if !conn.IsClosed() {
-				tracked.identified[conn] = struct{}{}
+			if !completed.Conn.IsClosed() {
+				tracked.advertised[completed.Conn] = completed.Protocols
 			}
 			tracked.mu.Unlock()
 		}
 	}()
+	go func() {
+		<-ctx.Done()
+		_ = tracked.Close()
+	}()
 	return tracked, nil
-}
-
-func (h *identifiedHost) identifiedOn(conn network.Conn) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	_, ok := h.identified[conn]
-	return ok
 }
 
 func (h *identifiedHost) Close() error {
@@ -71,22 +68,23 @@ func (h *identifiedHost) Close() error {
 }
 
 // IdentifiedWithout reports whether Identify succeeded on every live
-// connection to id, relay circuits included, and the peer's protocol list
-// lacks proto. A disconnected peer, or one whose Identify is pending or
-// failed on a current connection, may serve proto under a list it has since
-// outgrown, so it is not reported. Hosts not built by NewHost or
-// NewConfiguredHost report false.
+// connection to id, relay circuits included, and none of those Identify
+// answers advertised proto. A disconnected peer, or one with a connection
+// whose Identify is pending or failed, is not reported: it may serve proto
+// now. Hosts not built by NewHost or NewConfiguredHost report false.
 func IdentifiedWithout(h host.Host, id peer.ID, proto protocol.ID) bool {
-	status, ok := h.(identifyStatus)
+	tracked, ok := h.(*identifiedHost)
 	conns := h.Network().ConnsToPeer(id)
 	if !ok || len(conns) == 0 {
 		return false
 	}
+	tracked.mu.Lock()
+	defer tracked.mu.Unlock()
 	for _, conn := range conns {
-		if !status.identifiedOn(conn) {
+		protocols, identified := tracked.advertised[conn]
+		if !identified || slices.Contains(protocols, proto) {
 			return false
 		}
 	}
-	known, err := h.Peerstore().GetProtocols(id)
-	return err == nil && len(known) > 0 && !slices.Contains(known, proto)
+	return true
 }
