@@ -194,7 +194,7 @@ func NewConfiguredHost(ctx context.Context, identity *keystore.Identity, cfg Hos
 		privateHost = &relayOnlyHost{addresses: privateAddresses}
 		hostCtx, privateHost.cancel = context.WithCancel(ctx)
 	}
-	h, binding, err := NewHost(hostCtx, identity, options...)
+	h, binding, err := newHost(identity, options...)
 	if err != nil {
 		if privateHost != nil {
 			privateHost.cancel()
@@ -209,6 +209,9 @@ func NewConfiguredHost(ctx context.Context, identity *keystore.Identity, cfg Hos
 	if privateHost != nil {
 		privateHost.Host = h
 		h = privateHost
+	}
+	if h, err = trackIdentify(ctx, h); err != nil {
+		return nil, Binding{}, err
 	}
 	if relayAddrs != nil {
 		if err := relayAddrs.watch(hostCtx, h.EventBus()); err != nil {

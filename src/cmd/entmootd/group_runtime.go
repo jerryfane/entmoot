@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -1401,9 +1400,6 @@ func (r *groupRuntime) catchUp(ctx context.Context, session *groupSession) {
 		r.logger.Warn("libp2p history catch-up: load peers", slog.String("group_id", session.groupID.String()), slog.String("err", err.Error()))
 		return
 	}
-	if len(r.servingProtocol(keepers, libp2ptransport.HistoryProtocol)) == 0 {
-		return
-	}
 	var summary libp2ptransport.SyncSummary
 	var lastErr string
 	policyMessages := &policyMessageStore{MessageStore: r.notify, group: session.group, policies: r.policyStore}
@@ -1413,6 +1409,9 @@ retry:
 		// peer while this loop waits.
 		serving := r.servingProtocol(keepers, libp2ptransport.HistoryProtocol)
 		if len(serving) == 0 {
+			if attempt == 0 {
+				return
+			}
 			break
 		}
 		progress := libp2ptransport.SyncFromKeepers(ctx, r.host, session.groupID, serving, policyMessages, func(message entmoot.Message, proof *merkle.Proof) error {
@@ -1509,21 +1508,18 @@ func (r *groupRuntime) keepersFor(session *groupSession) ([]peer.AddrInfo, error
 	return keepers, nil
 }
 
-// servingProtocol drops connected peers whose identify shows they do not serve
-// proto. Browser members connect and identify without serving history or peer
+// servingProtocol drops peers whose identify shows they do not serve proto.
+// Browser members connect and identify without serving history or peer
 // records, so dialling them only earns a multistream "na", once a second for
-// the whole retry loop (#257). A peer not yet identified stays eligible, and so
-// does a disconnected one: identify runs again on its next connection.
+// the whole retry loop (#257). A peer stays eligible until identify has
+// succeeded on all its current connections, and so does a disconnected one:
+// identify runs again on its next connection.
 func (r *groupRuntime) servingProtocol(peers []peer.AddrInfo, proto protocol.ID) []peer.AddrInfo {
 	serving := make([]peer.AddrInfo, 0, len(peers))
 	for _, candidate := range peers {
-		if r.host.Network().Connectedness(candidate.ID) == network.Connected {
-			known, err := r.host.Peerstore().GetProtocols(candidate.ID)
-			if err == nil && len(known) > 0 && !slices.Contains(known, proto) {
-				continue
-			}
+		if !libp2ptransport.IdentifiedWithout(r.host, candidate.ID, proto) {
+			serving = append(serving, candidate)
 		}
-		serving = append(serving, candidate)
 	}
 	return serving
 }

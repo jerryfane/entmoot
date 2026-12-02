@@ -58,8 +58,22 @@ func VerifyBinding(publicKey []byte, memberID entmoot.MemberID, peerID peer.ID) 
 // NewHost reuses the persisted Entmoot private key as the libp2p secure-host
 // identity. Application authorization remains a separate roster/invite layer.
 // WebSocket addresses by name are left for an applicable environment proxy to
-// resolve; see proxiedDNSResolver.
+// resolve; see proxiedDNSResolver. The host closes once ctx ends.
 func NewHost(ctx context.Context, identity *keystore.Identity, options ...libp2p.Option) (host.Host, Binding, error) {
+	h, binding, err := newHost(identity, options...)
+	if err != nil {
+		return nil, Binding{}, err
+	}
+	tracked, err := trackIdentify(ctx, h)
+	if err != nil {
+		return nil, Binding{}, err
+	}
+	return tracked, binding, nil
+}
+
+// newHost builds the libp2p host. Constructors finish with trackIdentify
+// around the host they return.
+func newHost(identity *keystore.Identity, options ...libp2p.Option) (host.Host, Binding, error) {
 	if identity == nil || len(identity.PrivateKey) != ed25519.PrivateKeySize {
 		return nil, Binding{}, fmt.Errorf("libp2p: valid Entmoot identity is required")
 	}
@@ -80,9 +94,5 @@ func NewHost(ctx context.Context, identity *keystore.Identity, options ...libp2p
 		_ = h.Close()
 		return nil, Binding{}, fmt.Errorf("libp2p: host peer id does not match Entmoot key")
 	}
-	go func() {
-		<-ctx.Done()
-		_ = h.Close()
-	}()
 	return h, binding, nil
 }

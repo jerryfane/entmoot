@@ -6,16 +6,23 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	libp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/event"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	relayclient "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
+	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
+	multiaddr "github.com/multiformats/go-multiaddr"
 
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/canonical"
@@ -277,20 +284,7 @@ func TestGroupRuntimeCatchUpSkipsConnectedMemberWithoutHistory(t *testing.T) {
 	if err := browser.Connect(ctx, peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	for {
-		known, err := node.Peerstore().SupportsProtocols(browser.ID(), "/test/browser-only/1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(known) == 1 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("node never identified the browser member")
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
+	waitSkipped(t, &groupRuntime{host: node}, browser.ID(), libp2ptransport.HistoryProtocol)
 
 	messages, err := store.OpenSQLite(root)
 	if err != nil {
@@ -316,6 +310,239 @@ func TestGroupRuntimeCatchUpSkipsConnectedMemberWithoutHistory(t *testing.T) {
 	session.catchup.Unlock()
 	if got := proposals.Load(); got != 0 {
 		t.Fatalf("catch-up proposed history or peer records %d times to a member that serves neither", got)
+	}
+}
+
+func TestServingProtocolKeepsReconnectedPeerUntilIdentifyFinishes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	nodeIdentity, _ := mustDaemonIdentity(t)
+	memberIdentity, _ := mustDaemonIdentity(t)
+	node, _, err := libp2ptransport.NewHost(ctx, nodeIdentity, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	member, _, err := libp2ptransport.NewHost(ctx, memberIdentity, libp2p.NoListenAddrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer member.Close()
+	runtime := &groupRuntime{host: node}
+	nodeInfo := peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()}
+	candidates := []peer.AddrInfo{{ID: member.ID()}}
+
+	if err := member.Connect(ctx, nodeInfo); err != nil {
+		t.Fatal(err)
+	}
+	waitSkipped(t, runtime, member.ID(), libp2ptransport.HistoryProtocol)
+	if got := runtime.servingProtocol(candidates, libp2ptransport.HistoryProtocol); len(got) != 0 {
+		t.Fatalf("identified member without history kept: %v", got)
+	}
+
+	// Reconnect with the member's identify answer held back: the node's
+	// peerstore still has the list from the first connection, which the
+	// member may have outgrown.
+	if err := node.Network().ClosePeer(member.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := member.Network().ClosePeer(node.ID()); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	member.SetStreamHandler(identify.ID, func(s network.Stream) {
+		<-release
+		_ = s.Reset()
+	})
+	if err := member.Connect(ctx, nodeInfo); err != nil {
+		t.Fatal(err)
+	}
+	waitConnected(ctx, t, node, member.ID())
+	known, err := node.Peerstore().GetProtocols(member.ID())
+	if err != nil || len(known) == 0 || slices.Contains(known, libp2ptransport.HistoryProtocol) {
+		t.Fatalf("want the first connection's protocol list, got %v (%v)", known, err)
+	}
+	if got := runtime.servingProtocol(candidates, libp2ptransport.HistoryProtocol); len(got) != 1 {
+		t.Fatal("member skipped on its previous connection's protocol list before identify finished")
+	}
+}
+
+func TestServingProtocolKeepsPeerWhoseIdentifyFailed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	nodeIdentity, _ := mustDaemonIdentity(t)
+	memberIdentity, _ := mustDaemonIdentity(t)
+	node, _, err := libp2ptransport.NewHost(ctx, nodeIdentity, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	member, _, err := libp2ptransport.NewHost(ctx, memberIdentity, libp2p.NoListenAddrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer member.Close()
+	runtime := &groupRuntime{host: node}
+	nodeInfo := peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()}
+	candidates := []peer.AddrInfo{{ID: member.ID()}}
+
+	if err := member.Connect(ctx, nodeInfo); err != nil {
+		t.Fatal(err)
+	}
+	waitSkipped(t, runtime, member.ID(), libp2ptransport.HistoryProtocol)
+
+	// The member starts serving history and reconnects, and identify on the
+	// new connection fails. Push is off on the node, so the only list it has
+	// is the first connection's.
+	node.RemoveStreamHandler(identify.IDPush)
+	if err := node.Network().ClosePeer(member.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := member.Network().ClosePeer(node.ID()); err != nil {
+		t.Fatal(err)
+	}
+	member.SetStreamHandler(libp2ptransport.HistoryProtocol, func(s network.Stream) { _ = s.Close() })
+	member.SetStreamHandler(identify.ID, func(s network.Stream) { _ = s.Reset() })
+	failures, err := node.EventBus().Subscribe(new(event.EvtPeerIdentificationFailed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer failures.Close()
+	if err := member.Connect(ctx, nodeInfo); err != nil {
+		t.Fatal(err)
+	}
+	for failed := false; !failed; {
+		select {
+		case e := <-failures.Out():
+			failed = e.(event.EvtPeerIdentificationFailed).Peer == member.ID()
+		case <-ctx.Done():
+			t.Fatal("identify on the new connection did not fail")
+		}
+	}
+	known, err := node.Peerstore().GetProtocols(member.ID())
+	if err != nil || len(known) == 0 || slices.Contains(known, libp2ptransport.HistoryProtocol) {
+		t.Fatalf("want the first connection's protocol list, got %v (%v)", known, err)
+	}
+	if got := runtime.servingProtocol(candidates, libp2ptransport.HistoryProtocol); len(got) != 1 {
+		t.Fatal("member skipped on its previous connection's protocol list after identify failed")
+	}
+	stream, err := node.NewStream(ctx, member.ID(), libp2ptransport.HistoryProtocol)
+	if err != nil {
+		t.Fatalf("member does serve history: %v", err)
+	}
+	_ = stream.Close()
+}
+
+func TestServingProtocolChecksRelayedConnections(t *testing.T) {
+	for _, profile := range []struct {
+		name    string
+		newNode func(context.Context, *keystore.Identity, peer.AddrInfo) (host.Host, error)
+	}{
+		{"basic host", func(ctx context.Context, identity *keystore.Identity, _ peer.AddrInfo) (host.Host, error) {
+			node, _, err := libp2ptransport.NewHost(ctx, identity, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+			return node, err
+		}},
+		// The daemon's relay-only profile wraps the libp2p host.
+		{"relay-only configured host", func(ctx context.Context, identity *keystore.Identity, relay peer.AddrInfo) (host.Host, error) {
+			node, _, err := libp2ptransport.NewConfiguredHost(ctx, identity, libp2ptransport.HostConfig{
+				Mode: libp2ptransport.RelayOnlyConnectivity, ControlledRelays: []peer.AddrInfo{relay},
+			})
+			return node, err
+		}},
+	} {
+		t.Run(profile.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			relayIdentity, _ := mustDaemonIdentity(t)
+			memberIdentity, _ := mustDaemonIdentity(t)
+			nodeIdentity, _ := mustDaemonIdentity(t)
+			relayHost, _, err := libp2ptransport.NewHost(ctx, relayIdentity, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+				libp2p.ForceReachabilityPublic(), libp2p.EnableRelayService())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer relayHost.Close()
+			relay := peer.AddrInfo{ID: relayHost.ID(), Addrs: relayHost.Addrs()}
+			member, _, err := libp2ptransport.NewHost(ctx, memberIdentity, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer member.Close()
+			if _, err := relayclient.Reserve(ctx, member, relay); err != nil {
+				t.Fatal(err)
+			}
+			node, err := profile.newNode(ctx, nodeIdentity, relay)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer node.Close()
+			circuit := relay.Addrs[0].Encapsulate(multiaddr.StringCast("/p2p/" + relay.ID.String() + "/p2p-circuit"))
+			if err := node.Connect(ctx, peer.AddrInfo{ID: member.ID(), Addrs: []multiaddr.Multiaddr{circuit}}); err != nil {
+				t.Fatal(err)
+			}
+			if state := node.Network().Connectedness(member.ID()); state != network.Limited {
+				t.Fatalf("want only a relay circuit to the member, got %s", state)
+			}
+			runtime := &groupRuntime{host: node}
+			waitSkipped(t, runtime, member.ID(), libp2ptransport.HistoryProtocol)
+
+			// The member starts serving history among more protocols than
+			// the peerstore holds (128), and reconnects. The peerstore refuses
+			// the new list and keeps the first connection's, but the new
+			// connection's identify advertised history.
+			if err := node.Network().ClosePeer(member.ID()); err != nil {
+				t.Fatal(err)
+			}
+			if err := member.Network().ClosePeer(node.ID()); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 130 {
+				member.SetStreamHandler(protocol.ID(fmt.Sprintf("/entmoot/test/%d", i)), func(s network.Stream) { _ = s.Reset() })
+			}
+			member.SetStreamHandler(libp2ptransport.HistoryProtocol, func(s network.Stream) { _ = s.Close() })
+			if err := node.Connect(ctx, peer.AddrInfo{ID: member.ID(), Addrs: []multiaddr.Multiaddr{circuit}}); err != nil {
+				t.Fatal(err)
+			}
+			// Skipped for a protocol it lacks: identify finished on every
+			// current connection.
+			waitSkipped(t, runtime, member.ID(), "/entmoot/test/unserved")
+			known, err := node.Peerstore().GetProtocols(member.ID())
+			if err != nil || len(known) == 0 || slices.Contains(known, libp2ptransport.HistoryProtocol) {
+				t.Fatalf("want the first connection's protocol list, got %v (%v)", known, err)
+			}
+			if got := runtime.servingProtocol([]peer.AddrInfo{{ID: member.ID()}}, libp2ptransport.HistoryProtocol); len(got) != 1 {
+				t.Fatal("member skipped on the peerstore's protocol list although its identify advertised history")
+			}
+		})
+	}
+}
+
+// waitSkipped waits until servingProtocol drops id for proto: identify runs
+// in the background once a connection opens.
+func waitSkipped(t *testing.T, r *groupRuntime, id peer.ID, proto protocol.ID) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(r.servingProtocol([]peer.AddrInfo{{ID: id}}, proto)) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("peer identified without %s kept", proto)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitConnected waits until h holds a connection to id.
+func waitConnected(ctx context.Context, t *testing.T, h host.Host, id peer.ID) []network.Conn {
+	t.Helper()
+	for {
+		if conns := h.Network().ConnsToPeer(id); len(conns) > 0 {
+			return conns
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("no connection")
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 

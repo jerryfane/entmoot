@@ -572,8 +572,8 @@ func TestESPMemberConnectDisabledByDefault(t *testing.T) {
 		t.Fatalf("default serve config allowMemberConnect = %v, want false", cfg.allowMemberConnect)
 	}
 	cfg, _, _ = parseESPServeConfig([]string{"-auth-mode", "bearer", "-token", "x", "-allow-member-connect"})
-	if err := validateESPServeConfig(cfg); err == nil {
-		t.Fatal("member connect with bearer-only auth validated")
+	if _, err := prepareESPServeConfig(cfg); err == nil {
+		t.Fatal("member connect with bearer-only auth prepared")
 	}
 }
 

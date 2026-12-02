@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"flag"
 	"fmt"
@@ -133,30 +132,19 @@ func parseESPServeConfig(args []string) (espServeConfig, int, bool) {
 	return cfg, exitOK, true
 }
 
-func validateESPServeConfig(cfg espServeConfig) error {
-	_, err := prepareESPServeConfig(cfg)
-	return err
-}
-
+// prepareESPServeConfig validates cfg before any daemon resource opens and
+// returns it with the auth mode made effective and the public-reader token
+// resolved (its file path cleared).
 func prepareESPServeConfig(cfg espServeConfig) (espServeConfig, error) {
-	mode := esphttp.AuthMode(cfg.authMode)
-	switch mode {
-	case esphttp.AuthModeBearer, esphttp.AuthModeDevice, esphttp.AuthModeDual:
-	default:
-		return espServeConfig{}, fmt.Errorf("unknown -auth-mode %q", cfg.authMode)
-	}
-	if (mode == esphttp.AuthModeBearer || mode == esphttp.AuthModeDual) && cfg.token == "" {
-		return espServeConfig{}, errors.New("-token or ENTMOOT_ESP_TOKEN is required")
-	}
 	publicReaderToken, err := resolvePublicReaderToken(cfg)
 	if err != nil {
 		return espServeConfig{}, err
 	}
-	if (mode == esphttp.AuthModeBearer || mode == esphttp.AuthModeDual) && publicReaderToken != "" &&
-		(subtle.ConstantTimeCompare([]byte(publicReaderToken), []byte(cfg.token)) == 1 ||
-			subtle.ConstantTimeCompare([]byte(publicReaderToken), []byte(strings.TrimSpace(cfg.token))) == 1) {
-		return espServeConfig{}, errors.New("public reader token must not match operator token")
+	mode, publicReaderToken, err := esphttp.ValidateCredentials(esphttp.AuthMode(cfg.authMode), cfg.token, publicReaderToken)
+	if err != nil {
+		return espServeConfig{}, err
 	}
+	cfg.authMode = string(mode)
 	cfg.publicReaderToken = publicReaderToken
 	cfg.publicReaderTokenFile = ""
 	if cfg.allowMemberConnect && mode != esphttp.AuthModeDevice && mode != esphttp.AuthModeDual {

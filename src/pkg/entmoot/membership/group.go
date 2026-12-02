@@ -38,6 +38,9 @@ var (
 	ErrLegacyOnly = errors.New("membership: group has no checkpoint yet")
 	// ErrExists means a store is already present where one was to be created.
 	ErrExists = errors.New("membership: group store already exists")
+	// ErrNoStore means the group has no committed membership store (and no
+	// legacy roster either: that is ErrLegacyOnly).
+	ErrNoStore = errors.New("membership: group has no membership store")
 )
 
 // Group is a group's membership: the checkpoints and records this node holds,
@@ -104,24 +107,30 @@ type Group struct {
 	closeOnce sync.Once
 }
 
-// Open loads a group's membership store. A group that still has only the
-// linear roster chain returns ErrLegacyOnly, so the caller can wait for its
-// first checkpoint instead of inventing one.
+// Open loads a group's membership store. A group with no store returns
+// ErrNoStore, and one that still has only the linear roster chain returns
+// ErrLegacyOnly, so the caller can wait for its first checkpoint instead of
+// inventing one. Any other error means the store could not be read.
 func Open(root string, groupID entmoot.GroupID) (*Group, error) {
 	dir, err := groupDir(root, groupID)
 	if err != nil {
 		return nil, err
 	}
-	if !Exists(root, groupID) {
+	path := filepath.Join(dir, storeFileName)
+	committed, err := storeCommitted(path, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if !committed {
 		if LegacyExists(root, groupID) {
 			return nil, fmt.Errorf("%w: group %s", ErrLegacyOnly, groupID.String())
 		}
-		return nil, fmt.Errorf("membership: group %s has no membership store", groupID.String())
+		return nil, fmt.Errorf("%w: group %s", ErrNoStore, groupID.String())
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("membership: mkdir %q: %w", dir, err)
 	}
-	db, err := openStoreDB(filepath.Join(dir, storeFileName))
+	db, err := openStoreDB(path)
 	if err != nil {
 		return nil, err
 	}
