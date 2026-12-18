@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -136,5 +138,97 @@ func TestSQLiteConcurrentPutsShareATransaction(t *testing.T) {
 	// The leader's message, then everything that queued behind it.
 	if got := after.Transactions - before.Transactions; got != 2 {
 		t.Fatalf("%d messages took %d transactions, want 2", fresh, got)
+	}
+}
+
+// When another process holds the database's write lock past the busy
+// timeout, a shared transaction fails for every message in it at once; it
+// must not retry each message alone, waiting out the timeout once per
+// message (#303).
+func TestSQLiteBatchFailsTogetherOnALockHeldElsewhere(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	gid := randGroupID(t)
+	if _, err := s.Put(ctx, gid, mkMsg(t, gid, testAuthor(1, 1), 1, "first")); err != nil {
+		t.Fatal(err)
+	}
+
+	other, err := sql.Open("sqlite", filepath.Join(s.groupsDir, gid.DirName(), "messages.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	lock, err := other.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lock.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = lock.ExecContext(ctx, "ROLLBACK"); _ = lock.Close() })
+
+	db, err := s.dbFor(gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const busy = 200 * time.Millisecond
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = 200"); err != nil {
+		t.Fatal(err)
+	}
+
+	commit := s.committer(gid)
+	waitFor := func(done func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			commit.mu.Lock()
+			ok := done()
+			commit.mu.Unlock()
+			if ok {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for the queue")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	const queued = 60
+	errs := make([]error, queued+1)
+	var wg sync.WaitGroup
+	put := func(i int) {
+		m := mkMsg(t, gid, testAuthor(uint32(i)+2, byte(i)), int64(10+i), "m")
+		wg.Go(func() { _, errs[i] = s.Put(ctx, gid, m) })
+	}
+	put(0)
+	waitFor(func() bool { return commit.busy && len(commit.pending) == 0 })
+	for i := 1; i <= queued; i++ {
+		put(i)
+	}
+	waitFor(func() bool { return len(commit.pending) == queued })
+	start := time.Now()
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	for i, err := range errs {
+		if err == nil {
+			t.Fatalf("Put %d succeeded while another process held the write lock", i)
+		}
+	}
+	// The leader alone, then one shared attempt: two timeouts. Retrying the
+	// batch message by message would take queued+2.
+	if elapsed > 15*busy {
+		t.Fatalf("Puts failed after %s, more than 15 busy timeouts of %s", elapsed, busy)
 	}
 }
