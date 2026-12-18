@@ -362,13 +362,25 @@ func isRuntimeDaemonSubcommand(arg string) bool {
 	return arg == "serve" || arg == "join"
 }
 
+// runtimeGlobalFlags is the daemon's own global FlagSet, used only to ask
+// which flags take a value.
+var runtimeGlobalFlags = func() *flag.FlagSet {
+	fs := flag.NewFlagSet("entmootd", flag.ContinueOnError)
+	registerGlobalFlags(fs, &globalFlags{})
+	return fs
+}()
+
+// runtimeGlobalFlagTakesValue reports whether a daemon global flag consumes
+// the next argument when written without "=". Bool flags do not.
 func runtimeGlobalFlagTakesValue(name string) bool {
-	switch name {
-	case "identity", "data", "listen-port", "log-level", "connectivity", "controlled-relay", "control-transport":
-		return true
-	default:
+	f := runtimeGlobalFlags.Lookup(name)
+	if f == nil {
 		return false
 	}
+	if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+		return false
+	}
+	return true
 }
 
 func parseFlagValue(args []string, name string) string {

@@ -241,11 +241,12 @@ func (s *SyncServer) removalRecordFor(stream network.Stream, groupID entmoot.Gro
 }
 
 func (s *SyncServer) writeMembership(stream network.Stream, response MembershipSyncResponse) {
-	if err := encodeJSONLimit(stream, response, maxMembershipResponse); err != nil {
+	err := encodeJSONLimit(stream, response, maxMembershipResponse)
+	if errors.Is(err, errAnswerTooLarge) {
 		// The only honest fallback is the error code itself: the bodies did
 		// not fit, and a caller that hears nothing cannot tell this from a
 		// dead peer.
-		_ = encodeJSONLimit(stream, MembershipSyncResponse{
+		err = encodeJSONLimit(stream, MembershipSyncResponse{
 			Version:   1,
 			RequestID: response.RequestID,
 			GroupID:   response.GroupID,
@@ -253,6 +254,7 @@ func (s *SyncServer) writeMembership(stream network.Stream, response MembershipS
 			Error:     SyncResourceExhausted,
 		}, maxMembershipResponse)
 	}
+	resetOnWriteError(stream, err)
 }
 
 // RequestMembership performs one membership exchange with a peer.
@@ -721,5 +723,5 @@ func (s *SyncServer) handleMembershipPush(stream network.Stream) {
 }
 
 func (s *SyncServer) writePush(stream network.Stream, response MembershipPushResponse) {
-	_ = encodeJSONLimit(stream, response, maxSyncRequestBytes)
+	resetOnWriteError(stream, encodeJSONLimit(stream, response, maxSyncRequestBytes))
 }

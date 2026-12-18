@@ -109,7 +109,10 @@ Application hosts enforce hard admission limits of 64 total connections (set
 with `-max-conns`, 1..1024, shared by every group on the host), eight
 connections per peer, and 64 streams per peer; a host running `-relay-service`
 raises only its total by one connection per distinct allowlisted peer, so relay
-clients cannot crowd out the daemon's own group peers. Frame caps remain 8 KiB
+clients cannot crowd out the daemon's own group peers. Each webrtc-direct
+connection reserves about 2.6 MiB of buffer memory, so a node at `-max-conns
+1024` should budget roughly 2.7 GiB for connections alone; the daemon sizes
+its libp2p memory limit to the cap instead of to host RAM. Frame caps remain 8 KiB
 for sync requests, 4 MiB for a membership answer, 128 KiB for history lists,
 and 384 KiB for history bodies. Relay circuit duration, byte budgets, and
 admission policy remain operator-controlled; restrictive relay policies can

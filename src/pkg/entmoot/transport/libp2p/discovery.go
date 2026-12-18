@@ -39,11 +39,14 @@ const (
 	// service's budget is added on top (relayConnectionBudget).
 	DefaultMaxConnections = 64
 	// MaxConnectionsCeiling bounds an operator-set cap, so a typo cannot
-	// remove the admission limit. A webrtc-direct browser connection costs
-	// roughly 1 MiB of daemon memory.
+	// remove the admission limit.
 	MaxConnectionsCeiling = 1024
 	maxPeerConnections    = 8
 	maxPeerStreams        = 64
+	// webrtcConnReservation is the memory go-libp2p's webrtc-direct listener
+	// reserves for each connection - its SCTP receive buffer, 10 x 257 KiB -
+	// at medium priority (p2p/transport/webrtc/listener.go).
+	webrtcConnReservation = 10 * (256<<10 + 1<<10)
 )
 
 // ValidateMaxConnections reports whether n is an acceptable operator-set
@@ -53,6 +56,33 @@ func ValidateMaxConnections(n int) error {
 		return fmt.Errorf("libp2p: max connections %d out of range 1..%d", n, MaxConnectionsCeiling)
 	}
 	return nil
+}
+
+// hostResourceLimits sizes the resource manager for hostConns connections on
+// top of the machine-scaled defaults. System memory is raised when the scaled
+// default is too small for hostConns webrtc-direct browsers to each get their
+// medium-priority reservation; otherwise a small host's RAM, not the
+// operator's cap, would decide how many browsers get in.
+func hostResourceLimits(hostConns int, scaled rcmgr.ConcreteLimitConfig) rcmgr.ConcreteLimitConfig {
+	limits := rcmgr.PartialLimitConfig{
+		System: rcmgr.ResourceLimits{
+			Conns: rcmgr.LimitVal(hostConns), ConnsInbound: rcmgr.LimitVal(hostConns), ConnsOutbound: rcmgr.LimitVal(hostConns),
+		},
+		PeerDefault: rcmgr.ResourceLimits{
+			Conns: maxPeerConnections, ConnsInbound: maxPeerConnections, ConnsOutbound: maxPeerConnections,
+			Streams: maxPeerStreams, StreamsInbound: maxPeerStreams, StreamsOutbound: maxPeerStreams,
+		},
+	}
+	built := limits.Build(scaled)
+	// A medium-priority reservation succeeds only while usage stays within
+	// (1+priority)/256 of the limit; round up so the last one fits too.
+	share := 1 + int64(network.ReservationPriorityMedium)
+	need := (int64(hostConns)*webrtcConnReservation*256 + share - 1) / share
+	if current := built.ToPartialLimitConfig().System.Memory; current > 0 && int64(current) < need {
+		limits.System.Memory = rcmgr.LimitVal64(need)
+		built = limits.Build(scaled)
+	}
+	return built
 }
 
 // relayConnectionBudget is how many connections a relay service can add to
@@ -89,8 +119,10 @@ type HostConfig struct {
 	// while a relay has to publish one.
 	RelayService *RelayServerConfig
 	// MaxConnections caps the host's connections across all its groups; zero
-	// means DefaultMaxConnections. The connection manager starts trimming at
-	// three quarters of it.
+	// means DefaultMaxConnections, so HostConfig literals that do not care
+	// keep the default. The resource manager refuses connections past it, so
+	// the connection manager (low water 3/4, high water the cap) never has
+	// to trim.
 	MaxConnections int
 }
 
@@ -148,16 +180,7 @@ func NewConfiguredHost(ctx context.Context, identity *keystore.Identity, cfg Hos
 	if err != nil {
 		return nil, Binding{}, err
 	}
-	limits := rcmgr.PartialLimitConfig{
-		System: rcmgr.ResourceLimits{
-			Conns: rcmgr.LimitVal(hostConns), ConnsInbound: rcmgr.LimitVal(hostConns), ConnsOutbound: rcmgr.LimitVal(hostConns),
-		},
-		PeerDefault: rcmgr.ResourceLimits{
-			Conns: maxPeerConnections, ConnsInbound: maxPeerConnections, ConnsOutbound: maxPeerConnections,
-			Streams: maxPeerStreams, StreamsInbound: maxPeerStreams, StreamsOutbound: maxPeerStreams,
-		},
-	}
-	resources, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(limits.Build(rcmgr.DefaultLimits.AutoScale())))
+	resources, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(hostResourceLimits(hostConns, rcmgr.DefaultLimits.AutoScale())))
 	if err != nil {
 		_ = manager.Close()
 		return nil, Binding{}, err

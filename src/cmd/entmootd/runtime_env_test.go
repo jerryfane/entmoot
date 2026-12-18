@@ -431,6 +431,48 @@ func TestRuntimeDiscoveryParsesDoubleDashGlobalFlags(t *testing.T) {
 	}
 }
 
+// The main node runs with space-separated value flags (-max-conns 256,
+// -p2p-listen ADDR) and a bool flag before the subcommand. Every global flag
+// must be parsed the way the daemon parses it, or the daemon is not found.
+func TestRuntimeDiscoveryFindsDaemonWithEveryValueTakingGlobalFlag(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("proc runtime discovery is linux-only")
+	}
+	dir := t.TempDir()
+	oldProcRoot := procRoot
+	procRoot = filepath.Join(dir, "proc")
+	defer func() { procRoot = oldProcRoot }()
+
+	dataDir := "/data/.entmoot"
+	pidRoot := filepath.Join(procRoot, "67891")
+	if err := os.MkdirAll(filepath.Join(pidRoot, "root", "data", ".entmoot"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmdline := strings.Join([]string{
+		"/data/.entmoot/bin/entmootd",
+		"-max-conns", "256",
+		"-identity", "/data/.entmoot/identity.json",
+		"-data", dataDir,
+		"-p2p-listen", "/ip4/0.0.0.0/tcp/1004",
+		"-p2p-announce", "/ip4/203.0.113.7/tcp/1004",
+		"-relay-service",
+		"-relay-allow-peer", "12D3KooWCWu85kXSt5ivWTeE4xLo1jvCwBs9g5DNhHZDsjXNaaR5",
+		"-log-level", "warn",
+		"serve",
+	}, "\x00") + "\x00"
+	if err := os.WriteFile(filepath.Join(pidRoot, "cmdline"), []byte(cmdline), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	daemons := discoverRuntimeDaemons()
+	if len(daemons) != 1 {
+		t.Fatalf("daemons = %d, want 1: %+v", len(daemons), daemons)
+	}
+	if daemons[0].DataDir != dataDir {
+		t.Fatalf("data dir = %q, want %q", daemons[0].DataDir, dataDir)
+	}
+}
+
 func TestRuntimeReportDoesNotExposeDaemonCommandLine(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("proc runtime discovery is linux-only")
