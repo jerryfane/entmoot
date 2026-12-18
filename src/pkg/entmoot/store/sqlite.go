@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -561,6 +562,58 @@ func (s *SQLite) Get(ctx context.Context, groupID entmoot.GroupID, id entmoot.Me
 		return entmoot.Message{}, fmt.Errorf("store: scan: %w", err)
 	}
 	return decodeMessage(canonBytes)
+}
+
+// getEncodedChunk keeps each GetEncoded query well under SQLite's bound
+// parameter limit.
+const getEncodedChunk = 500
+
+// GetEncoded implements MessageStore.GetEncoded with one query per
+// getEncodedChunk ids.
+func (s *SQLite) GetEncoded(ctx context.Context, groupID entmoot.GroupID, ids []entmoot.MessageID) (map[entmoot.MessageID][]byte, error) {
+	out := make(map[entmoot.MessageID][]byte, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	db, exists, err := s.dbForExisting(groupID)
+	if err != nil || !exists {
+		return out, err
+	}
+	for chunk := range slices.Chunk(ids, getEncodedChunk) {
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, groupID[:])
+		for i := range chunk {
+			args = append(args, chunk[i][:])
+		}
+		rows, err := db.QueryContext(ctx, `
+			SELECT message_id, canonical_bytes FROM messages
+			WHERE group_id = ? AND message_id IN (?`+strings.Repeat(",?", len(chunk)-1)+`);`,
+			args...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("store: get encoded: %w", err)
+		}
+		for rows.Next() {
+			var rawID, canonBytes []byte
+			if err := rows.Scan(&rawID, &canonBytes); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("store: get encoded scan: %w", err)
+			}
+			var id entmoot.MessageID
+			if len(rawID) != len(id) {
+				_ = rows.Close()
+				return nil, fmt.Errorf("store: get encoded: message id of %d bytes", len(rawID))
+			}
+			copy(id[:], rawID)
+			out[id] = canonBytes
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("store: get encoded iterate: %w", err)
+		}
+		_ = rows.Close()
+	}
+	return out, nil
 }
 
 // Has implements MessageStore.Has. Never returns ErrNotFound.

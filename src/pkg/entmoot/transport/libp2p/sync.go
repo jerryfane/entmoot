@@ -412,19 +412,31 @@ func (s *SyncServer) handleHistoryBodies(stream network.Stream, request HistoryS
 		return
 	}
 	budget := maxHistoryBodyBytes - encodedJSONSize(response) - historyBodyPageReserve
+	// Bodies go out as the bytes the store holds: decoding each one only to
+	// encode it again was most of the cost of serving history.
+	bodies, err := s.Store.GetEncoded(context.Background(), request.GroupID, request.IDs)
+	if err != nil {
+		response.Error = SyncInternal
+		s.writeHistory(stream, response, maxHistoryBodyBytes)
+		return
+	}
+	var messages []json.RawMessage
 	for index, id := range request.IDs {
-		message, err := s.Store.Get(context.Background(), request.GroupID, id)
-		if errors.Is(err, store.ErrNotFound) {
+		body, ok := bodies[id]
+		if !ok {
 			response.Missing = append(response.Missing, id)
 			continue
 		}
-		if err != nil {
+		var head struct {
+			Version uint8 `json:"version"`
+		}
+		if err := json.Unmarshal(body, &head); err != nil {
 			response.Error = SyncInternal
 			s.writeHistory(stream, response, maxHistoryBodyBytes)
 			return
 		}
 		var legacyProof *LegacyHistoryProof
-		if message.Version == 0 {
+		if head.Version == 0 {
 			if s.LegacyHistory == nil {
 				response.Error = SyncInternal
 				s.writeHistory(stream, response, maxHistoryBodyBytes)
@@ -436,15 +448,15 @@ func (s *SyncServer) handleHistoryBodies(stream network.Stream, request HistoryS
 				s.writeHistory(stream, response, maxHistoryBodyBytes)
 				return
 			}
-			proof, proofErr := tree.Proof(message.ID)
+			proof, proofErr := tree.Proof(id)
 			if proofErr != nil {
 				response.Error = SyncInternal
 				s.writeHistory(stream, response, maxHistoryBodyBytes)
 				return
 			}
-			legacyProof = &LegacyHistoryProof{MessageID: message.ID, Proof: proof}
+			legacyProof = &LegacyHistoryProof{MessageID: id, Proof: proof}
 		}
-		cost := encodedJSONSize(message)
+		cost := len(body)
 		if legacyProof != nil {
 			cost += encodedJSONSize(*legacyProof)
 		}
@@ -463,9 +475,17 @@ func (s *SyncServer) handleHistoryBodies(stream network.Stream, request HistoryS
 		if legacyProof != nil {
 			response.LegacyProofs = append(response.LegacyProofs, *legacyProof)
 		}
-		response.Messages = append(response.Messages, message)
+		messages = append(messages, body)
 	}
-	s.writeHistory(stream, response, maxHistoryBodyBytes)
+	s.writeHistoryAnswer(stream, historyBodiesAnswer{HistorySyncResponse: response, Messages: messages}, response, maxHistoryBodyBytes)
+}
+
+// historyBodiesAnswer is a body page on the wire: a HistorySyncResponse whose
+// messages are already encoded. Its Messages field shadows the embedded one,
+// so clients decode it as a HistorySyncResponse.
+type historyBodiesAnswer struct {
+	HistorySyncResponse
+	Messages []json.RawMessage `json:"messages,omitempty"`
 }
 
 func boundedLimit(value, fallback, maximum int) int {
@@ -538,7 +558,13 @@ func (s *SyncServer) writePeerRecords(stream network.Stream, response PeerRecord
 }
 
 func (s *SyncServer) writeHistory(stream network.Stream, response HistorySyncResponse, limit int) {
-	err := encodeJSONLimit(stream, response, limit)
+	s.writeHistoryAnswer(stream, response, response, limit)
+}
+
+// writeHistoryAnswer writes answer, the wire form of response. If it is over
+// limit, it answers resource-exhausted for response's request instead.
+func (s *SyncServer) writeHistoryAnswer(stream network.Stream, answer any, response HistorySyncResponse, limit int) {
+	err := encodeJSONLimit(stream, answer, limit)
 	if errors.Is(err, errAnswerTooLarge) {
 		err = encodeJSONLimit(stream, HistorySyncResponse{Version: 2, RequestID: response.RequestID, GroupID: response.GroupID, Error: SyncResourceExhausted}, maxHistoryListBytes)
 	}
@@ -580,15 +606,19 @@ func decodeJSONLimit(reader io.Reader, limit int64, value any) error {
 // was written; only then may a smaller fallback answer follow.
 var errAnswerTooLarge = errors.New("encoded frame exceeds its limit")
 
+// encodeJSONLimit writes value as one JSON line if it encodes to at most
+// limit bytes. HTML characters are not escaped: stored message bodies are
+// sent as they are and sized by their length, which escaping would grow.
 func encodeJSONLimit(writer io.Writer, value any, limit int) error {
-	payload, err := json.Marshal(value)
-	if err != nil {
+	var payload bytes.Buffer
+	encoder := json.NewEncoder(&payload)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
 		return err
 	}
-	if len(payload) > limit {
-		return fmt.Errorf("%w: %d bytes, limit %d", errAnswerTooLarge, len(payload), limit)
+	if size := payload.Len() - 1; size > limit {
+		return fmt.Errorf("%w: %d bytes, limit %d", errAnswerTooLarge, size, limit)
 	}
-	payload = append(payload, '\n')
-	_, err = writer.Write(payload)
+	_, err := writer.Write(payload.Bytes())
 	return err
 }

@@ -507,6 +507,10 @@ func (*withholdingStore) Get(context.Context, entmoot.GroupID, entmoot.MessageID
 	return entmoot.Message{}, store.ErrNotFound
 }
 
+func (*withholdingStore) GetEncoded(context.Context, entmoot.GroupID, []entmoot.MessageID) (map[entmoot.MessageID][]byte, error) {
+	return map[entmoot.MessageID][]byte{}, nil
+}
+
 // Pre-membership reads are the group's front door: a holder chooses what its
 // invite claims, so every claim in it has to be checked against the group's
 // own state before membership and history open up.

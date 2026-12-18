@@ -3,6 +3,7 @@ package libp2ptransport
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -95,7 +96,55 @@ func TestHistoryBodyPageReportsTruncation(t *testing.T) {
 	}
 }
 
+// Bodies are sent as the store holds them and sized by their length. Encoding
+// the page must not grow them, as HTML escaping would (one '<' becomes
+// "\u003c"): a page budgeted to fit would then go over the cap and come back
+// refused, so messages like these would never transfer.
+func TestHistoryBodyPageWithHTMLCharactersFitsItsBudget(t *testing.T) {
+	f := newSnapshotLifecycleFixture(t)
+	group := f.groups[0]
+	topic := strings.Repeat("<&>", 2<<10)
+	for sequence := 3; sequence < 3+maxHistoryBodyItems; sequence++ {
+		f.addMessageWithTopic(t, group, sequence, topic, []byte("html"))
+	}
+	server := &SyncServer{
+		Host: f.serverHost, Store: f.store,
+		Group: func(id entmoot.GroupID) (*membership.Group, bool) { g, ok := f.membership[id]; return g, ok },
+	}
+	if err := server.Install(); err != nil {
+		t.Fatal(err)
+	}
+	requested := f.ids[group][:maxHistoryBodyItems]
+	response, err := RequestHistoryPage(f.ctx, f.client, f.remote, HistorySyncRequest{
+		Version: 2, RequestID: "bodies-html", GroupID: group, Mode: "bodies", IDs: requested,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Error != "" || len(response.Messages) == 0 || !response.HasMore {
+		t.Fatalf("served %d of %d bodies, error %q, has_more %t; want a truncated page", len(response.Messages), len(requested), response.Error, response.HasMore)
+	}
+	// The fixture's own first messages carry another topic.
+	html := 0
+	for _, message := range response.Messages {
+		if err := signing.VerifyMessage(message, message.Author); err != nil {
+			t.Fatalf("served message %s does not verify: %v", message.ID, err)
+		}
+		if len(message.Topics) == 1 && message.Topics[0] == topic {
+			html++
+		}
+	}
+	if html == 0 {
+		t.Fatal("no message with HTML characters in its topic was served intact")
+	}
+}
+
 func (f *snapshotLifecycleFixture) addLargeMessage(t *testing.T, groupID entmoot.GroupID, sequence int, payload []byte) {
+	t.Helper()
+	f.addMessageWithTopic(t, groupID, sequence, "bulk", payload)
+}
+
+func (f *snapshotLifecycleFixture) addMessageWithTopic(t *testing.T, groupID entmoot.GroupID, sequence int, topic string, payload []byte) {
 	t.Helper()
 	signer, err := signing.NewLocalSigner(mustNodeInfo(t, f.founder.PublicKey), f.founder)
 	if err != nil {
@@ -104,7 +153,7 @@ func (f *snapshotLifecycleFixture) addLargeMessage(t *testing.T, groupID entmoot
 	head := f.head(groupID)
 	message, err := signer.SignMessage(f.ctx, entmoot.Message{
 		Version: 2, GroupID: groupID, Timestamp: int64(20_000 + sequence),
-		Topics:     []string{"bulk"},
+		Topics:     []string{topic},
 		Content:    append([]byte(fmt.Sprintf("large-%d-", sequence)), payload...),
 		RosterHead: &head,
 	})

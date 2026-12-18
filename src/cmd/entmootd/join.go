@@ -952,6 +952,9 @@ func (n *notifyingStore) Put(ctx context.Context, expectedGroup entmoot.GroupID,
 func (n *notifyingStore) Get(ctx context.Context, gid entmoot.GroupID, id entmoot.MessageID) (entmoot.Message, error) {
 	return n.inner.Get(ctx, gid, id)
 }
+func (n *notifyingStore) GetEncoded(ctx context.Context, gid entmoot.GroupID, ids []entmoot.MessageID) (map[entmoot.MessageID][]byte, error) {
+	return n.inner.GetEncoded(ctx, gid, ids)
+}
 func (n *notifyingStore) Has(ctx context.Context, gid entmoot.GroupID, id entmoot.MessageID) (bool, error) {
 	return n.inner.Has(ctx, gid, id)
 }
