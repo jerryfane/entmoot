@@ -14,6 +14,7 @@ Important flags:
 -controlled-relay <CIRCUIT_RELAY_MULTIADDR>
 -relay-service
 -relay-allow-peer <PEER_ID>
+-max-conns 64
 ```
 
 Without `-listen-port`, the daemon tries port 1004 and, when that cannot be

@@ -13,6 +13,7 @@ Common global flags:
 -controlled-relay <CIRCUIT_RELAY_MULTIADDR>
 -relay-service
 -relay-allow-peer <PEER_ID>
+-max-conns 64
 -allow-new-identity
 ```
 
@@ -21,6 +22,9 @@ without it a missing identity file is an error rather than a new key.
 `-relay-service` turns this daemon into a bounded allowlisted relay for the
 peers named by `-relay-allow-peer`; it needs at least one such peer and is
 refused with `-connectivity relay-only`. See [Relay](./relay.md).
+`-max-conns` caps the daemon's libp2p connections across all its groups
+(default 64, 1..1024). Raise it on a node that many browsers dial directly; each
+webrtc-direct connection costs roughly 1 MiB of memory.
 
 Container/OpenClaw-style agents should use the installed wrapper instead of
 typing these paths by hand:

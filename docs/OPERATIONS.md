@@ -105,7 +105,8 @@ lives at this address. Choose the dedicated process when the relay and the
 application identity should not be linked, or when the two must fail and
 restart independently.
 
-Application hosts enforce hard admission limits of 64 total connections, eight
+Application hosts enforce hard admission limits of 64 total connections (set
+with `-max-conns`, 1..1024, shared by every group on the host), eight
 connections per peer, and 64 streams per peer; a host running `-relay-service`
 raises only its total by one connection per distinct allowlisted peer, so relay
 clients cannot crowd out the daemon's own group peers. Frame caps remain 8 KiB

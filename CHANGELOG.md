@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `-max-conns N` sets the daemon's host-wide libp2p connection cap, which
+  every group on the host shares (default 64, range 1..1024; a
+  `-relay-service` budget is still added on top). A node serving many browser
+  players, such as a public game lobby, can now admit more than 64 peers
+  (#270).
+
 ## [1.5.106] - 2026-12-02
 
 ### Changed
