@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,6 +89,42 @@ type storeReplayReport struct {
 type procIOSnapshot struct {
 	wchar      int64
 	writeBytes int64
+}
+
+// replayClock is the store's "now" in a replay under topic rules: the
+// timestamp of the oldest message still being stored, else of the last one
+// dispatched. A Put is then never judged at a time later than its own
+// message, as it was not live, however far the dispatcher has run ahead
+// across a quiet stretch.
+type replayClock struct {
+	mu       sync.Mutex
+	inFlight map[int64]int
+	latest   int64
+}
+
+func (c *replayClock) dispatch(timestamp int64) {
+	c.mu.Lock()
+	c.inFlight[timestamp]++
+	c.latest = timestamp
+	c.mu.Unlock()
+}
+
+func (c *replayClock) done(timestamp int64) {
+	c.mu.Lock()
+	if c.inFlight[timestamp]--; c.inFlight[timestamp] == 0 {
+		delete(c.inFlight, timestamp)
+	}
+	c.mu.Unlock()
+}
+
+func (c *replayClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	oldest := c.latest
+	for timestamp := range c.inFlight {
+		oldest = min(oldest, timestamp)
+	}
+	return time.UnixMilli(oldest)
 }
 
 type resourceSnapshot struct {
@@ -230,14 +268,17 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 	if err != nil {
 		return storeReplayReport{}, fmt.Errorf("open destination store %q: %w", destDir, err)
 	}
-	// With topic retention the replay re-lives the recorded traffic: "now"
-	// is the newest timestamp dispatched so far, so a message counts as
-	// fresh when it arrives, as it did live, and expires as replay time
-	// moves on.
-	var clockMS atomic.Int64
+	// With topic retention the replay re-lives the recorded traffic: a
+	// message counts as fresh when it arrives, as it did live, and expires as
+	// replay time moves on. Messages go in timestamp order: in arrival order
+	// one future-dated message would move the clock ahead of everything after
+	// it.
+	var clock replayClock
 	pruneTopics := len(cfg.topicRetention) > 0 && selectedGroup != (entmoot.GroupID{})
 	if pruneTopics {
-		destStore.SetClock(func() time.Time { return time.UnixMilli(clockMS.Load()) })
+		slices.SortStableFunc(messages, func(a, b entmoot.Message) int { return cmp.Compare(a.Timestamp, b.Timestamp) })
+		clock.inFlight = make(map[int64]int)
+		destStore.SetClock(clock.now)
 		if err := destStore.SetTopicRetention(ctx, selectedGroup, cfg.topicRetention); err != nil {
 			_ = destStore.Close()
 			return storeReplayReport{}, argError("-topic-retention: %w", err)
@@ -267,6 +308,9 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 			defer wg.Done()
 			for msg := range jobs {
 				inserted, putErr := destStore.Put(ctx, msg.GroupID, msg)
+				if pruneTopics {
+					clock.done(msg.Timestamp)
+				}
 				if pruneTopics && errors.Is(putErr, store.ErrPruned) {
 					expiredCount.Add(1)
 					continue
@@ -312,10 +356,8 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 			}
 		}
 		if pruneTopics {
-			if msg.Timestamp > clockMS.Load() {
-				clockMS.Store(msg.Timestamp)
-			}
-			if now := clockMS.Load(); now >= nextPruneMS {
+			clock.dispatch(msg.Timestamp)
+			if now := msg.Timestamp; now >= nextPruneMS {
 				// Runs beside the Puts in flight, like the daemon's minute
 				// tick, so its cost lands in the measured phase.
 				pruned, err := destStore.PruneTopicRetention(ctx, selectedGroup, time.UnixMilli(now))
