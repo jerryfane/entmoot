@@ -510,29 +510,14 @@ func TestStaleRecordCannotResurrectAMember(t *testing.T) {
 	}
 }
 
-func TestCheckpointRequiresAuthorisedSignerAndMatchingState(t *testing.T) {
+func TestCheckpointRequiresAuthorisedSignerAndKnownPrevious(t *testing.T) {
 	f := newFixture(t, DefaultPolicy())
 	member := mustIdentity(t)
 	f.join(member)
-	base := f.group.Canonical()
 
 	// An ordinary member cannot sign a checkpoint.
 	if _, _, err := f.group.SignCheckpoint(member, true); !errors.Is(err, ErrNotAuthorised) {
 		t.Fatalf("an ordinary member signing a checkpoint returned %v, want ErrNotAuthorised", err)
-	}
-
-	// A checkpoint whose membership disagrees with the records we hold is
-	// refused: otherwise a wrong checkpoint would rewrite what we know.
-	state := f.group.State()
-	delete(state.Members, f.memberID(member))
-	f.tick(10)
-	wrong := state.Checkpoint(f.groupID, base.Sequence+1, base.ID, 1, f.clockMS)
-	signedWrong, err := SignCheckpoint(f.founder, f.info(f.founder), wrong)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.group.ApplyCheckpoint(signedWrong); !errors.Is(err, ErrCheckpointMismatch) {
-		t.Fatalf("a mismatched checkpoint returned %v, want ErrCheckpointMismatch", err)
 	}
 
 	// A checkpoint chaining onto one we do not hold cannot be checked yet.
@@ -1515,7 +1500,8 @@ func TestCheckpointMustNameTheRosterChainItReplaces(t *testing.T) {
 	}
 	// A fresh node adopting it: there is no chain here, so the claim is a
 	// fabrication and must be refused rather than installed.
-	group, err := Adopt(t.TempDir(), signedClaim)
+	root := t.TempDir()
+	group, err := Adopt(root, signedClaim)
 	if err == nil {
 		_ = group.Close()
 		t.Fatal("a root checkpoint claiming an upgrade with no chain behind it was adopted")
@@ -1523,6 +1509,219 @@ func TestCheckpointMustNameTheRosterChainItReplaces(t *testing.T) {
 	if !errors.Is(err, entmoot.ErrRosterReject) {
 		t.Fatalf("refusal was %v, want a roster rejection", err)
 	}
+	// Refused means not installed: no store is left behind to be opened on
+	// the refused checkpoint, and the genuine one can still be adopted.
+	if Exists(root, f.groupID) {
+		t.Fatal("a refused adoption left a membership store behind")
+	}
+	genuine, err := Adopt(root, base)
+	if err != nil {
+		t.Fatalf("adopting the genuine checkpoint after a refused one: %v", err)
+	}
+	if got := genuine.Canonical().ID; got != base.ID {
+		t.Fatalf("canonical checkpoint is %s, want %s", got, base.ID)
+	}
+	_ = genuine.Close()
+}
+
+// A node holding records that a checkpoint does not reflect still follows the
+// chain (#287). Two honest ways to get there: a record dated inside the window
+// reached this node but not the signer before it sealed (the signer then
+// refuses it as stale), or this node missed part of the window and, once a
+// later checkpoint lands, nobody serves those records any more. Refusing the
+// checkpoint left the node stuck on its old membership for good, since every
+// later checkpoint names one it refused.
+func TestNodeWithRecordsACheckpointDoesNotReflectFollowsTheChain(t *testing.T) {
+	cases := map[string]func(f *fixture, peer *Group) (missed Record){
+		"record the signer never saw": func(f *fixture, peer *Group) Record {
+			late := f.sign(mustIdentity(t), Record{Kind: KindJoin, Invite: new(f.invite(f.founder, nil, 1))})
+			if _, err := peer.Apply(late); err != nil {
+				t.Fatal(err)
+			}
+			f.join(mustIdentity(t))
+			return late
+		},
+		"part of the window missed": func(f *fixture, peer *Group) Record {
+			held := f.join(mustIdentity(t))
+			if _, err := peer.Apply(held); err != nil {
+				t.Fatal(err)
+			}
+			f.join(mustIdentity(t))
+			return Record{}
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, DefaultPolicy())
+			peer := mustAdoptedCopy(t, f.group.Canonical(), nil)
+			peer.SetNow(func() time.Time { return time.UnixMilli(f.clockMS) })
+			t.Cleanup(func() { _ = peer.Close() })
+			missed := setup(f, peer)
+
+			// Two checkpoints while the peer is away: after the second, the
+			// founder retires the first window's records.
+			first := f.signCheckpoint(t)
+			f.join(mustIdentity(t))
+			second := f.signCheckpoint(t)
+
+			for _, cp := range []Checkpoint{first, second} {
+				if _, err := peer.ApplyCheckpoint(cp); err != nil {
+					t.Fatalf("peer refused checkpoint %d: %v", cp.Sequence, err)
+				}
+			}
+			for _, rec := range f.group.PendingFor(peer.Canonical()) {
+				if _, err := peer.Apply(rec); err != nil && !errors.Is(err, ErrStale) {
+					t.Fatalf("peer refused a served record: %v", err)
+				}
+			}
+			if got := peer.Canonical().ID; got != second.ID {
+				t.Fatalf("peer canonical is %d, want %d", peer.Canonical().Sequence, second.Sequence)
+			}
+			if !sameMembership(peer.State(), f.group.State()) {
+				t.Fatalf("peer membership %d members, founder %d", len(peer.State().Members), len(f.group.State().Members))
+			}
+			if missed.Kind != "" {
+				if _, err := f.group.Apply(missed); !errors.Is(err, ErrStale) {
+					t.Fatalf("founder applying the record it missed returned %v, want ErrStale", err)
+				}
+			}
+		})
+	}
+}
+
+// A delegated admin may seal checkpoints, but not one that erases what the
+// founder did to it: a later-dated sibling leaving out its own demotion would
+// otherwise win the sequence everywhere and keep it an admin. Nodes holding
+// the founder's record refuse it, the founder's own included. An admin's
+// checkpoint that only lacks a member's record is still adopted.
+func TestAdminCheckpointCannotDropAFounderRecord(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin := mustIdentity(t)
+	f.join(admin)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+
+	demotion := f.grantAdmin()
+	f.tick(10)
+	kept, _ := Project(base, nil)
+	erasing, err := SignCheckpoint(admin, f.info(admin), kept.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, f.clockMS+5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := mustAdoptedCopy(t, base, []Record{demotion})
+	t.Cleanup(func() { _ = peer.Close() })
+	for name, node := range map[string]*Group{"founder": f.group, "peer holding the demotion": peer} {
+		if _, err := node.ApplyCheckpoint(erasing); !errors.Is(err, ErrFounderRecordDropped) {
+			t.Fatalf("%s applying the admin's checkpoint returned %v, want ErrFounderRecordDropped", name, err)
+		}
+		if node.CanAdminister(f.memberID(admin)) {
+			t.Fatalf("%s still lets the demoted admin administer", name)
+		}
+	}
+
+	// The same admin's honest checkpoint that has not seen a member's join.
+	joiner := mustIdentity(t)
+	join := f.sign(joiner, Record{Kind: KindJoin, Invite: new(f.invite(f.founder, nil, 1))})
+	holder := mustAdoptedCopy(t, base, []Record{join})
+	t.Cleanup(func() { _ = holder.Close() })
+	f.tick(10)
+	honest, err := SignCheckpoint(admin, f.info(admin), kept.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, f.clockMS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.ApplyCheckpoint(honest); err != nil {
+		t.Fatalf("a node holding only a member's record refused the admin's checkpoint: %v", err)
+	}
+	if holder.Canonical().ID != honest.ID {
+		t.Fatal("the admin's checkpoint did not become canonical")
+	}
+}
+
+// The same erasure held back until the founder has sealed past the demotion:
+// by then the demotion sits in history, retired by the founder's next
+// checkpoint, and must still count. The withheld sibling is refused, and the
+// admin's checkpoint built on it names a previous the founder never took.
+func TestWithheldAdminCheckpointCannotDropARetiredFounderRecord(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin := mustIdentity(t)
+	f.join(admin)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+
+	f.tick(10)
+	demotion := f.grantAdmin()
+	f.tick(10)
+	demoted := f.signCheckpoint(t)
+	f.tick(10)
+	f.join(mustIdentity(t))
+	f.tick(10)
+	f.signCheckpoint(t)
+	for _, rec := range f.group.Pending() {
+		if rec.ID == demotion.ID {
+			t.Fatal("fixture did not retire the demotion")
+		}
+	}
+
+	kept, _ := Project(base, nil)
+	sibling, err := SignCheckpoint(admin, f.info(admin), kept.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, demoted.Timestamp+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := SignCheckpoint(admin, f.info(admin), kept.Checkpoint(f.groupID, base.Sequence+2, sibling.ID, 0, f.clockMS+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.group.ApplyCheckpoint(sibling); !errors.Is(err, ErrFounderRecordDropped) {
+		t.Fatalf("withheld sibling returned %v, want ErrFounderRecordDropped", err)
+	}
+	if _, err := f.group.ApplyCheckpoint(next); !errors.Is(err, ErrUnknownPrevious) {
+		t.Fatalf("checkpoint on the withheld sibling returned %v, want ErrUnknownPrevious", err)
+	}
+	if f.group.CanAdminister(f.memberID(admin)) {
+		t.Fatal("the demoted admin administers again")
+	}
+}
+
+// A node holding only some of the founder's policy changes must not refuse an
+// admin's checkpoint carrying the founder's newest policy: the policy records
+// are judged by whether they leave the signer an admin, not by the policy this
+// node happens to project.
+func TestAdminCheckpointWithTheFoundersNewerPolicyIsAdopted(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin, other := mustIdentity(t), mustIdentity(t)
+	f.join(admin)
+	f.join(other)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+
+	f.tick(10)
+	widened := f.grantAdmin(f.memberID(admin), f.memberID(other))
+	f.tick(10)
+	narrowed := f.grantAdmin(f.memberID(admin))
+	f.tick(10)
+	current, _ := Project(base, []Record{widened, narrowed})
+	cp, err := SignCheckpoint(admin, f.info(admin), current.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, f.clockMS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := mustAdoptedCopy(t, base, []Record{widened})
+	t.Cleanup(func() { _ = peer.Close() })
+	if _, err := peer.ApplyCheckpoint(cp); err != nil {
+		t.Fatalf("a node holding only the earlier founder policy refused the admin's checkpoint: %v", err)
+	}
+	if peer.Canonical().ID != cp.ID {
+		t.Fatal("the admin's checkpoint did not become canonical")
+	}
+}
+
+func (f *fixture) signCheckpoint(t *testing.T) Checkpoint {
+	t.Helper()
+	f.tick(10)
+	cp, signed, err := f.group.SignCheckpoint(f.founder, true)
+	if err != nil || !signed {
+		t.Fatalf("sign checkpoint: signed=%t err=%v", signed, err)
+	}
+	return cp
 }
 
 // A checkpoint that arrives for a sequence the group has already passed — what
