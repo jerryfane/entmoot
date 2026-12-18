@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.109] - 2026-12-18
+
 ### Added
 
 - `entmootd group topic-retention <list|set|clear> -group GID
