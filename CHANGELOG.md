@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A node that held membership records a checkpoint did not reflect refused
+  that checkpoint and then every later one, so it stayed on its old
+  membership for good. This happened to a member whose record the founder
+  had not pulled before sealing, and to a node that was away while two
+  checkpoints were signed. Nodes now adopt a checkpoint from an authorised
+  signer and log a warning when it differs from the records they hold (#287).
+- A refused `membership adopt` no longer leaves a store behind that the next
+  start opens as if the refused checkpoint had been accepted (#287).
+
 ## [1.5.108] - 2026-12-18
 
 ### Added

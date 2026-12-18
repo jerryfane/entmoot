@@ -173,12 +173,15 @@ seals at once, but run it only right after the founder's daemon has
 synchronized with the other members, for the reason above.
 
 What remains: until a node has the checkpoint, that node can still accept such
-a backdated join, and a node that does will then refuse the checkpoint as
-disagreeing with its records. A record a member received but that the founder
+a backdated join; once the checkpoint arrives, the node adopts it and the join
+stops counting there too. A record a member received but that the founder
 could not pull before the seal (the member was unreachable or lagging until
-the deadline, or the record arrived late) has the same effect. Expiry is not
-covered: a join dated inside an invite's validity window is still admitted
-after the invite expires, until a later checkpoint covers that window.
+the deadline, or the record arrived late) is lost the same way: the checkpoint
+is final, the founder refuses the record as stale, and the member's node
+follows the checkpoint and logs that it differed from the records it held.
+Such a change has to be made again. Expiry is not covered: a join dated
+inside an invite's validity window is still admitted after the invite
+expires, until a later checkpoint covers that window.
 
 Several admins reaching the cadence at once each sign one; they all describe
 the same membership, and every node picks the same winner by the rule below, so

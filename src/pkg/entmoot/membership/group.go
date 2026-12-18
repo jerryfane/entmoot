@@ -26,11 +26,8 @@ var (
 	// accounts for it. Applying it again could resurrect a discarded change.
 	ErrStale = fmt.Errorf("%w: record predates the current checkpoint", entmoot.ErrRosterReject)
 	// ErrUnknownPrevious means a checkpoint chains onto one this node does not
-	// hold, so its contents cannot be checked yet.
+	// hold, so its signer's authority cannot be checked yet.
 	ErrUnknownPrevious = fmt.Errorf("%w: checkpoint names an unknown previous checkpoint", entmoot.ErrRosterReject)
-	// ErrCheckpointMismatch means a checkpoint disagrees with what this node's
-	// own records project, so one of the two is wrong.
-	ErrCheckpointMismatch = fmt.Errorf("%w: checkpoint contents disagree with local records", entmoot.ErrRosterReject)
 	// ErrNotAuthorised means the signer may not author what it signed.
 	ErrNotAuthorised = fmt.Errorf("%w: signer is not authorised", entmoot.ErrRosterReject)
 	// ErrLegacyOnly means the group exists only as a linear roster chain and
@@ -274,7 +271,14 @@ func adopt(root string, cp Checkpoint, joining bool) (*Group, error) {
 		legacyErr := group.verifyLegacyAnchorLocked(cp)
 		group.mu.RUnlock()
 		if legacyErr != nil {
+			// The checkpoint is already committed, so closing alone would
+			// leave a store that Exists and Open treat as this group's,
+			// canonical on a checkpoint just refused. Remove it while this
+			// call still holds the writer lease.
 			_ = group.Close()
+			if err := removeStoreFiles(dir); err != nil {
+				return nil, errors.Join(legacyErr, err)
+			}
 			return nil, legacyErr
 		}
 	}
@@ -1274,14 +1278,11 @@ func (g *Group) Discard() error {
 		_ = g.Close()
 		return err
 	}
-	db := filepath.Join(g.dir, storeFileName)
 	var removeErr error
 	g.closeOnce.Do(func() {
 		removeErr = g.db.Close()
-		for _, path := range []string{db, db + "-wal", db + "-shm", db + "-journal"} {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && removeErr == nil {
-				removeErr = err
-			}
+		if err := removeStoreFiles(g.dir); err != nil && removeErr == nil {
+			removeErr = err
 		}
 		if err := g.lease.close(); err != nil && removeErr == nil {
 			removeErr = err
@@ -1289,6 +1290,18 @@ func (g *Group) Discard() error {
 	})
 	if removeErr != nil {
 		return fmt.Errorf("membership: discard store: %w", removeErr)
+	}
+	return nil
+}
+
+// removeStoreFiles deletes a group's membership store and its SQLite side
+// files. The caller holds the writer lease and has closed the store.
+func removeStoreFiles(dir string) error {
+	db := filepath.Join(dir, storeFileName)
+	for _, path := range []string{db, db + "-wal", db + "-shm", db + "-journal"} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("membership: remove store: %w", err)
+		}
 	}
 	return nil
 }
@@ -1350,9 +1363,10 @@ func (g *Group) apply(rec Record) (bool, error) {
 }
 
 // ApplyCheckpoint stores a checkpoint, choosing it as canonical when it
-// supersedes the current one. A checkpoint that disagrees with this node's own
-// records is refused rather than adopted, so a wrong or hostile checkpoint
-// cannot rewrite what this node knows.
+// supersedes the current one. Its signer's authority is judged from the
+// checkpoint before it; its contents are final, even where this node holds
+// records inside its window that it does not reflect (see
+// noteCheckpointDisagreementLocked).
 func (g *Group) ApplyCheckpoint(cp Checkpoint) (bool, error) {
 	applied, err := g.applyCheckpoint(cp)
 	if applied {
@@ -1396,9 +1410,7 @@ func (g *Group) applyCheckpoint(cp Checkpoint) (bool, error) {
 	if err := g.verifyCheckpointAuthorityLocked(cp, previous); err != nil {
 		return false, err
 	}
-	if err := g.verifyCheckpointContentsLocked(cp, previous); err != nil {
-		return false, err
-	}
+	g.noteCheckpointDisagreementLocked(cp, previous)
 
 	ctx := context.Background()
 	tx, err := g.db.BeginTx(ctx, nil)
@@ -1524,19 +1536,41 @@ func (g *Group) verifyCheckpointAuthorityLocked(cp, previous Checkpoint) error {
 	return nil
 }
 
-// verifyCheckpointContentsLocked checks the checkpoint against what this
-// node's own records project from the same base. A node with no relevant
-// records accepts it on the signer's authority; a node that does hold them
-// requires agreement.
-func (g *Group) verifyCheckpointContentsLocked(cp, previous Checkpoint) error {
+// noteCheckpointDisagreementLocked logs when a checkpoint's membership differs
+// from what this node's own records in its window project. It does not refuse
+// the checkpoint, because a node cannot tell a wrong checkpoint from an honest
+// one whose signer lacked some of those records:
+//
+//   - a record dated inside the window that reached the signer only after it
+//     signed is refused there as stale, by design, so it never reaches the
+//     checkpoint;
+//   - a node that missed some of the window's records projects only part of
+//     the window, and once a later checkpoint lands the peers that held the
+//     rest retire them and stop serving them.
+//
+// Refusing in either case would leave the node unable to follow the chain for
+// good, since every later checkpoint names the refused one, and the check
+// would be partial anyway: nodes holding none of the records accept the same
+// checkpoint. So every node adopts what an authorised signer sealed; records
+// it does not reflect become stale here exactly as they are on the signer's
+// node.
+func (g *Group) noteCheckpointDisagreementLocked(cp, previous Checkpoint) {
 	projected, ok := g.projectWindowLocked(cp, previous)
 	if !ok {
-		return nil
+		return
 	}
-	if !sameMembership(projected, stateFrom(cp)) {
-		return ErrCheckpointMismatch
+	sealed := stateFrom(cp)
+	if sameMembership(projected, sealed) {
+		return
 	}
-	return nil
+	g.logger.Warn("membership: adopting a checkpoint that differs from records held here",
+		slog.String("group", g.groupID.String()),
+		slog.Uint64("sequence", cp.Sequence),
+		slog.String("checkpoint", cp.ID.String()),
+		slog.Int("members_local", len(projected.Members)),
+		slog.Int("members_sealed", len(sealed.Members)),
+		slog.Int("banned_local", len(projected.Banned)),
+		slog.Int("banned_sealed", len(sealed.Banned)))
 }
 
 // projectWindowLocked projects the records this node holds inside the window a
