@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   10,000-message store went from about 2.3 ms to 0.4 ms, with a seventh of
   the allocations (#313). Sync answers no longer escape `<`, `>` and `&` in
   strings; any JSON reader decodes them the same.
+- The once-a-minute topic retention prune reads only messages under a rule,
+  instead of every message older than the shortest rule, so its cost no
+  longer grows with a group's whole history: on a 100,000-message store
+  with 2,000 recent presence messages a pass went from about 107 ms to
+  10 ms (#316).
 
 ## [1.5.109] - 2026-12-18
 

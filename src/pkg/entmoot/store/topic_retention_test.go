@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -202,5 +203,36 @@ func TestTopicPruneIsNotStarvedByOlderKeptMessages(t *testing.T) {
 	}
 	if has, err := s.Has(ctx, gid, presence.ID); err != nil || has || pruned != 1 {
 		t.Fatalf("prune deleted %d, expired presence present=%t (%v)", pruned, has, err)
+	}
+}
+
+// A prune pass must reach messages through the ruled topics, then the
+// primary key. Walking the group's time index instead reads every message
+// older than the shortest rule, ruled or not, once a minute, so the pass
+// grows with the store's whole history (#316).
+func TestTopicPruneReadsOnlyRuledMessages(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	gid := randGroupID(t)
+	if _, err := s.Put(ctx, gid, topicMsg(t, gid, time.Now(), "kept", "blockline/plot1/x")); err != nil {
+		t.Fatal(err)
+	}
+	db, _, err := s.dbForExisting(gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := []TopicRetention{
+		{Prefix: "blockline/regtest1/head", Retention: 10 * time.Minute},
+		{Prefix: "blockline/regtest1/", Retention: time.Hour},
+		{Prefix: "world/hello", Retention: 10 * time.Minute},
+	}
+	query, args := topicPruneQuery(rules, gid, time.Now())
+	plan := explainQueryPlan(t, db, query, args...)
+	if len(plan) == 0 || !strings.HasPrefix(plan[0], "SEARCH m USING ") || !strings.Contains(plan[0], "(message_id=?)") {
+		t.Fatalf("topic prune plan = %q, want messages searched by message_id from the ruled topics", plan)
 	}
 }

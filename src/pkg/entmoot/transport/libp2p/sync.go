@@ -461,7 +461,7 @@ func (s *SyncServer) handleHistoryBodies(stream network.Stream, request HistoryS
 			cost += encodedJSONSize(*legacyProof)
 		}
 		if cost > budget {
-			if index == 0 && len(response.Messages) == 0 {
+			if index == 0 && len(messages) == 0 {
 				// A single body cannot fit the page cap. Truncating would make
 				// no progress, so say so instead of serving an empty page.
 				response.Error = SyncResourceExhausted
