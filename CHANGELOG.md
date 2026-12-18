@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `entmootd group topic-retention <list|set|clear> -group GID
+  'prefix=duration,...'` keeps messages on matching topics for less than
+  the group's retention on this node, e.g. `world/hello=10m` for presence
+  (#277); the group's retention still applies on top. Rules match topic
+  prefixes, the longest match wins, and a message is held to them only
+  when every one of its topics matches. Messages under a rule
+  shorter than a day are not full-text indexed (about half the bytes a
+  message writes); they are deleted within a minute of expiring, without
+  tombstones, and an already expired one is refused rather than stored, so
+  catch-up does not bring it back. Rules are local to each node: set them
+  on every node that keeps the group's history. `entmootd store-replay
+  -topic-retention RULES` measures them on recorded traffic: replay time
+  follows the messages' timestamps and expired messages are pruned every
+  replayed minute (Blockline Guests, 9,669 messages: 74 → 52 KB written per
+  message, store 42 → 5 MB).
 - `entmootd -live-commit-window D join` (off by default, up to 5s): the
   daemon accepts and relays a live message without waiting for its store
   and stores each window's messages together, so a busy group writes far

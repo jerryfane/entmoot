@@ -594,9 +594,11 @@ func (r *groupRuntime) maintainGroup(ctx context.Context, session *groupSession)
 	membershipTicker := time.NewTicker(membershipSyncInterval)
 	historyTicker := time.NewTicker(time.Minute)
 	retentionTicker := time.NewTicker(time.Hour)
+	topicRetentionTicker := time.NewTicker(time.Minute)
 	defer membershipTicker.Stop()
 	defer historyTicker.Stop()
 	defer retentionTicker.Stop()
+	defer topicRetentionTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -611,7 +613,23 @@ func (r *groupRuntime) maintainGroup(ctx context.Context, session *groupSession)
 			go r.catchUp(ctx, session)
 		case <-retentionTicker.C:
 			r.pruneGroup(ctx, session)
+		case <-topicRetentionTicker.C:
+			r.pruneTopicRetention(ctx, session)
 		}
+	}
+}
+
+// pruneTopicRetention deletes messages past their topic's retention (see
+// `group topic-retention`). It runs every minute, since the rules are meant
+// for minute-scale presence.
+func (r *groupRuntime) pruneTopicRetention(ctx context.Context, session *groupSession) {
+	pruned, err := r.store.PruneTopicRetention(ctx, session.groupID, time.Now())
+	if err != nil {
+		r.logger.Warn("topic retention prune", slog.String("group_id", session.groupID.String()), slog.String("err", err.Error()))
+		return
+	}
+	if pruned > 0 {
+		r.logger.Debug("topic retention pruned messages", slog.String("group_id", session.groupID.String()), slog.Int64("messages", pruned))
 	}
 }
 
