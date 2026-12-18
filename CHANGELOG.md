@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.108] - 2026-12-18
+
 ### Added
 
 - `-pprof-addr 127.0.0.1:PORT` serves Go profiles (CPU, heap, goroutines,
