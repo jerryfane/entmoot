@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"entmoot/pkg/entmoot"
@@ -55,5 +56,58 @@ func TestGetEncodedReturnsWhatGetDecodes(t *testing.T) {
 	other, err := s.GetEncoded(ctx, randGroupID(t), ids)
 	if err != nil || len(other) != 0 {
 		t.Fatalf("another group's ids: %d bodies, err %v", len(other), err)
+	}
+}
+
+// A group store holds one group, so an index on group_id matches every row.
+// GetEncoded must find its ids through the primary key; planned by group_id
+// it read the whole group for each page, slower than one Get per id on any
+// real store.
+func TestGetEncodedLooksUpIDsByPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	gid := randGroupID(t)
+	message := mkMsg(t, gid, testAuthor(1, 1), 1000, "planned")
+	if _, err := s.Put(ctx, gid, message); err != nil {
+		t.Fatal(err)
+	}
+	db, _, err := s.dbForExisting(gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A full body page. Without statistics SQLite guesses an equality on an
+	// index matches about ten rows, so with this many ids it prefers the
+	// group_id index unless kept from it.
+	ids := []entmoot.MessageID{message.ID}
+	for i := 1; len(ids) < 64; i++ {
+		ids = append(ids, entmoot.MessageID{byte(i)})
+	}
+	args := []any{gid[:]}
+	for i := range ids {
+		args = append(args, ids[i][:])
+	}
+	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+getEncodedQuery(len(ids)), args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 1 || !strings.Contains(plan[0], "(message_id=?)") {
+		t.Fatalf("GetEncoded plan = %q, want a primary-key search on message_id", plan)
 	}
 }
