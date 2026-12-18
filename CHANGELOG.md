@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- History catch-up from a keeper that stores messages while it is being
+  read no longer starts over from the beginning each time the keeper's store
+  changes. In a busy group it restarted on nearly every page and could never
+  reach the end of the history; it now continues from where it was, and the
+  next pass picks up anything stored behind it. The catch-up log line gains
+  `snapshot_changes` (#294).
+
 ## [1.5.108] - 2026-12-18
 
 ### Added
