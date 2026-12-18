@@ -61,8 +61,8 @@ func TestRelayServiceDoesNotSpendTheGroupConnectionBudget(t *testing.T) {
 	}
 	defer plain.Close()
 	group := systemConnLimit(t, plain)
-	if group != maxHostConnections {
-		t.Fatalf("a daemon with no relay admits %d connections, want %d", group, maxHostConnections)
+	if group != DefaultMaxConnections {
+		t.Fatalf("a daemon with no relay admits %d connections, want %d", group, DefaultMaxConnections)
 	}
 
 	relaying, _, err := NewConfiguredHost(context.Background(), identity, HostConfig{
@@ -110,8 +110,8 @@ func TestRelayBudgetCountsDistinctAllowedPeers(t *testing.T) {
 	}
 	defer h.Close()
 
-	if got := systemConnLimit(t, h); got != maxHostConnections+1 {
+	if got := systemConnLimit(t, h); got != DefaultMaxConnections+1 {
 		t.Fatalf("%d entries for one distinct peer admit %d connections, want %d",
-			len(repeated), got, maxHostConnections+1)
+			len(repeated), got, DefaultMaxConnections+1)
 	}
 }

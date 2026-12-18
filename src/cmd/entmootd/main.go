@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+
+	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
 )
 
 // Exit codes per CLI_DESIGN §6.
@@ -45,6 +47,7 @@ type globalFlags struct {
 	controlledRelays stringListFlag
 	relayService     bool
 	relayAllowPeers  stringListFlag
+	maxConns         int
 }
 
 func main() {
@@ -149,6 +152,8 @@ func run() int {
 	fs.Var(&gf.controlledRelays, "controlled-relay", "controlled Circuit Relay v2 multiaddr ending in /p2p/<peer-id>; repeatable")
 	fs.BoolVar(&gf.relayService, "relay-service", false, "also relay for -relay-allow-peer members from this daemon (publicly reachable hosts only)")
 	fs.Var(&gf.relayAllowPeers, "relay-allow-peer", "peer id allowed to reserve on this daemon's relay service; repeatable, required with -relay-service")
+	fs.IntVar(&gf.maxConns, "max-conns", libp2ptransport.DefaultMaxConnections,
+		fmt.Sprintf("host-wide libp2p connection cap shared by all groups, 1..%d; a -relay-service budget is added on top", libp2ptransport.MaxConnectionsCeiling))
 
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -172,6 +177,10 @@ func run() int {
 
 	if gf.listenPort == 0 || gf.listenPort > 0xFFFF {
 		fmt.Fprintf(os.Stderr, "entmootd: listen-port %d out of uint16 range\n", gf.listenPort)
+		return exitInvalidArgument
+	}
+	if err := libp2ptransport.ValidateMaxConnections(gf.maxConns); err != nil {
+		fmt.Fprintf(os.Stderr, "entmootd: -max-conns: %v\n", err)
 		return exitInvalidArgument
 	}
 

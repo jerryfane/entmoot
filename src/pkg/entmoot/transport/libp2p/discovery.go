@@ -34,10 +34,26 @@ const (
 )
 
 const (
-	maxHostConnections = 64
-	maxPeerConnections = 8
-	maxPeerStreams     = 64
+	// DefaultMaxConnections is the host-wide connection cap when the operator
+	// sets none. It is shared by every group the host serves; a relay
+	// service's budget is added on top (relayConnectionBudget).
+	DefaultMaxConnections = 64
+	// MaxConnectionsCeiling bounds an operator-set cap, so a typo cannot
+	// remove the admission limit. A webrtc-direct browser connection costs
+	// roughly 1 MiB of daemon memory.
+	MaxConnectionsCeiling = 1024
+	maxPeerConnections    = 8
+	maxPeerStreams        = 64
 )
+
+// ValidateMaxConnections reports whether n is an acceptable operator-set
+// host connection cap.
+func ValidateMaxConnections(n int) error {
+	if n < 1 || n > MaxConnectionsCeiling {
+		return fmt.Errorf("libp2p: max connections %d out of range 1..%d", n, MaxConnectionsCeiling)
+	}
+	return nil
+}
 
 // relayConnectionBudget is how many connections a relay service can add to
 // its host. Each allowlisted peer holds at most one reservation
@@ -72,6 +88,10 @@ type HostConfig struct {
 	// identity matters: relay-only exists so a peer's address stays private,
 	// while a relay has to publish one.
 	RelayService *RelayServerConfig
+	// MaxConnections caps the host's connections across all its groups; zero
+	// means DefaultMaxConnections. The connection manager starts trimming at
+	// three quarters of it.
+	MaxConnections int
 }
 
 // NewConfiguredHost applies the selected address/privacy profile. Relay-only
@@ -110,7 +130,13 @@ func NewConfiguredHost(ctx context.Context, identity *keystore.Identity, cfg Hos
 	// top instead, and the advertised reservation cap stays reachable.
 	var serviceOptions []libp2p.Option
 	var err error
-	hostConns := maxHostConnections
+	hostConns := DefaultMaxConnections
+	if cfg.MaxConnections != 0 {
+		if err := ValidateMaxConnections(cfg.MaxConnections); err != nil {
+			return nil, Binding{}, err
+		}
+		hostConns = cfg.MaxConnections
+	}
 	if cfg.RelayService != nil {
 		serviceOptions, err = RelayServiceOptions(*cfg.RelayService)
 		if err != nil {
