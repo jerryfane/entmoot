@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -59,9 +60,16 @@ type LiveConfig struct {
 	CommitWindow time.Duration
 }
 
-// liveCommitBatch flushes a commit window early once this many messages
-// wait, the most the store puts in one transaction.
-const liveCommitBatch = 64
+const (
+	// liveCommitBatch flushes a commit window early once this many messages
+	// wait, the most the store puts in one transaction.
+	liveCommitBatch = 64
+	// maxDeferredMessages bounds messages accepted but not yet stored. Past
+	// it the validator stores before accepting again, so a store slower than
+	// the inbound rate throttles pubsub as it does without a window, rather
+	// than growing a backlog.
+	maxDeferredMessages = 4 * liveCommitBatch
+)
 
 type validatedLiveMessage struct {
 	message  entmoot.Message
@@ -101,7 +109,9 @@ type LiveGroup struct {
 	deferred   []entmoot.Message
 	flushTimer *time.Timer
 	closed     bool
-	flushes    sync.WaitGroup
+	// outstanding holds deferred messages whose Put has not returned.
+	outstanding map[entmoot.MessageID]struct{}
+	flushes     sync.WaitGroup
 }
 
 func GroupTopic(groupID entmoot.GroupID) string {
@@ -272,13 +282,18 @@ func (g *LiveGroup) validate(_ context.Context, _ peer.ID, envelope *pubsub.Mess
 }
 
 // storeLater queues a validated message for the current commit window. It
-// reports false once the group is closing, so the caller stores it at once.
+// reports false once the group is closing, or while maxDeferredMessages
+// wait for the store, so the caller stores it at once.
 func (g *LiveGroup) storeLater(message entmoot.Message) bool {
 	g.deferredMu.Lock()
 	defer g.deferredMu.Unlock()
-	if g.closed {
+	if g.closed || len(g.outstanding) >= maxDeferredMessages {
 		return false
 	}
+	if g.outstanding == nil {
+		g.outstanding = make(map[entmoot.MessageID]struct{})
+	}
+	g.outstanding[message.ID] = struct{}{}
 	g.deferred = append(g.deferred, message)
 	switch {
 	case len(g.deferred) >= liveCommitBatch:
@@ -305,6 +320,17 @@ func (g *LiveGroup) storeLater(message entmoot.Message) bool {
 	return true
 }
 
+// Deferred reports whether a message was accepted live and is waiting for
+// its commit window. The store does not hold it yet, but callers deciding
+// whether it is new must treat it as held: storing it again would charge
+// its author's rate budget a second time.
+func (g *LiveGroup) Deferred(id entmoot.MessageID) bool {
+	g.deferredMu.Lock()
+	defer g.deferredMu.Unlock()
+	_, ok := g.outstanding[id]
+	return ok
+}
+
 // flushLocked hands the window's messages to the store, concurrently so its
 // group commit shares transactions among them. Callers hold deferredMu.
 func (g *LiveGroup) flushLocked() {
@@ -320,7 +346,19 @@ func (g *LiveGroup) flushLocked() {
 		for _, message := range batch {
 			wg.Go(func() {
 				inserted, err := g.cfg.Store.Put(context.Background(), g.cfg.GroupID, message)
-				if err == nil && inserted && g.cfg.OnIngest != nil {
+				g.deferredMu.Lock()
+				delete(g.outstanding, message.ID)
+				g.deferredMu.Unlock()
+				if err != nil {
+					// Already relayed; catch-up fetches it again from
+					// another member.
+					slog.Warn("libp2p: store deferred live message",
+						slog.String("group_id", g.cfg.GroupID.String()),
+						slog.String("message_id", message.ID.String()),
+						slog.String("err", err.Error()))
+					return
+				}
+				if inserted && g.cfg.OnIngest != nil {
 					g.cfg.OnIngest(message)
 				}
 			})
@@ -425,7 +463,7 @@ func (g *LiveGroup) authorizeAndStore(ctx context.Context, message entmoot.Messa
 	if err != nil {
 		return false, err
 	}
-	if held {
+	if held || g.Deferred(message.ID) {
 		return false, nil
 	}
 	if g.cfg.Authorize != nil {

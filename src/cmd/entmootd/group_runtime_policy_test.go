@@ -240,6 +240,14 @@ func TestGroupRuntimePolicyRejectsUnauthorizedAndInvalidUpdates(t *testing.T) {
 			if _, err := tc.author.session.live.Publish(ctx, message); err == nil {
 				t.Fatal("invalid policy publish succeeded")
 			}
+			// The live validator must refuse it before relaying, not only
+			// when the store applies it: under a commit window it relays
+			// first. (It verifies signatures before this check.)
+			if tc.name != "invalid-signature" {
+				if err := founder.runtime.authorizeLive(founder.session.group, gid)(message); err == nil {
+					t.Fatal("live validator would relay an invalid policy update")
+				}
+			}
 			// Also exercise the receiving node's authenticated ingestion path;
 			// this must check founder authority independently of the sender.
 			if _, err := founder.session.live.StoreForHistory(ctx, message); err == nil {

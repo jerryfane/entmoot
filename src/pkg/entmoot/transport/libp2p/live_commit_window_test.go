@@ -122,6 +122,7 @@ func TestLiveCommitWindowStoresTheLastWindowOnClose(t *testing.T) {
 	groupID, group := mustOpenGroup(t, identities[0], identities[1])
 	stores := []store.MessageStore{storetest.New(t), storetest.New(t)}
 	accepted := make(chan struct{}, 1)
+	var authorized atomic.Int32
 	publisher, err := NewLiveGroup(ctx, LiveConfig{Host: hosts[0], GroupID: groupID, Group: group, Store: stores[0]})
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +132,9 @@ func TestLiveCommitWindowStoresTheLastWindowOnClose(t *testing.T) {
 		Host: hosts[1], GroupID: groupID, Group: group, Store: stores[1],
 		CommitWindow: time.Hour,
 		Authorize: func(entmoot.Message) error {
-			accepted <- struct{}{}
+			if authorized.Add(1) == 1 {
+				accepted <- struct{}{}
+			}
 			return nil
 		},
 	})
@@ -148,15 +151,64 @@ func TestLiveCommitWindowStoresTheLastWindowOnClose(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("receiver never validated the message")
 	}
-	// Give the validator time to queue the message after Authorize.
-	time.Sleep(100 * time.Millisecond)
+	for queued := false; !queued; {
+		receiver.deferredMu.Lock()
+		queued = len(receiver.deferred) == 1
+		receiver.deferredMu.Unlock()
+		if !queued {
+			select {
+			case <-ctx.Done():
+				t.Fatal("validator never queued the message")
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
 	if has, err := stores[1].Has(ctx, groupID, message.ID); err != nil || has {
 		t.Fatalf("stored before its window ended: has=%t err=%v", has, err)
+	}
+	// The same message handed over out of band while it waits is already
+	// held: it must not be authorized, and so charged, a second time.
+	if state, err := receiver.StoreForHistory(ctx, message); err != nil || state != DeliveryAlreadyStored {
+		t.Fatalf("StoreForHistory of a waiting message = %q, %v; want already stored", state, err)
+	}
+	if n := authorized.Load(); n != 1 {
+		t.Fatalf("message authorized %d times", n)
 	}
 	if err := receiver.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if has, err := stores[1].Has(ctx, groupID, message.ID); err != nil || !has {
 		t.Fatalf("Close dropped an accepted message: has=%t err=%v", has, err)
+	}
+}
+
+// A store slower than the inbound rate must not grow an unbounded backlog:
+// once maxDeferredMessages wait for it, the validator stores before
+// accepting again, which throttles pubsub as it does without a window.
+func TestLiveCommitWindowBoundsWhatWaitsForTheStore(t *testing.T) {
+	stalled := &stalledStore{MessageStore: storetest.New(t), release: make(chan struct{})}
+	g := &LiveGroup{cfg: LiveConfig{GroupID: mustGroupID(t), Store: stalled, CommitWindow: time.Hour}}
+	deferred := 0
+	for i := range maxDeferredMessages + 10 {
+		var id entmoot.MessageID
+		id[0], id[1] = byte(i), byte(i>>8)
+		if g.storeLater(entmoot.Message{ID: id, Timestamp: int64(i)}) {
+			deferred++
+		}
+	}
+	if deferred != maxDeferredMessages {
+		t.Fatalf("deferred %d messages behind a stalled store, want %d", deferred, maxDeferredMessages)
+	}
+	close(stalled.release)
+	g.deferredMu.Lock()
+	g.closed = true
+	if g.flushTimer != nil {
+		g.flushTimer.Stop()
+	}
+	g.flushLocked()
+	g.deferredMu.Unlock()
+	g.flushes.Wait()
+	if len(g.outstanding) != 0 {
+		t.Fatalf("%d deferred messages still counted after their Puts returned", len(g.outstanding))
 	}
 }

@@ -368,9 +368,7 @@ func (r *groupRuntime) AddLocalGroup(ctx context.Context, groupID entmoot.GroupI
 	live, err := r.liveRouter.AddGroup(sessionCtx, libp2ptransport.LiveConfig{
 		Host: r.host, GroupID: groupID, Group: group, Store: policyMessages,
 		CommitWindow: r.liveCommitWindow,
-		Authorize: func(message entmoot.Message) error {
-			return r.enforceGroupPolicy(context.Background(), groupID, message)
-		},
+		Authorize:    r.authorizeLive(group, groupID),
 		// A profile arrives as an ordinary message, so validation has already
 		// established the author is a current member and the signature holds.
 		// OnIngest fires for locally published messages too, so a node records
@@ -499,6 +497,44 @@ func (r *groupRuntime) groupPolicy(ctx context.Context, groupID entmoot.GroupID)
 	}
 	return &policy, nil
 }
+
+// deferredAwareStore treats a message a live commit window holds as stored,
+// so catch-up neither fetches it again nor charges its author's rate budget
+// a second time (#310).
+type deferredAwareStore struct {
+	store.MessageStore
+	live *libp2ptransport.LiveGroup
+}
+
+func (s deferredAwareStore) Has(ctx context.Context, groupID entmoot.GroupID, id entmoot.MessageID) (bool, error) {
+	if s.live != nil && s.live.Deferred(id) {
+		return true, nil
+	}
+	return s.MessageStore.Has(ctx, groupID, id)
+}
+
+// HasTombstone is forwarded so catch-up still skips identifiers retention
+// pruned; the embedded interface does not carry it.
+func (s deferredAwareStore) HasTombstone(ctx context.Context, groupID entmoot.GroupID, id entmoot.MessageID) (bool, error) {
+	return store.HasTombstone(ctx, s.MessageStore, groupID, id)
+}
+
+// authorizeLive is the live validator's policy check for a received message.
+// Policy updates skip the size and rate limits, and the store checks their
+// founder authority only when it applies them; check it here too, so the
+// validator never relays an unauthorised one, as it would under a commit
+// window, which relays before storing.
+func (r *groupRuntime) authorizeLive(group *membership.Group, groupID entmoot.GroupID) func(entmoot.Message) error {
+	return func(message entmoot.Message) error {
+		if isPolicyUpdate(message) {
+			if _, err := founderPolicyUpdate(group, groupID, message); err != nil {
+				return err
+			}
+		}
+		return r.enforceGroupPolicy(context.Background(), groupID, message)
+	}
+}
+
 func (r *groupRuntime) enforceGroupPolicy(ctx context.Context, groupID entmoot.GroupID, message entmoot.Message) error {
 	// Policy changes must remain possible even when content is rate-limited
 	// or its size limit is smaller than a policy payload. The policy store
@@ -1407,7 +1443,7 @@ func (r *groupRuntime) catchUp(ctx context.Context, session *groupSession) {
 	}
 	var summary libp2ptransport.SyncSummary
 	var lastErr string
-	policyMessages := &policyMessageStore{MessageStore: r.notify, group: session.group, policies: r.policyStore}
+	policyMessages := &policyMessageStore{MessageStore: deferredAwareStore{MessageStore: r.notify, live: session.live}, group: session.group, policies: r.policyStore}
 retry:
 	for attempt := 0; attempt < 30; attempt++ {
 		// Filter on every attempt: identify can finish for a just-connected

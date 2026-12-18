@@ -36,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With `-live-commit-window` on, the daemon no longer relays group policy
+  updates that the store would refuse (#308); at most 256 messages wait for
+  a slow store before relaying waits for it again, and store errors for
+  waiting messages are logged (#309); and a message waiting in a window is
+  treated as already held, so catch-up and history delivery do not fetch it
+  again or count it twice against its author's rate limit (#310).
+  `entmootd tail` buffers more messages so a window's burst does not drop
+  them.
+- History catch-up skips messages retention already pruned instead of
+  fetching and checking each of them again on every pass, only for the
+  store to refuse them.
 - `-pprof-addr` answers only requests whose Host is a loopback name or IP,
   so a browser page cannot read profiles through DNS rebinding (#283).
 - History catch-up reports a keeper that answers `snapshot_expired` to every
