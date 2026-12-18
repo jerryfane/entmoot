@@ -197,6 +197,52 @@ func readTopicRetention(ctx context.Context, q queryer) ([]TopicRetention, error
 	return rules, nil
 }
 
+// topicPruneQuery selects up to topicPruneBatch expired messages under rules.
+//
+// Candidates: messages older than the shortest rule with at least one topic
+// under some rule, found through the topic index (a prefix is a range of
+// it), then each looked up by primary key. The unary + on group_id and
+// timestamp_ms keeps the planner from walking the group's time index
+// instead: that read every message older than the shortest rule, ruled or
+// not, so each pass grew with the store's whole history (#316). This way a
+// pass reads only ruled messages, which pruning keeps few.
+//
+// A candidate is expired when none of its topics keeps it: every topic's
+// rule (the longest matching prefix, the first match in rules) must be
+// shorter than the message's age. That is decided in the query, before
+// LIMIT, so messages kept by a longer rule or an unruled topic never crowd
+// expired ones out of a batch.
+func topicPruneQuery(rules []TopicRetention, groupID entmoot.GroupID, now time.Time) (string, []any) {
+	shortest := rules[0].Retention
+	ranges := make([]string, 0, len(rules))
+	var rangeArgs, caseArgs []any
+	var ruleOf strings.Builder
+	ruleOf.WriteString("CASE")
+	for _, rule := range rules {
+		shortest = min(shortest, rule.Retention)
+		ranges = append(ranges, `(topic >= ? AND topic < ?)`)
+		rangeArgs = append(rangeArgs, rule.Prefix, rule.Prefix+"\xff")
+		ruleOf.WriteString(" WHEN t.topic >= ? AND t.topic < ? THEN ?")
+		caseArgs = append(caseArgs, rule.Prefix, rule.Prefix+"\xff", rule.Retention.Milliseconds())
+	}
+	ruleOf.WriteString(" ELSE -1 END")
+	args := append(rangeArgs, groupID[:], now.Add(-shortest).UnixMilli())
+	args = append(args, caseArgs...)
+	args = append(args, now.UnixMilli(), topicPruneBatch)
+	return `
+		SELECT m.message_id
+		FROM messages m
+		WHERE m.message_id IN (SELECT message_id FROM message_topics WHERE ` + strings.Join(ranges, " OR ") + `)
+		  AND +m.group_id = ? AND +m.timestamp_ms < ?
+		  AND NOT EXISTS (
+		    SELECT 1 FROM message_topics t
+		    WHERE t.message_id = m.message_id
+		      AND (` + ruleOf.String() + `) NOT BETWEEN 0 AND ? - m.timestamp_ms - 1
+		  )
+		ORDER BY m.timestamp_ms
+		LIMIT ?;`, args
+}
+
 // PruneTopicRetention deletes messages that have outlived their topic rules,
 // at most topicPruneBatch per call, and returns how many it deleted. It
 // leaves no tombstones and does not move the coverage floor: these messages
@@ -212,44 +258,8 @@ func (s *SQLite) PruneTopicRetention(ctx context.Context, groupID entmoot.GroupI
 	if err != nil || !exists {
 		return 0, err
 	}
-	shortest := rules.rules[0].Retention
-	for _, rule := range rules.rules {
-		shortest = min(shortest, rule.Retention)
-	}
-	// Candidates: messages older than the shortest rule with at least one
-	// topic under some rule, found through the topic index (a prefix is a
-	// range of it). A candidate is expired when none of its topics keeps it:
-	// every topic's rule (the longest matching prefix, the first match in
-	// rules.rules) must be shorter than the message's age. That is decided
-	// in the query, before LIMIT, so messages kept by a longer rule or an
-	// unruled topic never crowd expired ones out of a batch.
-	ranges := make([]string, 0, len(rules.rules))
-	var rangeArgs, caseArgs []any
-	var ruleOf strings.Builder
-	ruleOf.WriteString("CASE")
-	for _, rule := range rules.rules {
-		ranges = append(ranges, `(topic >= ? AND topic < ?)`)
-		rangeArgs = append(rangeArgs, rule.Prefix, rule.Prefix+"\xff")
-		ruleOf.WriteString(" WHEN t.topic >= ? AND t.topic < ? THEN ?")
-		caseArgs = append(caseArgs, rule.Prefix, rule.Prefix+"\xff", rule.Retention.Milliseconds())
-	}
-	ruleOf.WriteString(" ELSE -1 END")
-	nowMS := now.UnixMilli()
-	args := append(rangeArgs, groupID[:], now.Add(-shortest).UnixMilli())
-	args = append(args, caseArgs...)
-	args = append(args, nowMS, topicPruneBatch)
-	rows, err := db.QueryContext(ctx, `
-		SELECT m.message_id
-		FROM messages m
-		WHERE m.message_id IN (SELECT message_id FROM message_topics WHERE `+strings.Join(ranges, " OR ")+`)
-		  AND m.group_id = ? AND m.timestamp_ms < ?
-		  AND NOT EXISTS (
-		    SELECT 1 FROM message_topics t
-		    WHERE t.message_id = m.message_id
-		      AND (`+ruleOf.String()+`) NOT BETWEEN 0 AND ? - m.timestamp_ms - 1
-		  )
-		ORDER BY m.timestamp_ms
-		LIMIT ?;`, args...)
+	query, args := topicPruneQuery(rules.rules, groupID, now)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("store: topic prune candidates: %w", err)
 	}

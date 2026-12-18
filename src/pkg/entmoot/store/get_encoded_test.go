@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"reflect"
 	"strings"
 	"testing"
@@ -90,7 +91,17 @@ func TestGetEncodedLooksUpIDsByPrimaryKey(t *testing.T) {
 	for i := range ids {
 		args = append(args, ids[i][:])
 	}
-	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+getEncodedQuery(len(ids)), args...)
+	plan := explainQueryPlan(t, db, getEncodedQuery(len(ids)), args...)
+	if len(plan) != 1 || !strings.Contains(plan[0], "(message_id=?)") {
+		t.Fatalf("GetEncoded plan = %q, want a primary-key search on message_id", plan)
+	}
+}
+
+// explainQueryPlan returns the detail column of query's plan with args bound:
+// SQLite plans bound parameters differently from literal values.
+func explainQueryPlan(t *testing.T, db *sql.DB, query string, args ...any) []string {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+query, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +118,5 @@ func TestGetEncodedLooksUpIDsByPrimaryKey(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 1 || !strings.Contains(plan[0], "(message_id=?)") {
-		t.Fatalf("GetEncoded plan = %q, want a primary-key search on message_id", plan)
-	}
+	return plan
 }
