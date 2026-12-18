@@ -1589,6 +1589,54 @@ func TestNodeWithRecordsACheckpointDoesNotReflectFollowsTheChain(t *testing.T) {
 	}
 }
 
+// A delegated admin may seal checkpoints, but not one that erases what the
+// founder did to it: a later-dated sibling leaving out its own demotion would
+// otherwise win the sequence everywhere and keep it an admin. Nodes holding
+// the founder's record refuse it, the founder's own included. An admin's
+// checkpoint that only lacks a member's record is still adopted.
+func TestAdminCheckpointCannotDropAFounderRecord(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin := mustIdentity(t)
+	f.join(admin)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+
+	demotion := f.grantAdmin()
+	f.tick(10)
+	kept, _ := Project(base, nil)
+	erasing, err := SignCheckpoint(admin, f.info(admin), kept.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, f.clockMS+5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := mustAdoptedCopy(t, base, []Record{demotion})
+	t.Cleanup(func() { _ = peer.Close() })
+	for name, node := range map[string]*Group{"founder": f.group, "peer holding the demotion": peer} {
+		if _, err := node.ApplyCheckpoint(erasing); !errors.Is(err, ErrFounderRecordDropped) {
+			t.Fatalf("%s applying the admin's checkpoint returned %v, want ErrFounderRecordDropped", name, err)
+		}
+		if node.CanAdminister(f.memberID(admin)) {
+			t.Fatalf("%s still lets the demoted admin administer", name)
+		}
+	}
+
+	// The same admin's honest checkpoint that has not seen a member's join.
+	joiner := mustIdentity(t)
+	join := f.sign(joiner, Record{Kind: KindJoin, Invite: new(f.invite(f.founder, nil, 1))})
+	holder := mustAdoptedCopy(t, base, []Record{join})
+	t.Cleanup(func() { _ = holder.Close() })
+	f.tick(10)
+	honest, err := SignCheckpoint(admin, f.info(admin), kept.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, f.clockMS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.ApplyCheckpoint(honest); err != nil {
+		t.Fatalf("a node holding only a member's record refused the admin's checkpoint: %v", err)
+	}
+	if holder.Canonical().ID != honest.ID {
+		t.Fatal("the admin's checkpoint did not become canonical")
+	}
+}
+
 func (f *fixture) signCheckpoint(t *testing.T) Checkpoint {
 	t.Helper()
 	f.tick(10)

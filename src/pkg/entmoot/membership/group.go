@@ -30,6 +30,10 @@ var (
 	ErrUnknownPrevious = fmt.Errorf("%w: checkpoint names an unknown previous checkpoint", entmoot.ErrRosterReject)
 	// ErrNotAuthorised means the signer may not author what it signed.
 	ErrNotAuthorised = fmt.Errorf("%w: signer is not authorised", entmoot.ErrRosterReject)
+	// ErrFounderRecordDropped means a checkpoint the founder did not sign
+	// leaves out the effect of a founder-signed record this node holds in its
+	// window, such as the signer's own demotion or removal.
+	ErrFounderRecordDropped = fmt.Errorf("%w: checkpoint drops a founder record", entmoot.ErrRosterReject)
 	// ErrLegacyOnly means the group exists only as a linear roster chain and
 	// awaits its first checkpoint.
 	ErrLegacyOnly = errors.New("membership: group has no checkpoint yet")
@@ -1298,10 +1302,14 @@ func (g *Group) Discard() error {
 // files. The caller holds the writer lease and has closed the store.
 func removeStoreFiles(dir string) error {
 	db := filepath.Join(dir, storeFileName)
+	var errs []error
 	for _, path := range []string{db, db + "-wal", db + "-shm", db + "-journal"} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("membership: remove store: %w", err)
+			errs = append(errs, err)
 		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("membership: remove store: %w", err)
 	}
 	return nil
 }
@@ -1364,9 +1372,10 @@ func (g *Group) apply(rec Record) (bool, error) {
 
 // ApplyCheckpoint stores a checkpoint, choosing it as canonical when it
 // supersedes the current one. Its signer's authority is judged from the
-// checkpoint before it; its contents are final, even where this node holds
-// records inside its window that it does not reflect (see
-// noteCheckpointDisagreementLocked).
+// checkpoint before it. Its contents are final even where this node holds
+// records inside its window that it does not reflect, with one exception: a
+// checkpoint the founder did not sign may not drop a founder-signed record
+// this node holds (see verifyFounderRecordsKeptLocked).
 func (g *Group) ApplyCheckpoint(cp Checkpoint) (bool, error) {
 	applied, err := g.applyCheckpoint(cp)
 	if applied {
@@ -1410,7 +1419,12 @@ func (g *Group) applyCheckpoint(cp Checkpoint) (bool, error) {
 	if err := g.verifyCheckpointAuthorityLocked(cp, previous); err != nil {
 		return false, err
 	}
-	g.noteCheckpointDisagreementLocked(cp, previous)
+	if window, ok := g.projectWindowLocked(cp, previous); ok {
+		if err := g.verifyFounderRecordsKeptLocked(cp, window); err != nil {
+			return false, err
+		}
+		g.noteCheckpointDisagreementLocked(cp, window.state)
+	}
 
 	ctx := context.Background()
 	tx, err := g.db.BeginTx(ctx, nil)
@@ -1536,10 +1550,9 @@ func (g *Group) verifyCheckpointAuthorityLocked(cp, previous Checkpoint) error {
 	return nil
 }
 
-// noteCheckpointDisagreementLocked logs when a checkpoint's membership differs
-// from what this node's own records in its window project. It does not refuse
-// the checkpoint, because a node cannot tell a wrong checkpoint from an honest
-// one whose signer lacked some of those records:
+// A checkpoint is final even where it differs from records this node holds in
+// its window, because a node cannot tell a wrong checkpoint from an honest one
+// whose signer lacked some of those records:
 //
 //   - a record dated inside the window that reached the signer only after it
 //     signed is refused there as stale, by design, so it never reaches the
@@ -1548,46 +1561,129 @@ func (g *Group) verifyCheckpointAuthorityLocked(cp, previous Checkpoint) error {
 //     the window, and once a later checkpoint lands the peers that held the
 //     rest retire them and stop serving them.
 //
-// Refusing in either case would leave the node unable to follow the chain for
-// good, since every later checkpoint names the refused one, and the check
-// would be partial anyway: nodes holding none of the records accept the same
-// checkpoint. So every node adopts what an authorised signer sealed; records
-// it does not reflect become stale here exactly as they are on the signer's
-// node.
-func (g *Group) noteCheckpointDisagreementLocked(cp, previous Checkpoint) {
-	projected, ok := g.projectWindowLocked(cp, previous)
-	if !ok {
-		return
+// Refusing in either case leaves the node unable to follow the chain for good,
+// since every later checkpoint names the refused one. Such records become
+// stale here exactly as they are on the signer's node.
+//
+// The founder's own records are the exception, for checkpoints somebody else
+// signed: policy, removals, unbans and invite revocations are how the founder
+// takes authority away, and a delegated admin could otherwise seal a later
+// sibling that leaves out its own demotion or removal and win the sequence on
+// every node. Only the parts of the state those records decide are compared,
+// so an admin's checkpoint that merely lacks members' records is still
+// adopted. A founder record the admin had honestly not received yet is refused
+// the same way; the founder's daemon seals such changes itself.
+
+// windowProjection is the state this node's own window records project from a
+// checkpoint's predecessor, with the founder-signed records among them.
+type windowProjection struct {
+	state   State
+	founder []Record
+}
+
+// projectWindowLocked projects the records this node holds inside the window a
+// checkpoint claims to cover. ok is false when this node holds none of them, in
+// which case the node has nothing of its own to compare the checkpoint with.
+func (g *Group) projectWindowLocked(cp, previous Checkpoint) (windowProjection, bool) {
+	founderID, founderErr := entmoot.ResolvedMemberID(previous.Founder)
+	relevant := make([]Record, 0, len(g.records))
+	var founderRecords []Record
+	for _, rec := range g.records {
+		if rec.Timestamp < previous.Timestamp || rec.Timestamp > cp.Timestamp {
+			continue
+		}
+		relevant = append(relevant, rec)
+		if actor, err := rec.ActorMemberID(); err == nil && founderErr == nil && actor == founderID &&
+			bytes.Equal(rec.Actor.EntmootPubKey, previous.Founder.EntmootPubKey) {
+			founderRecords = append(founderRecords, rec)
+		}
+	}
+	if len(relevant) == 0 {
+		return windowProjection{}, false
+	}
+	projected, _ := Project(previous, relevant)
+	return windowProjection{state: projected, founder: founderRecords}, true
+}
+
+// verifyFounderRecordsKeptLocked refuses a checkpoint the founder did not sign
+// when it disagrees with this node's window on something a founder-signed
+// record in that window decides. See the comment above windowProjection.
+func (g *Group) verifyFounderRecordsKeptLocked(cp Checkpoint, window windowProjection) error {
+	if founderSigned(cp) || len(window.founder) == 0 {
+		return nil
 	}
 	sealed := stateFrom(cp)
-	if sameMembership(projected, sealed) {
+	local := window.state
+	for _, rec := range window.founder {
+		kept := true
+		switch rec.Kind {
+		case KindPolicy:
+			kept = samePolicy(local.Policy, sealed.Policy)
+		case KindRemove, KindUnban:
+			subject, err := rec.SubjectMemberID()
+			if err != nil {
+				continue
+			}
+			_, localMember := local.Members[subject]
+			_, sealedMember := sealed.Members[subject]
+			_, localBanned := local.Banned[subject]
+			_, sealedBanned := sealed.Banned[subject]
+			kept = localMember == sealedMember && localBanned == sealedBanned
+		case KindRevokeInvite:
+			_, sealedRevoked := sealed.RevokedInvites[rec.InviteNonce]
+			kept = sealedRevoked
+		}
+		if !kept {
+			return fmt.Errorf("%w: %s record %s at %d, checkpoint %d by %s",
+				ErrFounderRecordDropped, rec.Kind, rec.ID.String(), rec.Timestamp, cp.Sequence, mustMemberID(cp.Signer).String())
+		}
+	}
+	return nil
+}
+
+// noteCheckpointDisagreementLocked logs which parts of an adopted checkpoint
+// differ from what this node's own window records project.
+func (g *Group) noteCheckpointDisagreementLocked(cp Checkpoint, local State) {
+	sealed := stateFrom(cp)
+	if sameMembership(local, sealed) {
 		return
+	}
+	onlyLocal, onlySealed := 0, 0
+	for id := range local.Members {
+		if _, ok := sealed.Members[id]; !ok {
+			onlyLocal++
+		}
+	}
+	for id := range sealed.Members {
+		if _, ok := local.Members[id]; !ok {
+			onlySealed++
+		}
 	}
 	g.logger.Warn("membership: adopting a checkpoint that differs from records held here",
 		slog.String("group", g.groupID.String()),
 		slog.Uint64("sequence", cp.Sequence),
 		slog.String("checkpoint", cp.ID.String()),
-		slog.Int("members_local", len(projected.Members)),
-		slog.Int("members_sealed", len(sealed.Members)),
-		slog.Int("banned_local", len(projected.Banned)),
-		slog.Int("banned_sealed", len(sealed.Banned)))
+		slog.Bool("founder_signed", founderSigned(cp)),
+		slog.Int("members_only_here", onlyLocal),
+		slog.Int("members_only_sealed", onlySealed),
+		slog.Int("banned_local", len(local.Banned)),
+		slog.Int("banned_sealed", len(sealed.Banned)),
+		slog.Bool("policy_differs", !samePolicy(local.Policy, sealed.Policy)),
+		slog.Int("revoked_local", len(local.RevokedInvites)),
+		slog.Int("revoked_sealed", len(sealed.RevokedInvites)))
 }
 
-// projectWindowLocked projects the records this node holds inside the window a
-// checkpoint claims to cover. ok is false when this node holds none of them, in
-// which case the node has nothing of its own to check the claim against.
-func (g *Group) projectWindowLocked(cp, previous Checkpoint) (State, bool) {
-	relevant := make([]Record, 0, len(g.records))
-	for _, rec := range g.records {
-		if rec.Timestamp >= previous.Timestamp && rec.Timestamp <= cp.Timestamp {
-			relevant = append(relevant, rec)
+func samePolicy(left, right Policy) bool {
+	if left.JoinRule != right.JoinRule || left.CheckpointEvery != right.CheckpointEvery ||
+		len(left.Admins) != len(right.Admins) {
+		return false
+	}
+	for i := range left.Admins {
+		if left.Admins[i] != right.Admins[i] {
+			return false
 		}
 	}
-	if len(relevant) == 0 {
-		return State{}, false
-	}
-	projected, _ := Project(previous, relevant)
-	return projected, true
+	return true
 }
 
 func sameMembership(left, right State) bool {
@@ -1611,14 +1707,8 @@ func sameMembership(left, right State) bool {
 			return false
 		}
 	}
-	if left.Policy.JoinRule != right.Policy.JoinRule || left.Policy.CheckpointEvery != right.Policy.CheckpointEvery ||
-		len(left.Policy.Admins) != len(right.Policy.Admins) {
+	if !samePolicy(left.Policy, right.Policy) {
 		return false
-	}
-	for i := range left.Policy.Admins {
-		if left.Policy.Admins[i] != right.Policy.Admins[i] {
-			return false
-		}
 	}
 	for nonce, count := range left.InviteUses {
 		if right.InviteUses[nonce] != count {
@@ -1887,10 +1977,13 @@ func (g *Group) onChainLocked(cp, head Checkpoint) bool {
 // anchor. Demoting it below the bound has a cost, and it is deliberate: a
 // checkpoint signer can now date a checkpoint 1ms later than the honest one
 // and have it win, which excludes a record from nodes that have not received
-// it. Nodes that hold the record refuse such a checkpoint outright, so this
-// is visible divergence rather than a silent rewrite, and only authority
-// holders can sign at all - but the old ordering had no such lever, and lost
-// members without one.
+// it. A member's record left out that way is lost on every node, as a record
+// the signer never received would be (see the comment above
+// windowProjection). A founder record is not: nodes that hold it refuse a
+// checkpoint the founder did not sign that leaves it out, so an admin cannot
+// erase its own demotion or removal, and that is visible divergence rather
+// than a silent rewrite. Only authority holders can sign at all - but the old
+// ordering had no such lever, and lost members without one.
 func checkpointBeats(candidate, current Checkpoint) bool {
 	if candidate.Timestamp != current.Timestamp {
 		return candidate.Timestamp > current.Timestamp

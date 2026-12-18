@@ -179,7 +179,11 @@ could not pull before the seal (the member was unreachable or lagging until
 the deadline, or the record arrived late) is lost the same way: the checkpoint
 is final, the founder refuses the record as stale, and the member's node
 follows the checkpoint and logs that it differed from the records it held.
-Such a change has to be made again. Expiry is not covered: a join dated
+Such a change has to be made again. The founder's own records are the
+exception for a checkpoint an admin signed: a node holding a founder policy
+change, removal, ban, unban or invite revocation refuses an admin's checkpoint
+that leaves it out, so an admin cannot seal away its own demotion or removal.
+Expiry is not covered: a join dated
 inside an invite's validity window is still admitted after the invite
 expires, until a later checkpoint covers that window.
 
