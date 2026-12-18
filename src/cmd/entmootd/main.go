@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
 )
@@ -28,6 +29,10 @@ const (
 	exitInvalidArgument = 5
 	exitControlUnavail  = 6
 )
+
+// maxLiveCommitWindow bounds -live-commit-window: a window is a delay for
+// local subscribers and the most a crash can lose.
+const maxLiveCommitWindow = 5 * time.Second
 
 // globalFlags is the set of flags shared by every subcommand. Populated by
 // the top-level FlagSet before dispatch.
@@ -49,6 +54,7 @@ type globalFlags struct {
 	relayAllowPeers  stringListFlag
 	maxConns         int
 	pprofAddr        string
+	liveCommitWindow time.Duration
 }
 
 func main() {
@@ -171,6 +177,10 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "entmootd: -max-conns: %v\n", err)
 		return exitInvalidArgument
 	}
+	if gf.liveCommitWindow < 0 || gf.liveCommitWindow > maxLiveCommitWindow {
+		fmt.Fprintf(os.Stderr, "entmootd: -live-commit-window must be between 0 and %s\n", maxLiveCommitWindow)
+		return exitInvalidArgument
+	}
 	if gf.pprofAddr != "" {
 		if err := validatePprofAddr(gf.pprofAddr); err != nil {
 			fmt.Fprintf(os.Stderr, "entmootd: -pprof-addr: %v\n", err)
@@ -286,4 +296,6 @@ func registerGlobalFlags(fs *flag.FlagSet, gf *globalFlags) {
 	fs.IntVar(&gf.maxConns, "max-conns", libp2ptransport.DefaultMaxConnections,
 		fmt.Sprintf("host-wide libp2p connection cap shared by all groups, 1..%d; a -relay-service budget is added on top", libp2ptransport.MaxConnectionsCeiling))
 	fs.StringVar(&gf.pprofAddr, "pprof-addr", "", "serve Go net/http/pprof on this loopback host:port while the daemon runs (off by default)")
+	fs.DurationVar(&gf.liveCommitWindow, "live-commit-window", 0,
+		fmt.Sprintf("accept live messages without waiting for the store and store each window's messages together (up to %s; 0 stores each before accepting it). Fewer disk writes; local subscribers see a message up to one window later", maxLiveCommitWindow))
 }

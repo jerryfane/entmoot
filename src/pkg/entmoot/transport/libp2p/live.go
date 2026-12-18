@@ -49,7 +49,19 @@ type LiveConfig struct {
 	OnIngest  func(entmoot.Message)
 	Authorize func(entmoot.Message) error
 	Now       func() time.Time
+	// CommitWindow, when positive, lets the validator accept a received
+	// message without waiting for the store. Messages received within a
+	// window are stored together at its end, so one transaction carries many
+	// of them, and OnIngest fires once they are committed. A crash loses at
+	// most a window of accepted messages, which catch-up fetches again from
+	// other members; a message the store refuses has already been relayed.
+	// Zero stores each message before accepting it.
+	CommitWindow time.Duration
 }
+
+// liveCommitBatch flushes a commit window early once this many messages
+// wait, the most the store puts in one transaction.
+const liveCommitBatch = 64
 
 type validatedLiveMessage struct {
 	message  entmoot.Message
@@ -82,6 +94,14 @@ type LiveGroup struct {
 	done         chan struct{}
 	quarantine   *rosterAheadQuarantine
 	closeOnce    sync.Once
+
+	// deferred holds messages accepted under CommitWindow and not yet
+	// handed to the store; flushTimer ends the current window.
+	deferredMu sync.Mutex
+	deferred   []entmoot.Message
+	flushTimer *time.Timer
+	closed     bool
+	flushes    sync.WaitGroup
 }
 
 func GroupTopic(groupID entmoot.GroupID) string {
@@ -239,12 +259,74 @@ func (g *LiveGroup) validate(_ context.Context, _ peer.ID, envelope *pubsub.Mess
 			return pubsub.ValidationReject
 		}
 	}
+	if g.cfg.CommitWindow > 0 && g.storeLater(message) {
+		// OnIngest fires from the flush, after the commit.
+		return pubsub.ValidationAccept
+	}
 	inserted, err := g.cfg.Store.Put(context.Background(), g.cfg.GroupID, message)
 	if err != nil {
 		return pubsub.ValidationReject
 	}
 	envelope.ValidatorData = validatedLiveMessage{message: message, inserted: inserted}
 	return pubsub.ValidationAccept
+}
+
+// storeLater queues a validated message for the current commit window. It
+// reports false once the group is closing, so the caller stores it at once.
+func (g *LiveGroup) storeLater(message entmoot.Message) bool {
+	g.deferredMu.Lock()
+	defer g.deferredMu.Unlock()
+	if g.closed {
+		return false
+	}
+	g.deferred = append(g.deferred, message)
+	switch {
+	case len(g.deferred) >= liveCommitBatch:
+		if g.flushTimer != nil {
+			g.flushTimer.Stop()
+			g.flushTimer = nil
+		}
+		g.flushLocked()
+	case g.flushTimer == nil:
+		var timer *time.Timer
+		timer = time.AfterFunc(g.cfg.CommitWindow, func() {
+			g.deferredMu.Lock()
+			defer g.deferredMu.Unlock()
+			// A window already flushed early, or by Close, is not this
+			// timer's to end any more.
+			if g.flushTimer != timer {
+				return
+			}
+			g.flushTimer = nil
+			g.flushLocked()
+		})
+		g.flushTimer = timer
+	}
+	return true
+}
+
+// flushLocked hands the window's messages to the store, concurrently so its
+// group commit shares transactions among them. Callers hold deferredMu.
+func (g *LiveGroup) flushLocked() {
+	batch := g.deferred
+	g.deferred = nil
+	if len(batch) == 0 {
+		return
+	}
+	g.flushes.Add(1)
+	go func() {
+		defer g.flushes.Done()
+		var wg sync.WaitGroup
+		for _, message := range batch {
+			wg.Go(func() {
+				inserted, err := g.cfg.Store.Put(context.Background(), g.cfg.GroupID, message)
+				if err == nil && inserted && g.cfg.OnIngest != nil {
+					g.cfg.OnIngest(message)
+				}
+			})
+		}
+		wg.Wait()
+	}()
 }
 
 func (g *LiveGroup) consume(ctx context.Context) {
@@ -370,6 +452,17 @@ func (g *LiveGroup) Close() error {
 		_ = g.router.pubsub.UnregisterTopicValidator(g.topicName)
 		g.router.filter.remove(g.topicName)
 		<-g.done
+		// Store what the last window accepted before the caller closes the
+		// store.
+		g.deferredMu.Lock()
+		g.closed = true
+		if g.flushTimer != nil {
+			g.flushTimer.Stop()
+			g.flushTimer = nil
+		}
+		g.flushLocked()
+		g.deferredMu.Unlock()
+		g.flushes.Wait()
 		if g.ownedRouter != nil {
 			_ = g.ownedRouter.Close()
 		}

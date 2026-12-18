@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `entmootd -live-commit-window D join` (off by default, up to 5s): the
+  daemon accepts and relays a live message without waiting for its store
+  and stores each window's messages together, so a busy group writes far
+  fewer transactions and a slow disk no longer holds up relaying. Local
+  subscribers see a message up to one window later, and a crash can lose up
+  to one window of messages, which catch-up fetches again from other
+  members.
 - `entmootd store-replay` replays messages read-only from an existing group
   `messages.sqlite` or data root into a fresh SQLite store at a configurable
   rate and concurrency, reporting insert and post-checkpoint wall time, CPU
