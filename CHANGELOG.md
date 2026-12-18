@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `entmootd store-replay` replays messages read-only from an existing group
+  `messages.sqlite` or data root into a fresh SQLite store at a configurable
+  rate and concurrency, reporting insert and post-checkpoint wall time, CPU
+  usage, Linux `/proc/self/io` write bytes, file sizes, and per-message write
+  cost as JSON.
+
+### Changed
+
+- Messages that arrive for a group while the store is writing are now stored
+  together in the next transaction instead of one transaction each, since
+  every transaction rewrites the same index pages in full. This raises how
+  many messages a group can store per second: replaying Blockline traffic as
+  fast as the store accepts it wrote about half the bytes and used about a
+  quarter less CPU per message. At rates the store keeps up with, messages do
+  not overlap and nothing changes; a lone message is still written at once.
+- The daemon logs a `store writes` line once a minute for each group that
+  stored messages, with how many and in how many transactions.
+
 ### Fixed
 
 - A node that held membership records a checkpoint did not reflect refused
@@ -21,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its own demotion, even by holding its checkpoint back (#287).
 - A refused `membership adopt` no longer leaves a store behind that the next
   start opens as if the refused checkpoint had been accepted (#287).
+- History catch-up from a keeper that stores messages while it is being
+  read no longer starts over from the beginning each time the keeper's store
+  changes. In a busy group it restarted on nearly every page and could never
+  reach the end of the history; it now continues from where it was, and the
+  next pass picks up anything stored behind it. The catch-up log line gains
+  `snapshot_changes` (#294).
 
 ## [1.5.108] - 2026-12-18
 

@@ -165,8 +165,9 @@ type SQLite struct {
 	root      string
 	groupsDir string
 
-	mu  sync.RWMutex
-	dbs map[entmoot.GroupID]*sql.DB
+	mu      sync.RWMutex
+	dbs     map[entmoot.GroupID]*sql.DB
+	commits map[entmoot.GroupID]*groupCommit
 }
 
 // OpenSQLite opens or creates a data root directory. Returns a SQLite store
@@ -194,6 +195,7 @@ func OpenSQLite(root string) (*SQLite, error) {
 		root:      absRoot,
 		groupsDir: groupsDir,
 		dbs:       make(map[entmoot.GroupID]*sql.DB),
+		commits:   make(map[entmoot.GroupID]*groupCommit),
 	}, nil
 }
 
@@ -218,8 +220,9 @@ func (s *SQLite) Close() error {
 	return firstErr
 }
 
-// Put implements MessageStore.Put. Inserts the row and its topic rows inside
-// a single transaction. Duplicates are no-ops and return inserted=false.
+// Put implements MessageStore.Put. Duplicates are no-ops and return
+// inserted=false. Concurrent Puts to one group share a transaction (see
+// groupCommit); Put returns once its message is committed.
 func (s *SQLite) Put(ctx context.Context, expectedGroup entmoot.GroupID, m entmoot.Message) (bool, error) {
 	if expectedGroup != m.GroupID {
 		return false, fmt.Errorf("%w: expected group %s, got %s", ErrInvalidMessage, expectedGroup, m.GroupID)
@@ -240,17 +243,14 @@ func (s *SQLite) Put(ctx context.Context, expectedGroup entmoot.GroupID, m entmo
 	if err != nil {
 		return false, err
 	}
+	return s.committer(m.GroupID).put(ctx, db, m, encoded)
+}
 
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, fmt.Errorf("store: begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := ensureGroupSyncStateTx(ctx, tx, m.GroupID); err != nil {
-		return false, err
-	}
+// putTx stores one message inside tx. ErrPruned leaves tx usable; any other
+// error means tx must be rolled back.
+func putTx(ctx context.Context, tx *sql.Tx, m entmoot.Message, encoded []byte) (bool, error) {
 	var tombstoned int
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT 1 FROM message_tombstones
 		WHERE group_id = ? AND message_id = ?;`,
 		m.GroupID[:], m.ID[:],
@@ -285,9 +285,6 @@ func (s *SQLite) Put(ctx context.Context, expectedGroup entmoot.GroupID, m entmo
 		return false, fmt.Errorf("store: determine insert result: %w", err)
 	}
 	if rowsAffected == 0 {
-		if err := tx.Commit(); err != nil {
-			return false, fmt.Errorf("store: commit duplicate: %w", err)
-		}
 		return false, nil
 	}
 
@@ -302,10 +299,6 @@ func (s *SQLite) Put(ctx context.Context, expectedGroup entmoot.GroupID, m entmo
 	}
 	if err := insertMessageSearchDocTx(ctx, tx, m); err != nil {
 		return false, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("store: commit: %w", err)
 	}
 	return true, nil
 }
@@ -1647,6 +1640,11 @@ func notNilBytes(b []byte) []byte {
 		return []byte{}
 	}
 	return b
+}
+
+// DecodeMessage reconstructs a Message from its stored canonical_bytes.
+func DecodeMessage(canonBytes []byte) (entmoot.Message, error) {
+	return decodeMessage(canonBytes)
 }
 
 // decodeMessage reconstructs a Message from its canonical_bytes. The canonical
