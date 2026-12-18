@@ -93,7 +93,7 @@ type groupCreateOutput struct {
 // cmdGroup dispatches `group <op>`.
 func cmdGroup(gf *globalFlags, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "group: missing op (want: create, policy, public)")
+		fmt.Fprintln(os.Stderr, "group: missing op (want: create, policy, public, topic-retention)")
 		return exitInvalidArgument
 	}
 	switch args[0] {
@@ -103,6 +103,8 @@ func cmdGroup(gf *globalFlags, args []string) int {
 		return cmdGroupPolicy(gf, args[1:])
 	case "public":
 		return cmdGroupPublic(gf, args[1:])
+	case "topic-retention":
+		return cmdGroupTopicRetention(gf, args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "group: unknown op %q\n", args[0])
 		return exitInvalidArgument

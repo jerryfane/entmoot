@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `entmootd group topic-retention <list|set|clear> -group GID
+  'prefix=duration,...'` keeps messages on matching topics for their own
+  time on this node, e.g. `world/hello=10m` for presence (#277). Rules
+  match topic prefixes, the longest match wins, and a message is held to
+  them only when every one of its topics matches. Messages under a rule
+  shorter than a day are not full-text indexed (about half the bytes a
+  message writes); they are deleted within a minute of expiring, without
+  tombstones, and an already expired one is refused rather than stored, so
+  catch-up does not bring it back. Rules are local to each node: set them
+  on every node that keeps the group's history.
 - `entmootd store-replay` replays messages read-only from an existing group
   `messages.sqlite` or data root into a fresh SQLite store at a configurable
   rate and concurrency, reporting insert and post-checkpoint wall time, CPU

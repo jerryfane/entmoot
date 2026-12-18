@@ -34,6 +34,7 @@ type putRequest struct {
 	ctx     context.Context
 	message entmoot.Message
 	encoded []byte
+	index   bool
 	// done carries the lead hand-off, then the result. Never more than one is
 	// outstanding, so a buffer of one never blocks the sender.
 	done chan putResult
@@ -95,8 +96,8 @@ func (s *SQLite) committer(groupID entmoot.GroupID) *groupCommit {
 // put queues one message and returns once it is committed. A waiter cannot
 // leave early when its context ends, because the lead may be handed to it;
 // its context is checked when its batch starts instead.
-func (c *groupCommit) put(ctx context.Context, db *sql.DB, message entmoot.Message, encoded []byte) (bool, error) {
-	request := &putRequest{ctx: ctx, message: message, encoded: encoded, done: make(chan putResult, 1)}
+func (c *groupCommit) put(ctx context.Context, db *sql.DB, message entmoot.Message, encoded []byte, index bool) (bool, error) {
+	request := &putRequest{ctx: ctx, message: message, encoded: encoded, index: index, done: make(chan putResult, 1)}
 	c.mu.Lock()
 	c.pending = append(c.pending, request)
 	if c.busy {
@@ -176,7 +177,7 @@ func commitTogether(db *sql.DB, groupID entmoot.GroupID, batch []*putRequest, re
 			results[i].err = err
 			continue
 		}
-		ok, err := putTx(ctx, tx, request.message, request.encoded)
+		ok, err := putTx(ctx, tx, request.message, request.encoded, request.index)
 		if errors.Is(err, ErrPruned) {
 			results[i].err = err
 			continue
@@ -205,7 +206,7 @@ func commitAlone(db *sql.DB, groupID entmoot.GroupID, request *putRequest) putRe
 	if err := ensureGroupSyncStateTx(ctx, tx, groupID); err != nil {
 		return putResult{err: err}
 	}
-	inserted, err := putTx(ctx, tx, request.message, request.encoded)
+	inserted, err := putTx(ctx, tx, request.message, request.encoded, request.index)
 	if err != nil {
 		return putResult{err: err}
 	}
