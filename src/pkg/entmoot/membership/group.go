@@ -1569,10 +1569,21 @@ func (g *Group) verifyCheckpointAuthorityLocked(cp, previous Checkpoint) error {
 // signed: policy, removals, unbans and invite revocations are how the founder
 // takes authority away, and a delegated admin could otherwise seal a later
 // sibling that leaves out its own demotion or removal and win the sequence on
-// every node. Only the parts of the state those records decide are compared,
-// so an admin's checkpoint that merely lacks members' records is still
-// adopted. A founder record the admin had honestly not received yet is refused
-// the same way; the founder's daemon seals such changes itself.
+// every node. Each founder record is judged by its own effect, so an admin's
+// checkpoint that merely lacks members' records is still adopted:
+//
+//   - a policy record by whether it leaves the signer an admin: the newest
+//     one held for the window decides, and the sealed policy is not compared,
+//     because a node holding only some of the founder's policy changes would
+//     otherwise refuse the founder's own current policy;
+//   - a removal or unban by the subject's membership and ban;
+//   - a revocation by whether the sealed state revokes the invite.
+//
+// Retired records count as much as live ones. Once the founder's next
+// checkpoint is canonical its window's records move to history, and a sibling
+// the admin withheld until then must still meet them. A founder record the
+// admin had honestly not received yet is refused the same way; the founder's
+// daemon seals such changes itself (see SealDue).
 
 // windowProjection is the state this node's own window records project from a
 // checkpoint's predecessor, with the founder-signed records among them.
@@ -1586,16 +1597,17 @@ type windowProjection struct {
 // which case the node has nothing of its own to compare the checkpoint with.
 func (g *Group) projectWindowLocked(cp, previous Checkpoint) (windowProjection, bool) {
 	founderID, founderErr := entmoot.ResolvedMemberID(previous.Founder)
-	relevant := make([]Record, 0, len(g.records))
-	var founderRecords []Record
-	for _, rec := range g.records {
-		if rec.Timestamp < previous.Timestamp || rec.Timestamp > cp.Timestamp {
-			continue
-		}
-		relevant = append(relevant, rec)
-		if actor, err := rec.ActorMemberID(); err == nil && founderErr == nil && actor == founderID &&
-			bytes.Equal(rec.Actor.EntmootPubKey, previous.Founder.EntmootPubKey) {
-			founderRecords = append(founderRecords, rec)
+	var relevant, founderRecords []Record
+	for _, held := range []map[entmoot.RosterEntryID]Record{g.records, g.history} {
+		for _, rec := range held {
+			if rec.Timestamp < previous.Timestamp || rec.Timestamp > cp.Timestamp {
+				continue
+			}
+			relevant = append(relevant, rec)
+			if actor, err := rec.ActorMemberID(); err == nil && founderErr == nil && actor == founderID &&
+				bytes.Equal(rec.Actor.EntmootPubKey, previous.Founder.EntmootPubKey) {
+				founderRecords = append(founderRecords, rec)
+			}
 		}
 	}
 	if len(relevant) == 0 {
@@ -1612,13 +1624,24 @@ func (g *Group) verifyFounderRecordsKeptLocked(cp Checkpoint, window windowProje
 	if founderSigned(cp) || len(window.founder) == 0 {
 		return nil
 	}
+	signer := mustMemberID(cp.Signer)
 	sealed := stateFrom(cp)
 	local := window.state
+	var newestPolicy *Record
+	for i, rec := range window.founder {
+		if rec.Kind == KindPolicy && (newestPolicy == nil || rec.Timestamp > newestPolicy.Timestamp ||
+			(rec.Timestamp == newestPolicy.Timestamp && bytes.Compare(rec.ID[:], newestPolicy.ID[:]) > 0)) {
+			newestPolicy = &window.founder[i]
+		}
+	}
 	for _, rec := range window.founder {
 		kept := true
 		switch rec.Kind {
 		case KindPolicy:
-			kept = samePolicy(local.Policy, sealed.Policy)
+			if rec.ID != newestPolicy.ID || rec.Policy == nil {
+				continue
+			}
+			kept = slices.Contains(rec.Policy.Admins, signer)
 		case KindRemove, KindUnban:
 			subject, err := rec.SubjectMemberID()
 			if err != nil {
@@ -1635,7 +1658,7 @@ func (g *Group) verifyFounderRecordsKeptLocked(cp Checkpoint, window windowProje
 		}
 		if !kept {
 			return fmt.Errorf("%w: %s record %s at %d, checkpoint %d by %s",
-				ErrFounderRecordDropped, rec.Kind, rec.ID.String(), rec.Timestamp, cp.Sequence, mustMemberID(cp.Signer).String())
+				ErrFounderRecordDropped, rec.Kind, rec.ID.String(), rec.Timestamp, cp.Sequence, signer.String())
 		}
 	}
 	return nil

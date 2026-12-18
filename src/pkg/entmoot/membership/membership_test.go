@@ -1637,6 +1637,83 @@ func TestAdminCheckpointCannotDropAFounderRecord(t *testing.T) {
 	}
 }
 
+// The same erasure held back until the founder has sealed past the demotion:
+// by then the demotion sits in history, retired by the founder's next
+// checkpoint, and must still count. The withheld sibling is refused, and the
+// admin's checkpoint built on it names a previous the founder never took.
+func TestWithheldAdminCheckpointCannotDropARetiredFounderRecord(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin := mustIdentity(t)
+	f.join(admin)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+
+	f.tick(10)
+	demotion := f.grantAdmin()
+	f.tick(10)
+	demoted := f.signCheckpoint(t)
+	f.tick(10)
+	f.join(mustIdentity(t))
+	f.tick(10)
+	f.signCheckpoint(t)
+	for _, rec := range f.group.Pending() {
+		if rec.ID == demotion.ID {
+			t.Fatal("fixture did not retire the demotion")
+		}
+	}
+
+	kept, _ := Project(base, nil)
+	sibling, err := SignCheckpoint(admin, f.info(admin), kept.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, demoted.Timestamp+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := SignCheckpoint(admin, f.info(admin), kept.Checkpoint(f.groupID, base.Sequence+2, sibling.ID, 0, f.clockMS+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.group.ApplyCheckpoint(sibling); !errors.Is(err, ErrFounderRecordDropped) {
+		t.Fatalf("withheld sibling returned %v, want ErrFounderRecordDropped", err)
+	}
+	if _, err := f.group.ApplyCheckpoint(next); !errors.Is(err, ErrUnknownPrevious) {
+		t.Fatalf("checkpoint on the withheld sibling returned %v, want ErrUnknownPrevious", err)
+	}
+	if f.group.CanAdminister(f.memberID(admin)) {
+		t.Fatal("the demoted admin administers again")
+	}
+}
+
+// A node holding only some of the founder's policy changes must not refuse an
+// admin's checkpoint carrying the founder's newest policy: the policy records
+// are judged by whether they leave the signer an admin, not by the policy this
+// node happens to project.
+func TestAdminCheckpointWithTheFoundersNewerPolicyIsAdopted(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin, other := mustIdentity(t), mustIdentity(t)
+	f.join(admin)
+	f.join(other)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+
+	f.tick(10)
+	widened := f.grantAdmin(f.memberID(admin), f.memberID(other))
+	f.tick(10)
+	narrowed := f.grantAdmin(f.memberID(admin))
+	f.tick(10)
+	current, _ := Project(base, []Record{widened, narrowed})
+	cp, err := SignCheckpoint(admin, f.info(admin), current.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, f.clockMS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := mustAdoptedCopy(t, base, []Record{widened})
+	t.Cleanup(func() { _ = peer.Close() })
+	if _, err := peer.ApplyCheckpoint(cp); err != nil {
+		t.Fatalf("a node holding only the earlier founder policy refused the admin's checkpoint: %v", err)
+	}
+	if peer.Canonical().ID != cp.ID {
+		t.Fatal("the admin's checkpoint did not become canonical")
+	}
+}
+
 func (f *fixture) signCheckpoint(t *testing.T) Checkpoint {
 	t.Helper()
 	f.tick(10)
