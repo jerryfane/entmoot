@@ -15,6 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   usage, Linux `/proc/self/io` write bytes, file sizes, and per-message write
   cost as JSON.
 
+### Changed
+
+- Messages that arrive for a group while the store is writing are now stored
+  together in the next transaction instead of one transaction each, since
+  every transaction rewrites the same index pages in full. This raises how
+  many messages a group can store per second: replaying Blockline traffic as
+  fast as the store accepts it wrote about half the bytes and used about a
+  quarter less CPU per message. At rates the store keeps up with, messages do
+  not overlap and nothing changes; a lone message is still written at once.
+- The daemon logs a `store writes` line once a minute for each group that
+  stored messages, with how many and in how many transactions.
+
 ### Fixed
 
 - History catch-up from a keeper that stores messages while it is being

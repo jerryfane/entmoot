@@ -408,6 +408,7 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 		return exitTransport
 	}
 	defer func() { _ = rawStore.Close() }()
+	go logStoreWrites(rootCtx, slog.Default(), rawStore, time.Minute)
 	espState, err := esphttp.OpenSQLiteStateStore(s.dataDir)
 	if err != nil {
 		slog.Error(opts.command+": open esp state", slog.String("err", err.Error()))
