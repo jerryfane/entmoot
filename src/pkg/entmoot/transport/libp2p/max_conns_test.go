@@ -148,3 +148,27 @@ func TestConfiguredHostRefusesOutOfRangeMaxConnections(t *testing.T) {
 		}
 	}
 }
+
+// The listener attaches the remote peer only after DTLS and noise, so until
+// then each reservation sits in the transient scope. In a reconnect storm
+// every capped browser may be handshaking at once; all of them must still
+// get their buffer (#282).
+func TestHostResourceLimitsLetEveryCappedWebRTCHandshakeReserveAtOnce(t *testing.T) {
+	const hostConns = 256
+	smallHost := rcmgr.DefaultLimits.Scale(256<<20, 1024)
+	manager, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(hostResourceLimits(hostConns, smallHost)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	endpoint := multiaddr.StringCast("/ip4/127.0.0.1/udp/47004/webrtc-direct")
+	for i := range hostConns {
+		scope, err := manager.OpenConnection(network.DirInbound, false, endpoint)
+		if err != nil {
+			t.Fatalf("handshake %d of %d: open: %v", i+1, hostConns, err)
+		}
+		if err := scope.ReserveMemory(webrtcConnReservation, network.ReservationPriorityMedium); err != nil {
+			t.Fatalf("handshake %d of %d could not reserve its webrtc buffer: %v", i+1, hostConns, err)
+		}
+	}
+}

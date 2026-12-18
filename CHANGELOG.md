@@ -36,6 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Every connection `-max-conns` allows can now be mid-handshake at once:
+  the resource manager's transient scope gets the same connection and
+  webrtc-direct memory room as the host, so a reconnect storm of browsers
+  is no longer refused at 16 or so pending handshakes on a small host
+  (#282).
 - `-pprof-addr` answers only requests whose Host is a loopback name or IP,
   so a browser page cannot read profiles through DNS rebinding (#283).
 - History catch-up reports a keeper that answers `snapshot_expired` to every
