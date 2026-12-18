@@ -62,12 +62,17 @@ func ValidateMaxConnections(n int) error {
 // top of the machine-scaled defaults. System memory is raised when the scaled
 // default is too small for hostConns webrtc-direct browsers to each get their
 // medium-priority reservation; otherwise a small host's RAM, not the
-// operator's cap, would decide how many browsers get in.
+// operator's cap, would decide how many browsers get in. The transient scope
+// gets the same room: the listener reserves before the handshake and attaches
+// the peer only after it, so in a reconnect storm every capped connection may
+// hold its reservation there at once (#282).
 func hostResourceLimits(hostConns int, scaled rcmgr.ConcreteLimitConfig) rcmgr.ConcreteLimitConfig {
+	conns := rcmgr.ResourceLimits{
+		Conns: rcmgr.LimitVal(hostConns), ConnsInbound: rcmgr.LimitVal(hostConns), ConnsOutbound: rcmgr.LimitVal(hostConns),
+	}
 	limits := rcmgr.PartialLimitConfig{
-		System: rcmgr.ResourceLimits{
-			Conns: rcmgr.LimitVal(hostConns), ConnsInbound: rcmgr.LimitVal(hostConns), ConnsOutbound: rcmgr.LimitVal(hostConns),
-		},
+		System:    conns,
+		Transient: conns,
 		PeerDefault: rcmgr.ResourceLimits{
 			Conns: maxPeerConnections, ConnsInbound: maxPeerConnections, ConnsOutbound: maxPeerConnections,
 			Streams: maxPeerStreams, StreamsInbound: maxPeerStreams, StreamsOutbound: maxPeerStreams,
@@ -78,8 +83,17 @@ func hostResourceLimits(hostConns int, scaled rcmgr.ConcreteLimitConfig) rcmgr.C
 	// (1+priority)/256 of the limit; round up so the last one fits too.
 	share := 1 + int64(network.ReservationPriorityMedium)
 	need := (int64(hostConns)*webrtcConnReservation*256 + share - 1) / share
-	if current := built.ToPartialLimitConfig().System.Memory; current > 0 && int64(current) < need {
+	current := built.ToPartialLimitConfig()
+	raised := false
+	if memory := current.System.Memory; memory > 0 && int64(memory) < need {
 		limits.System.Memory = rcmgr.LimitVal64(need)
+		raised = true
+	}
+	if memory := current.Transient.Memory; memory > 0 && int64(memory) < need {
+		limits.Transient.Memory = rcmgr.LimitVal64(need)
+		raised = true
+	}
+	if raised {
 		built = limits.Build(scaled)
 	}
 	return built
