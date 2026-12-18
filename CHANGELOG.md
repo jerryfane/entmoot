@@ -44,6 +44,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A node that held membership records a checkpoint did not reflect refused
+  that checkpoint and then every later one, so it stayed on its old
+  membership for good. This happened to a member whose record the founder
+  had not pulled before sealing, and to a node that was away while two
+  checkpoints were signed. Nodes now adopt a checkpoint from an authorised
+  signer and log which parts differ from the records they hold. The one
+  refusal left: a checkpoint the founder did not sign may not undo a founder
+  record the node holds, retired or not (the signer's own demotion, a
+  removal, ban, unban or invite revocation), so an admin cannot seal away
+  its own demotion, even by holding its checkpoint back (#287).
+- A refused `membership adopt` no longer leaves a store behind that the next
+  start opens as if the refused checkpoint had been accepted (#287).
 - History catch-up from a keeper that stores messages while it is being
   read no longer starts over from the beginning each time the keeper's store
   changes. In a busy group it restarted on nearly every page and could never
