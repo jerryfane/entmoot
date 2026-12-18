@@ -19,7 +19,7 @@ import (
 	"entmoot/pkg/entmoot/store"
 )
 
-func seedReplayStore(t *testing.T, root string, gid entmoot.GroupID, count int) []entmoot.MessageID {
+func seedReplayStore(t *testing.T, root string, gid entmoot.GroupID, count int, stepMS int64) []entmoot.MessageID {
 	t.Helper()
 	ctx := context.Background()
 	identity, authorInfo := mustDaemonIdentity(t)
@@ -44,7 +44,7 @@ func seedReplayStore(t *testing.T, root string, gid entmoot.GroupID, count int) 
 			Version:   2,
 			GroupID:   gid,
 			Author:    authorInfo,
-			Timestamp: baseTS + int64(i)*1000,
+			Timestamp: baseTS + int64(i)*stepMS,
 			Topics:    []string{"game/moves", fmt.Sprintf("turn/%d", i%3)},
 			Content:   []byte(fmt.Sprintf("move-%03d", i)),
 		})
@@ -86,7 +86,7 @@ func TestStoreReplayRoundTripAndReadOnlySource(t *testing.T) {
 	srcRoot := t.TempDir()
 	gid := randomGroupID(t)
 	const msgCount = 24
-	wantIDs := seedReplayStore(t, srcRoot, gid, msgCount)
+	wantIDs := seedReplayStore(t, srcRoot, gid, msgCount, 1000)
 
 	srcDBPath := filepath.Join(srcRoot, "groups", gid.DirName(), "messages.sqlite")
 	srcDir := filepath.Dir(srcDBPath)
@@ -169,7 +169,7 @@ func TestStoreReplayRoundTripAndReadOnlySource(t *testing.T) {
 func TestStoreReplayRefusesNonEmptyDestination(t *testing.T) {
 	srcRoot := t.TempDir()
 	gid := randomGroupID(t)
-	seedReplayStore(t, srcRoot, gid, 3)
+	seedReplayStore(t, srcRoot, gid, 3, 1000)
 
 	nonEmptyDest := t.TempDir()
 	if err := os.WriteFile(filepath.Join(nonEmptyDest, "marker"), []byte("occupied"), 0o600); err != nil {
@@ -196,8 +196,8 @@ func TestStoreReplayMultiGroupAmbiguityAndLimit(t *testing.T) {
 	srcRoot := t.TempDir()
 	gidA := randomGroupID(t)
 	gidB := randomGroupID(t)
-	seedReplayStore(t, srcRoot, gidA, 6)
-	seedReplayStore(t, srcRoot, gidB, 5)
+	seedReplayStore(t, srcRoot, gidA, 6, 1000)
+	seedReplayStore(t, srcRoot, gidB, 5, 1000)
 
 	// Without -group, a data root holding multiple groups must be refused clearly.
 	var stdout, stderr bytes.Buffer
@@ -235,13 +235,59 @@ func TestStoreReplayMultiGroupAmbiguityAndLimit(t *testing.T) {
 	}
 }
 
+// With -topic-retention the replay re-lives the recorded traffic: each
+// message is fresh when it arrives, and the minute prune deletes what has
+// expired by replay time, as the daemon would have.
+func TestStoreReplayTopicRetentionFollowsReplayTime(t *testing.T) {
+	ctx := context.Background()
+	srcRoot := t.TempDir()
+	gid := randomGroupID(t)
+	// 24 messages 10s apart: 230s of traffic.
+	ids := seedReplayStore(t, srcRoot, gid, 24, 10_000)
+
+	destRoot := filepath.Join(t.TempDir(), "replayed")
+	var stdout, stderr bytes.Buffer
+	code := cmdStoreReplayWithIO([]string{
+		"-from", srcRoot,
+		"-to", destRoot,
+		"-concurrency", "1",
+		"-topic-retention", "game/=1m,turn/=1m",
+	}, &stdout, &stderr)
+	if code != exitOK {
+		t.Fatalf("exit = %d; stderr=%s", code, stderr.String())
+	}
+	var report storeReplayReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal %q: %v", stdout.String(), err)
+	}
+	// Prunes run at replay times 0s, 60s, 120s and 180s; the last deletes
+	// everything older than 120s, the first 12 messages.
+	if report.Inserted != 24 || report.Expired != 0 || report.TopicPruned != 12 {
+		t.Fatalf("inserted=%d expired=%d topic_pruned=%d, want 24, 0, 12", report.Inserted, report.Expired, report.TopicPruned)
+	}
+	dest, err := store.OpenSQLite(destRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dest.Close() }()
+	for i, id := range ids {
+		has, err := dest.Has(ctx, gid, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if has != (i >= 12) {
+			t.Fatalf("message %d present=%t", i, has)
+		}
+	}
+}
+
 // A source copied off a live node has a non-empty WAL and no -shm. Reading
 // that WAL in place would create a -shm beside it; replay reads a copy and
 // leaves the source directory as it was (#299).
 func TestStoreReplayLeavesASourceWithAWALAndNoSHMUntouched(t *testing.T) {
 	live := t.TempDir()
 	gid := randomGroupID(t)
-	ids := seedReplayStore(t, live, gid, 5)
+	ids := seedReplayStore(t, live, gid, 5, 1000)
 	liveDB := filepath.Join(live, "groups", gid.DirName(), "messages.sqlite")
 
 	// Keep a writer open with checkpoints off, so the copy carries a WAL.
@@ -310,7 +356,7 @@ func TestStoreReplayOntoTmpfsDoesNotReportZeroWrites(t *testing.T) {
 		t.Skip("no tmpfs at /dev/shm")
 	}
 	srcRoot := t.TempDir()
-	seedReplayStore(t, srcRoot, randomGroupID(t), 5)
+	seedReplayStore(t, srcRoot, randomGroupID(t), 5, 1000)
 	dest, err := os.MkdirTemp("/dev/shm", "entmoot-replay-test-*")
 	if err != nil {
 		t.Fatal(err)

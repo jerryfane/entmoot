@@ -54,7 +54,7 @@ func TestPprofRefusesNonLoopbackHosts(t *testing.T) {
 		_ = resp.Body.Close()
 		return resp.StatusCode
 	}
-	for _, host := range []string{addr, "localhost", "localhost:6062", "[::1]:6062"} {
+	for _, host := range []string{addr, "localhost", "localhost:6062", "LocalHost", "[::1]:6062", "[::1]", "127.0.0.1"} {
 		if got := status(host); got != http.StatusOK {
 			t.Errorf("Host %q: status %d, want 200", host, got)
 		}

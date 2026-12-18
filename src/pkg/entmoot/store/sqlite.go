@@ -150,6 +150,11 @@ CREATE TABLE IF NOT EXISTS message_tombstones (
 );
 CREATE INDEX IF NOT EXISTS idx_message_tombstones_group_time
   ON message_tombstones(group_id, timestamp_ms, pruned_at_ms);
+
+CREATE TABLE IF NOT EXISTS topic_retention (
+  prefix       TEXT PRIMARY KEY,
+  retention_ms INTEGER NOT NULL
+);
 `
 
 // SQLite is a MessageStore backed by one SQLite database per group,
@@ -168,6 +173,18 @@ type SQLite struct {
 	mu      sync.RWMutex
 	dbs     map[entmoot.GroupID]*sql.DB
 	commits map[entmoot.GroupID]*groupCommit
+
+	rulesMu sync.Mutex
+	rules   map[entmoot.GroupID]topicRules
+
+	now func() time.Time
+}
+
+// SetClock replaces the clock Put judges topic retention by. It is for
+// replays of recorded traffic, where "now" is the time of the message being
+// replayed; the daemon keeps the wall clock. Call it before the first Put.
+func (s *SQLite) SetClock(now func() time.Time) {
+	s.now = now
 }
 
 // OpenSQLite opens or creates a data root directory. Returns a SQLite store
@@ -196,6 +213,7 @@ func OpenSQLite(root string) (*SQLite, error) {
 		groupsDir: groupsDir,
 		dbs:       make(map[entmoot.GroupID]*sql.DB),
 		commits:   make(map[entmoot.GroupID]*groupCommit),
+		now:       time.Now,
 	}, nil
 }
 
@@ -243,12 +261,26 @@ func (s *SQLite) Put(ctx context.Context, expectedGroup entmoot.GroupID, m entmo
 	if err != nil {
 		return false, err
 	}
-	return s.committer(m.GroupID).put(ctx, db, m, encoded)
+	rules, err := s.topicRulesFor(ctx, m.GroupID)
+	if err != nil {
+		return false, err
+	}
+	index := true
+	if retention, ok := rules.retentionFor(m.Topics); ok {
+		// Already past its topic's retention: storing it would only have the
+		// next prune delete it again, and refusing it is what keeps catch-up
+		// from a node without the rule from bringing it back.
+		if m.Timestamp < s.now().Add(-retention).UnixMilli() {
+			return false, fmt.Errorf("%w: %s outlived its topic retention", ErrPruned, m.ID)
+		}
+		index = indexed(retention)
+	}
+	return s.committer(m.GroupID).put(ctx, db, m, encoded, index)
 }
 
-// putTx stores one message inside tx. ErrPruned leaves tx usable; any other
-// error means tx must be rolled back.
-func putTx(ctx context.Context, tx *sql.Tx, m entmoot.Message, encoded []byte) (bool, error) {
+// putTx stores one message inside tx, full-text indexed when index is set.
+// ErrPruned leaves tx usable; any other error means tx must be rolled back.
+func putTx(ctx context.Context, tx *sql.Tx, m entmoot.Message, encoded []byte, index bool) (bool, error) {
 	var tombstoned int
 	err := tx.QueryRowContext(ctx, `
 		SELECT 1 FROM message_tombstones
@@ -297,8 +329,10 @@ func putTx(ctx context.Context, tx *sql.Tx, m entmoot.Message, encoded []byte) (
 			return false, fmt.Errorf("store: insert topic: %w", err)
 		}
 	}
-	if err := insertMessageSearchDocTx(ctx, tx, m); err != nil {
-		return false, err
+	if index {
+		if err := insertMessageSearchDocTx(ctx, tx, m); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }
@@ -1609,7 +1643,15 @@ func backfillMessageSearchDocs(ctx context.Context, db *sql.DB) error {
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("store: search backfill close rows: %w", err)
 	}
+	rulesList, err := readTopicRetention(ctx, tx)
+	if err != nil {
+		return err
+	}
+	rules := topicRules{rules: rulesList}
 	for _, msg := range messages {
+		if retention, ok := rules.retentionFor(msg.Topics); ok && !indexed(retention) {
+			continue
+		}
 		if err := insertMessageSearchDocTx(ctx, tx, msg); err != nil {
 			return err
 		}
