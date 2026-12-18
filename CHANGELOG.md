@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Serving history to catching-up members reads a page's messages in one
+  query and sends them as stored, instead of reading, decoding and
+  re-encoding each message twice. A 64-message page takes about a third of
+  the CPU and a seventh of the allocations it did (#313). Sync answers no
+  longer escape `<`, `>` and `&` in strings; any JSON reader decodes them
+  the same.
+
 ## [1.5.109] - 2026-12-18
 
 ### Added

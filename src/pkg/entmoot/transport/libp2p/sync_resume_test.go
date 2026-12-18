@@ -26,13 +26,16 @@ type interruptedHistoryStore struct {
 	interrupt    func() error
 }
 
-func (s *interruptedHistoryStore) Get(ctx context.Context, group entmoot.GroupID, id entmoot.MessageID) (entmoot.Message, error) {
-	if s.reads.Add(1) == 97 {
+// GetEncoded cuts the connection while the server reads the bodies of the
+// second page, mid-transfer.
+func (s *interruptedHistoryStore) GetEncoded(ctx context.Context, group entmoot.GroupID, ids []entmoot.MessageID) (map[entmoot.MessageID][]byte, error) {
+	read := s.reads.Add(uint64(len(ids)))
+	if before := read - uint64(len(ids)); before < 97 && read >= 97 {
 		if err := s.interrupt(); err != nil {
-			return entmoot.Message{}, err
+			return nil, err
 		}
 	}
-	return s.SQLite.Get(ctx, group, id)
+	return s.SQLite.GetEncoded(ctx, group, ids)
 }
 
 func (s *interruptedHistoryStore) MessageIDsPage(ctx context.Context, group entmoot.GroupID, since int64, after *store.RangeCursor, generation uint64, limit int) (store.MessageIDPage, error) {

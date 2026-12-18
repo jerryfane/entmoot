@@ -31,6 +31,9 @@ func (w wrappedStore) Put(ctx context.Context, group entmoot.GroupID, message en
 func (w wrappedStore) Get(ctx context.Context, group entmoot.GroupID, id entmoot.MessageID) (entmoot.Message, error) {
 	return w.inner.Get(ctx, group, id)
 }
+func (w wrappedStore) GetEncoded(ctx context.Context, group entmoot.GroupID, ids []entmoot.MessageID) (map[entmoot.MessageID][]byte, error) {
+	return w.inner.GetEncoded(ctx, group, ids)
+}
 func (w wrappedStore) Has(ctx context.Context, group entmoot.GroupID, id entmoot.MessageID) (bool, error) {
 	return w.inner.Has(ctx, group, id)
 }

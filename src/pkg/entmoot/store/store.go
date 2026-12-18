@@ -61,6 +61,11 @@ type MessageStore interface {
 	// Get retrieves a message by id. Returns ErrNotFound if missing.
 	Get(ctx context.Context, groupID entmoot.GroupID, id entmoot.MessageID) (entmoot.Message, error)
 
+	// GetEncoded returns the stored canonical encoding of each of ids the
+	// group holds, keyed by id; an id it does not hold is absent. It decodes
+	// nothing, for callers that pass messages on as they are.
+	GetEncoded(ctx context.Context, groupID entmoot.GroupID, ids []entmoot.MessageID) (map[entmoot.MessageID][]byte, error)
+
 	// Has reports whether a message exists. Never returns ErrNotFound.
 	Has(ctx context.Context, groupID entmoot.GroupID, id entmoot.MessageID) (bool, error)
 
