@@ -37,6 +37,9 @@ type storeReplayConfig struct {
 	keep        bool
 	rate        float64
 	concurrency int
+	// topicRetention, when set, is applied to the destination group, and the
+	// store's clock follows the replayed timestamps (see runStoreReplay).
+	topicRetention []store.TopicRetention
 }
 
 type storeReplayPhaseMetrics struct {
@@ -58,17 +61,22 @@ type storeReplayFilesBeforeClose struct {
 }
 
 type storeReplayReport struct {
-	Source               string                      `json:"source"`
-	Destination          string                      `json:"destination"`
-	Kept                 bool                        `json:"kept"`
-	GroupID              string                      `json:"group_id"`
-	Concurrency          int                         `json:"concurrency"`
-	Rate                 float64                     `json:"rate"`
-	Loaded               int                         `json:"loaded"`
-	Inserted             int                         `json:"inserted"`
-	Duplicate            int                         `json:"duplicate"`
-	Failed               int                         `json:"failed"`
-	FirstError           string                      `json:"first_error,omitempty"`
+	Source      string  `json:"source"`
+	Destination string  `json:"destination"`
+	Kept        bool    `json:"kept"`
+	GroupID     string  `json:"group_id"`
+	Concurrency int     `json:"concurrency"`
+	Rate        float64 `json:"rate"`
+	Loaded      int     `json:"loaded"`
+	Inserted    int     `json:"inserted"`
+	Duplicate   int     `json:"duplicate"`
+	Failed      int     `json:"failed"`
+	FirstError  string  `json:"first_error,omitempty"`
+	// Expired counts messages refused because they were already past their
+	// topic retention when replayed; TopicPruned counts the ones the
+	// per-minute prune deleted. Both stay 0 without -topic-retention.
+	Expired              int                         `json:"expired"`
+	TopicPruned          int64                       `json:"topic_pruned"`
 	FilesBeforeClose     storeReplayFilesBeforeClose `json:"files_before_close"`
 	Insert               storeReplayPhaseMetrics     `json:"insert"`
 	Total                storeReplayPhaseMetrics     `json:"total"`
@@ -103,8 +111,9 @@ func cmdStoreReplayWithIO(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&cfg.keep, "keep", false, "keep the default temporary destination directory after replay")
 	fs.Float64Var(&cfg.rate, "rate", 0, "messages per second paced with a ticker (0 = as fast as possible)")
 	fs.IntVar(&cfg.concurrency, "concurrency", defaultStoreReplayConcurrency, "number of goroutines calling Put")
+	topicRetention := fs.String("topic-retention", "", "topic retention rules 'prefix=duration,...' for the destination group; the store's clock then\nfollows the replayed timestamps, and expired messages are pruned every replayed minute, as the daemon does")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: entmootd store-replay -from PATH [-group ID] [-n N] [-to DIR] [-keep] [-rate R] [-concurrency C]")
+		fmt.Fprintln(stderr, "Usage: entmootd store-replay -from PATH [-group ID] [-n N] [-to DIR] [-keep] [-rate R] [-concurrency C] [-topic-retention RULES]")
 		fs.PrintDefaults()
 	}
 
@@ -133,6 +142,14 @@ func cmdStoreReplayWithIO(args []string, stdout, stderr io.Writer) int {
 	if math.IsNaN(cfg.rate) || math.IsInf(cfg.rate, 0) || cfg.rate < 0 {
 		fmt.Fprintln(stderr, "store-replay: -rate must be a non-negative finite number")
 		return exitInvalidArgument
+	}
+	if *topicRetention != "" {
+		rules, err := parseTopicRetention(*topicRetention)
+		if err != nil {
+			fmt.Fprintf(stderr, "store-replay: -topic-retention: %v\n", err)
+			return exitInvalidArgument
+		}
+		cfg.topicRetention = rules
 	}
 
 	report, err := runStoreReplay(context.Background(), cfg, stderr)
@@ -213,6 +230,19 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 	if err != nil {
 		return storeReplayReport{}, fmt.Errorf("open destination store %q: %w", destDir, err)
 	}
+	// With topic retention the replay re-lives the recorded traffic: "now"
+	// is the newest timestamp dispatched so far, so a message counts as
+	// fresh when it arrives, as it did live, and expires as replay time
+	// moves on.
+	var clockMS atomic.Int64
+	pruneTopics := len(cfg.topicRetention) > 0 && selectedGroup != (entmoot.GroupID{})
+	if pruneTopics {
+		destStore.SetClock(func() time.Time { return time.UnixMilli(clockMS.Load()) })
+		if err := destStore.SetTopicRetention(ctx, selectedGroup, cfg.topicRetention); err != nil {
+			_ = destStore.Close()
+			return storeReplayReport{}, argError("-topic-retention: %w", err)
+		}
+	}
 
 	startSnap, err := takeResourceSnapshot()
 	if err != nil {
@@ -223,6 +253,9 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 	var insertedCount atomic.Int64
 	var duplicateCount atomic.Int64
 	var failedCount atomic.Int64
+	var expiredCount atomic.Int64
+	var topicPruned int64
+	var nextPruneMS int64
 	var errMu sync.Mutex
 	var firstErr string
 
@@ -234,6 +267,10 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 			defer wg.Done()
 			for msg := range jobs {
 				inserted, putErr := destStore.Put(ctx, msg.GroupID, msg)
+				if pruneTopics && errors.Is(putErr, store.ErrPruned) {
+					expiredCount.Add(1)
+					continue
+				}
 				if putErr != nil {
 					failedCount.Add(1)
 					errMu.Lock()
@@ -272,6 +309,24 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 				_ = destStore.Close()
 				return storeReplayReport{}, ctx.Err()
 			case <-ticker.C:
+			}
+		}
+		if pruneTopics {
+			if msg.Timestamp > clockMS.Load() {
+				clockMS.Store(msg.Timestamp)
+			}
+			if now := clockMS.Load(); now >= nextPruneMS {
+				// Runs beside the Puts in flight, like the daemon's minute
+				// tick, so its cost lands in the measured phase.
+				pruned, err := destStore.PruneTopicRetention(ctx, selectedGroup, time.UnixMilli(now))
+				if err != nil {
+					close(jobs)
+					wg.Wait()
+					_ = destStore.Close()
+					return storeReplayReport{}, fmt.Errorf("topic retention prune: %w", err)
+				}
+				topicPruned += pruned
+				nextPruneMS = now + time.Minute.Milliseconds()
 			}
 		}
 		select {
@@ -342,6 +397,8 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 		Duplicate:            duplicate,
 		Failed:               failed,
 		FirstError:           firstErr,
+		Expired:              int(expiredCount.Load()),
+		TopicPruned:          topicPruned,
 		FilesBeforeClose:     filesBeforeClose,
 		Insert:               insertMetrics,
 		Total:                totalMetrics,

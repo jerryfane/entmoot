@@ -18,7 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message writes); they are deleted within a minute of expiring, without
   tombstones, and an already expired one is refused rather than stored, so
   catch-up does not bring it back. Rules are local to each node: set them
-  on every node that keeps the group's history.
+  on every node that keeps the group's history. `entmootd store-replay
+  -topic-retention RULES` measures them on recorded traffic: replay time
+  follows the messages' timestamps and expired messages are pruned every
+  replayed minute (Blockline Guests, 9,669 messages: 74 → 52 KB written per
+  message, store 42 → 5 MB).
 - `entmootd store-replay` replays messages read-only from an existing group
   `messages.sqlite` or data root into a fresh SQLite store at a configurable
   rate and concurrency, reporting insert and post-checkpoint wall time, CPU
