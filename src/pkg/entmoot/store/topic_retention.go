@@ -13,9 +13,10 @@ import (
 )
 
 // TopicRetention keeps messages whose topics start with Prefix for Retention
-// on this node, instead of the group's retention. Rules are node-local: they
-// live in the group's own database, travel nowhere, and each node that keeps
-// a group's history applies its own.
+// on this node when that is shorter than the group's retention; the group's
+// retention still applies on top, so a rule cannot keep messages longer.
+// Rules are node-local: they live in the group's own database, travel
+// nowhere, and each node that keeps a group's history applies its own.
 //
 // A message is held to its rules only when every one of its topics matches a
 // rule; it then lives as long as the longest of them. Among rules matching a
@@ -46,6 +47,12 @@ const (
 type topicRules struct {
 	rules    []TopicRetention // sorted by descending prefix length
 	loadedAt time.Time
+}
+
+// indexed reports whether a message held to a rule of this retention gets a
+// full-text search document.
+func indexed(retention time.Duration) bool {
+	return retention >= unindexedBelow
 }
 
 // retentionFor returns how long a message with these topics lives under the
@@ -211,21 +218,36 @@ func (s *SQLite) PruneTopicRetention(ctx context.Context, groupID entmoot.GroupI
 	}
 	// Candidates: messages older than the shortest rule with at least one
 	// topic under some rule, found through the topic index (a prefix is a
-	// range of it). Whether every topic is ruled, and for how long, is
-	// decided below from all of the message's topics.
+	// range of it). A candidate is expired when none of its topics keeps it:
+	// every topic's rule (the longest matching prefix, the first match in
+	// rules.rules) must be shorter than the message's age. That is decided
+	// in the query, before LIMIT, so messages kept by a longer rule or an
+	// unruled topic never crowd expired ones out of a batch.
 	ranges := make([]string, 0, len(rules.rules))
-	var args []any
+	var rangeArgs, caseArgs []any
+	var ruleOf strings.Builder
+	ruleOf.WriteString("CASE")
 	for _, rule := range rules.rules {
 		ranges = append(ranges, `(topic >= ? AND topic < ?)`)
-		args = append(args, rule.Prefix, rule.Prefix+"\xff")
+		rangeArgs = append(rangeArgs, rule.Prefix, rule.Prefix+"\xff")
+		ruleOf.WriteString(" WHEN t.topic >= ? AND t.topic < ? THEN ?")
+		caseArgs = append(caseArgs, rule.Prefix, rule.Prefix+"\xff", rule.Retention.Milliseconds())
 	}
-	args = append(args, groupID[:], now.Add(-shortest).UnixMilli(), topicPruneBatch)
+	ruleOf.WriteString(" ELSE -1 END")
+	nowMS := now.UnixMilli()
+	args := append(rangeArgs, groupID[:], now.Add(-shortest).UnixMilli())
+	args = append(args, caseArgs...)
+	args = append(args, nowMS, topicPruneBatch)
 	rows, err := db.QueryContext(ctx, `
-		SELECT m.message_id, m.timestamp_ms,
-		  (SELECT group_concat(topic, char(10)) FROM message_topics WHERE message_id = m.message_id)
+		SELECT m.message_id
 		FROM messages m
 		WHERE m.message_id IN (SELECT message_id FROM message_topics WHERE `+strings.Join(ranges, " OR ")+`)
 		  AND m.group_id = ? AND m.timestamp_ms < ?
+		  AND NOT EXISTS (
+		    SELECT 1 FROM message_topics t
+		    WHERE t.message_id = m.message_id
+		      AND (`+ruleOf.String()+`) NOT BETWEEN 0 AND ? - m.timestamp_ms - 1
+		  )
 		ORDER BY m.timestamp_ms
 		LIMIT ?;`, args...)
 	if err != nil {
@@ -234,15 +256,11 @@ func (s *SQLite) PruneTopicRetention(ctx context.Context, groupID entmoot.GroupI
 	var expired [][]byte
 	for rows.Next() {
 		var id []byte
-		var timestamp int64
-		var topics string
-		if err := rows.Scan(&id, &timestamp, &topics); err != nil {
+		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
 			return 0, fmt.Errorf("store: topic prune scan: %w", err)
 		}
-		if retention, ok := rules.retentionFor(strings.Split(topics, "\n")); ok && timestamp < now.Add(-retention).UnixMilli() {
-			expired = append(expired, id)
-		}
+		expired = append(expired, id)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()

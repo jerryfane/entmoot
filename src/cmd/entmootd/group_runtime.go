@@ -589,9 +589,11 @@ func (r *groupRuntime) maintainGroup(ctx context.Context, session *groupSession)
 	membershipTicker := time.NewTicker(membershipSyncInterval)
 	historyTicker := time.NewTicker(time.Minute)
 	retentionTicker := time.NewTicker(time.Hour)
+	topicRetentionTicker := time.NewTicker(time.Minute)
 	defer membershipTicker.Stop()
 	defer historyTicker.Stop()
 	defer retentionTicker.Stop()
+	defer topicRetentionTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -604,9 +606,10 @@ func (r *groupRuntime) maintainGroup(ctx context.Context, session *groupSession)
 			r.drainHeldMessages(ctx, session)
 		case <-historyTicker.C:
 			go r.catchUp(ctx, session)
-			r.pruneTopicRetention(ctx, session)
 		case <-retentionTicker.C:
 			r.pruneGroup(ctx, session)
+		case <-topicRetentionTicker.C:
+			r.pruneTopicRetention(ctx, session)
 		}
 	}
 }

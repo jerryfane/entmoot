@@ -148,3 +148,59 @@ func TestTopicRetentionRejectsBadRules(t *testing.T) {
 		}
 	}
 }
+
+// Messages kept by a longer rule or an unruled topic are older than fresh
+// presence but never expire with it. However many of them there are, they
+// must not fill the prune batch and keep expired presence from being
+// deleted.
+func TestTopicPruneIsNotStarvedByOlderKeptMessages(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	gid := randGroupID(t)
+	if err := s.SetTopicRetention(ctx, gid, []TopicRetention{
+		{Prefix: "world/hello", Retention: 10 * time.Minute},
+		{Prefix: "plot/", Retention: 30 * 24 * time.Hour},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Add(-time.Hour)
+	kept := make([]entmoot.Message, topicPruneBatch+1)
+	for i := range kept {
+		topics := []string{"world/hello", "chat"}
+		if i%2 == 0 {
+			topics = []string{"world/hello", "plot/7"}
+		}
+		kept[i] = topicMsg(t, gid, start.Add(time.Duration(i)*time.Millisecond), "kept", topics...)
+	}
+	errs := make(chan error, len(kept))
+	limit := make(chan struct{}, 64)
+	for _, m := range kept {
+		limit <- struct{}{}
+		go func() {
+			_, err := s.Put(ctx, gid, m)
+			<-limit
+			errs <- err
+		}()
+	}
+	for range kept {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	presence := topicMsg(t, gid, time.Now(), "hi", "world/hello")
+	if _, err := s.Put(ctx, gid, presence); err != nil {
+		t.Fatal(err)
+	}
+
+	pruned, err := s.PruneTopicRetention(ctx, gid, time.Now().Add(11*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if has, err := s.Has(ctx, gid, presence.ID); err != nil || has || pruned != 1 {
+		t.Fatalf("prune deleted %d, expired presence present=%t (%v)", pruned, has, err)
+	}
+}

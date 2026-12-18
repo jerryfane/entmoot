@@ -14,7 +14,7 @@ import (
 )
 
 // cmdGroupTopicRetention manages this node's topic retention rules for a
-// group: topics that keep their messages for less (or more) than the group's
+// group: topics that keep their messages for less than the group's
 // retention, such as presence. Rules are node-local; every node that keeps
 // the group's history applies its own, and the daemon picks a change up
 // within a minute.
@@ -86,9 +86,10 @@ func cmdGroupTopicRetention(gf *globalFlags, args []string) int {
 	ctx, cancel := withTimeout(30 * time.Second)
 	defer cancel()
 	if op != "list" {
+		// The rules were validated when parsed; what fails here is the store.
 		if err := st.SetTopicRetention(ctx, gid, rules); err != nil {
 			fmt.Fprintf(os.Stderr, "group topic-retention %s: %v\n", op, err)
-			return exitInvalidArgument
+			return exitTransport
 		}
 	}
 	current, err := st.TopicRetention(ctx, gid)

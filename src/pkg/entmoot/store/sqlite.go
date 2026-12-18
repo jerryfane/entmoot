@@ -273,7 +273,7 @@ func (s *SQLite) Put(ctx context.Context, expectedGroup entmoot.GroupID, m entmo
 		if m.Timestamp < s.now().Add(-retention).UnixMilli() {
 			return false, fmt.Errorf("%w: %s outlived its topic retention", ErrPruned, m.ID)
 		}
-		index = retention >= unindexedBelow
+		index = indexed(retention)
 	}
 	return s.committer(m.GroupID).put(ctx, db, m, encoded, index)
 }
@@ -1649,7 +1649,7 @@ func backfillMessageSearchDocs(ctx context.Context, db *sql.DB) error {
 	}
 	rules := topicRules{rules: rulesList}
 	for _, msg := range messages {
-		if retention, ok := rules.retentionFor(msg.Topics); ok && retention < unindexedBelow {
+		if retention, ok := rules.retentionFor(msg.Topics); ok && !indexed(retention) {
 			continue
 		}
 		if err := insertMessageSearchDocTx(ctx, tx, msg); err != nil {
