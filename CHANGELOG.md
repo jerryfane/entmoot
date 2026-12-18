@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `entmootd store-replay` replays messages read-only from an existing group
+  `messages.sqlite` or data root into a fresh SQLite store at a configurable
+  rate and concurrency, reporting insert and post-checkpoint wall time, CPU
+  usage, Linux `/proc/self/io` write bytes, file sizes, and per-message write
+  cost as JSON.
+
 ### Fixed
 
 - History catch-up from a keeper that stores messages while it is being

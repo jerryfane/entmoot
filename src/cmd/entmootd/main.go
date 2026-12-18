@@ -106,6 +106,8 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "                          Build, install, locate, and diagnose agent plugins.")
 		fmt.Fprintln(os.Stderr, "  relay serve [flags]")
 		fmt.Fprintln(os.Stderr, "                          Run a bounded, allowlisted Circuit Relay v2 service.")
+		fmt.Fprintln(os.Stderr, "  store-replay -from PATH [-group ID] [-n N] [-to DIR] [-keep] [-rate R] [-concurrency C]")
+		fmt.Fprintln(os.Stderr, "                          Replay stored messages into a fresh SQLite store and measure write cost.")
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "Founder subcommands:")
 		fmt.Fprintln(os.Stderr, "  group create -name N    Create a new group.")
@@ -246,6 +248,8 @@ func run() int {
 		return cmdPlugin(gf, args[1:])
 	case "relay":
 		return cmdRelay(args[1:])
+	case "store-replay":
+		return cmdStoreReplay(args[1:])
 	case "group":
 		return cmdGroup(gf, args[1:])
 	case "invite":

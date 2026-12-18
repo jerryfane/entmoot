@@ -1,0 +1,673 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"entmoot/pkg/entmoot"
+	"entmoot/pkg/entmoot/store"
+
+	_ "modernc.org/sqlite"
+)
+
+const defaultStoreReplayConcurrency = 8
+
+type storeReplayConfig struct {
+	from        string
+	group       string
+	limit       int
+	to          string
+	keep        bool
+	rate        float64
+	concurrency int
+}
+
+type storeReplayPhaseMetrics struct {
+	WallMS               float64  `json:"wall_ms"`
+	CPUUserUS            int64    `json:"cpu_user_us"`
+	CPUSysUS             int64    `json:"cpu_sys_us"`
+	CPUTotalUS           int64    `json:"cpu_total_us"`
+	CPUUSPerMessage      *float64 `json:"cpu_us_per_message"`
+	WriteBytes           *int64   `json:"write_bytes"`
+	WChar                *int64   `json:"wchar"`
+	WriteBytesPerMessage *float64 `json:"write_bytes_per_message"`
+	WCharPerMessage      *float64 `json:"wchar_per_message"`
+}
+
+type storeReplayFilesBeforeClose struct {
+	DBBytes  int64 `json:"db_bytes"`
+	WALBytes int64 `json:"wal_bytes"`
+	SHMBytes int64 `json:"shm_bytes"`
+}
+
+type storeReplayReport struct {
+	Source               string                      `json:"source"`
+	Destination          string                      `json:"destination"`
+	Kept                 bool                        `json:"kept"`
+	GroupID              string                      `json:"group_id"`
+	Concurrency          int                         `json:"concurrency"`
+	Rate                 float64                     `json:"rate"`
+	Loaded               int                         `json:"loaded"`
+	Inserted             int                         `json:"inserted"`
+	Duplicate            int                         `json:"duplicate"`
+	Failed               int                         `json:"failed"`
+	FirstError           string                      `json:"first_error,omitempty"`
+	FilesBeforeClose     storeReplayFilesBeforeClose `json:"files_before_close"`
+	Insert               storeReplayPhaseMetrics     `json:"insert"`
+	Total                storeReplayPhaseMetrics     `json:"total"`
+	WriteBytesPerMessage *float64                    `json:"write_bytes_per_message"`
+	CPUUSPerMessage      *float64                    `json:"cpu_us_per_message"`
+}
+
+type procIOSnapshot struct {
+	wchar      int64
+	writeBytes int64
+}
+
+type resourceSnapshot struct {
+	wall   time.Time
+	userUS int64
+	sysUS  int64
+	procIO *procIOSnapshot
+}
+
+func cmdStoreReplay(args []string) int {
+	return cmdStoreReplayWithIO(args, os.Stdout, os.Stderr)
+}
+
+func cmdStoreReplayWithIO(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("store-replay", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cfg storeReplayConfig
+	fs.StringVar(&cfg.from, "from", "", "existing group messages.sqlite file or entmoot data root (opened read-only)")
+	fs.StringVar(&cfg.group, "group", "", "base64 group id (required when -from holds multiple groups)")
+	fs.IntVar(&cfg.limit, "n", 0, "maximum number of messages to replay (0 = all)")
+	fs.StringVar(&cfg.to, "to", "", "fresh destination data root (must not exist or be empty; default: temp dir)")
+	fs.BoolVar(&cfg.keep, "keep", false, "keep the default temporary destination directory after replay")
+	fs.Float64Var(&cfg.rate, "rate", 0, "messages per second paced with a ticker (0 = as fast as possible)")
+	fs.IntVar(&cfg.concurrency, "concurrency", defaultStoreReplayConcurrency, "number of goroutines calling Put")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: entmootd store-replay -from PATH [-group ID] [-n N] [-to DIR] [-keep] [-rate R] [-concurrency C]")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitInvalidArgument
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "store-replay: unexpected positional arguments")
+		return exitInvalidArgument
+	}
+	if strings.TrimSpace(cfg.from) == "" {
+		fmt.Fprintln(stderr, "store-replay: -from is required")
+		return exitInvalidArgument
+	}
+	if cfg.limit < 0 {
+		fmt.Fprintln(stderr, "store-replay: -n must be non-negative")
+		return exitInvalidArgument
+	}
+	if cfg.concurrency <= 0 {
+		fmt.Fprintln(stderr, "store-replay: -concurrency must be positive")
+		return exitInvalidArgument
+	}
+	if math.IsNaN(cfg.rate) || math.IsInf(cfg.rate, 0) || cfg.rate < 0 {
+		fmt.Fprintln(stderr, "store-replay: -rate must be a non-negative finite number")
+		return exitInvalidArgument
+	}
+
+	report, err := runStoreReplay(context.Background(), cfg, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "store-replay: %v\n", err)
+		var argErr storeReplayArgError
+		if errors.As(err, &argErr) {
+			return exitInvalidArgument
+		}
+		return exitTransport
+	}
+
+	enc := json.NewEncoder(stdout)
+	if err := enc.Encode(report); err != nil {
+		fmt.Fprintf(stderr, "store-replay: encode json: %v\n", err)
+		return exitTransport
+	}
+	if report.Failed > 0 {
+		return exitTransport
+	}
+	return exitOK
+}
+
+type storeReplayArgError struct {
+	err error
+}
+
+func (e storeReplayArgError) Error() string { return e.err.Error() }
+func (e storeReplayArgError) Unwrap() error { return e.err }
+
+func argError(format string, args ...any) error {
+	return storeReplayArgError{err: fmt.Errorf(format, args...)}
+}
+
+func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer) (storeReplayReport, error) {
+	fromPath, err := expandHome(strings.TrimSpace(cfg.from))
+	if err != nil {
+		return storeReplayReport{}, argError("expand -from: %w", err)
+	}
+	fromPath, err = filepath.Abs(fromPath)
+	if err != nil {
+		return storeReplayReport{}, argError("resolve -from %q: %w", cfg.from, err)
+	}
+
+	var requestedGroup *entmoot.GroupID
+	if strings.TrimSpace(cfg.group) != "" {
+		gid, err := decodeReplayGroupID(cfg.group)
+		if err != nil {
+			return storeReplayReport{}, argError("invalid -group: %w", err)
+		}
+		requestedGroup = &gid
+	}
+
+	srcDBPath, err := resolveReplaySourceDB(fromPath, requestedGroup)
+	if err != nil {
+		return storeReplayReport{}, err
+	}
+
+	destDir, cleanupDest, kept, err := prepareReplayDestDir(cfg.to, cfg.keep)
+	if err != nil {
+		return storeReplayReport{}, err
+	}
+	if cleanupDest {
+		defer func() { _ = os.RemoveAll(destDir) }()
+	}
+
+	messages, selectedGroup, err := loadReplayMessages(ctx, srcDBPath, requestedGroup, cfg.limit)
+	if err != nil {
+		return storeReplayReport{}, err
+	}
+
+	if stderr != nil {
+		fmt.Fprintf(stderr, "store-replay: loaded %d messages from %s (group %s); replaying with concurrency=%d rate=%g\n",
+			len(messages), srcDBPath, selectedGroup.String(), cfg.concurrency, cfg.rate)
+	}
+
+	destStore, err := store.OpenSQLite(destDir)
+	if err != nil {
+		return storeReplayReport{}, fmt.Errorf("open destination store %q: %w", destDir, err)
+	}
+
+	startSnap, err := takeResourceSnapshot()
+	if err != nil {
+		_ = destStore.Close()
+		return storeReplayReport{}, fmt.Errorf("read initial rusage: %w", err)
+	}
+
+	var insertedCount atomic.Int64
+	var duplicateCount atomic.Int64
+	var failedCount atomic.Int64
+	var errMu sync.Mutex
+	var firstErr string
+
+	jobs := make(chan entmoot.Message)
+	var wg sync.WaitGroup
+	for range cfg.concurrency {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for msg := range jobs {
+				inserted, putErr := destStore.Put(ctx, msg.GroupID, msg)
+				if putErr != nil {
+					failedCount.Add(1)
+					errMu.Lock()
+					if firstErr == "" {
+						firstErr = putErr.Error()
+					}
+					errMu.Unlock()
+					continue
+				}
+				if inserted {
+					insertedCount.Add(1)
+				} else {
+					duplicateCount.Add(1)
+				}
+			}
+		}()
+	}
+
+	var ticker *time.Ticker
+	if cfg.rate > 0 {
+		interval := time.Duration(float64(time.Second) / cfg.rate)
+		if interval <= 0 {
+			interval = time.Nanosecond
+		}
+		ticker = time.NewTicker(interval)
+		defer ticker.Stop()
+	}
+
+	lastProgress := time.Now()
+	for i, msg := range messages {
+		if ticker != nil && i > 0 {
+			select {
+			case <-ctx.Done():
+				close(jobs)
+				wg.Wait()
+				_ = destStore.Close()
+				return storeReplayReport{}, ctx.Err()
+			case <-ticker.C:
+			}
+		}
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			_ = destStore.Close()
+			return storeReplayReport{}, ctx.Err()
+		case jobs <- msg:
+		}
+		if stderr != nil && time.Since(lastProgress) >= 2*time.Second {
+			done := insertedCount.Load() + duplicateCount.Load() + failedCount.Load()
+			fmt.Fprintf(stderr, "store-replay: progress %d/%d (inserted=%d duplicate=%d failed=%d)\n",
+				done, len(messages), insertedCount.Load(), duplicateCount.Load(), failedCount.Load())
+			lastProgress = time.Now()
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	afterInsertSnap, err := takeResourceSnapshot()
+	if err != nil {
+		_ = destStore.Close()
+		return storeReplayReport{}, fmt.Errorf("read post-insert rusage: %w", err)
+	}
+
+	var filesBeforeClose storeReplayFilesBeforeClose
+	if selectedGroup != (entmoot.GroupID{}) {
+		destDBPath := filepath.Join(destDir, "groups", selectedGroup.DirName(), "messages.sqlite")
+		filesBeforeClose = statSQLiteFiles(destDBPath)
+	}
+
+	if err := destStore.Close(); err != nil {
+		return storeReplayReport{}, fmt.Errorf("close destination store: %w", err)
+	}
+
+	afterCloseSnap, err := takeResourceSnapshot()
+	if err != nil {
+		return storeReplayReport{}, fmt.Errorf("read post-close rusage: %w", err)
+	}
+
+	inserted := int(insertedCount.Load())
+	duplicate := int(duplicateCount.Load())
+	failed := int(failedCount.Load())
+
+	insertMetrics := computePhaseMetrics(startSnap, afterInsertSnap, inserted)
+	totalMetrics := computePhaseMetrics(startSnap, afterCloseSnap, inserted)
+
+	groupStr := ""
+	if selectedGroup != (entmoot.GroupID{}) {
+		groupStr = selectedGroup.String()
+	}
+
+	if stderr != nil {
+		fmt.Fprintf(stderr, "store-replay: done inserted=%d duplicate=%d failed=%d insert_wall_ms=%.2f total_wall_ms=%.2f\n",
+			inserted, duplicate, failed, insertMetrics.WallMS, totalMetrics.WallMS)
+	}
+
+	return storeReplayReport{
+		Source:               srcDBPath,
+		Destination:          destDir,
+		Kept:                 kept,
+		GroupID:              groupStr,
+		Concurrency:          cfg.concurrency,
+		Rate:                 cfg.rate,
+		Loaded:               len(messages),
+		Inserted:             inserted,
+		Duplicate:            duplicate,
+		Failed:               failed,
+		FirstError:           firstErr,
+		FilesBeforeClose:     filesBeforeClose,
+		Insert:               insertMetrics,
+		Total:                totalMetrics,
+		WriteBytesPerMessage: totalMetrics.WriteBytesPerMessage,
+		CPUUSPerMessage:      totalMetrics.CPUUSPerMessage,
+	}, nil
+}
+
+// decodeReplayGroupID accepts standard base64 (with or without padding) as well
+// as base64url directory names used under <root>/groups/<dir>.
+func decodeReplayGroupID(s string) (entmoot.GroupID, error) {
+	if gid, err := decodeGroupID(s); err == nil {
+		return gid, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(s))
+	if err != nil || len(raw) != len(entmoot.GroupID{}) {
+		return entmoot.GroupID{}, fmt.Errorf("invalid base64 group id %q", s)
+	}
+	var gid entmoot.GroupID
+	copy(gid[:], raw)
+	return gid, nil
+}
+
+func resolveReplaySourceDB(fromPath string, requestedGroup *entmoot.GroupID) (string, error) {
+	info, err := os.Stat(fromPath)
+	if err != nil {
+		return "", argError("stat -from %q: %w", fromPath, err)
+	}
+	if !info.IsDir() {
+		return fromPath, nil
+	}
+
+	directDB := filepath.Join(fromPath, "messages.sqlite")
+	if dbInfo, err := os.Stat(directDB); err == nil && !dbInfo.IsDir() {
+		return directDB, nil
+	}
+
+	groupsRoot := filepath.Join(fromPath, "groups")
+	entries, err := os.ReadDir(groupsRoot)
+	if err != nil {
+		return "", argError("read groups dir %q: %w", groupsRoot, err)
+	}
+
+	if requestedGroup != nil {
+		dbPath := filepath.Join(groupsRoot, requestedGroup.DirName(), "messages.sqlite")
+		dbInfo, err := os.Stat(dbPath)
+		if err != nil || dbInfo.IsDir() {
+			return "", argError("group %s not found under %q", requestedGroup.String(), groupsRoot)
+		}
+		return dbPath, nil
+	}
+
+	var found []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(entry.Name())
+		if err != nil || len(raw) != len(entmoot.GroupID{}) {
+			continue
+		}
+		dbPath := filepath.Join(groupsRoot, entry.Name(), "messages.sqlite")
+		if dbInfo, err := os.Stat(dbPath); err == nil && !dbInfo.IsDir() {
+			found = append(found, dbPath)
+		}
+	}
+
+	switch len(found) {
+	case 0:
+		return "", argError("no group messages.sqlite found under %q", groupsRoot)
+	case 1:
+		return found[0], nil
+	default:
+		return "", argError("source %q holds %d groups; pass -group to select one", fromPath, len(found))
+	}
+}
+
+func prepareReplayDestDir(to string, keep bool) (destDir string, cleanup bool, kept bool, err error) {
+	to = strings.TrimSpace(to)
+	if to == "" {
+		dir, err := os.MkdirTemp("", "entmoot-store-replay-*")
+		if err != nil {
+			return "", false, false, fmt.Errorf("create temp dir: %w", err)
+		}
+		return dir, !keep, keep, nil
+	}
+
+	expanded, err := expandHome(to)
+	if err != nil {
+		return "", false, false, argError("expand -to: %w", err)
+	}
+	absTo, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", false, false, argError("resolve -to %q: %w", to, err)
+	}
+
+	info, err := os.Stat(absTo)
+	if err == nil {
+		if !info.IsDir() {
+			return "", false, false, argError("-to %q exists and is not a directory", absTo)
+		}
+		entries, readErr := os.ReadDir(absTo)
+		if readErr != nil {
+			return "", false, false, argError("read -to %q: %w", absTo, readErr)
+		}
+		if len(entries) > 0 {
+			return "", false, false, argError("-to %q must be empty or not exist", absTo)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false, false, argError("stat -to %q: %w", absTo, err)
+	}
+
+	return absTo, false, true, nil
+}
+
+func openReadOnlySQLite(dbPath string) (*sql.DB, error) {
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", "query_only(ON)")
+	// When no non-empty WAL sidecar exists, mark immutable so SQLite never
+	// creates a -shm file in the source directory.
+	if walInfo, err := os.Stat(dbPath + "-wal"); errors.Is(err, os.ErrNotExist) || (err == nil && walInfo.Size() == 0) {
+		q.Set("immutable", "1")
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: q.Encode(),
+	}).String()
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open source sqlite %q: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping source sqlite %q: %w", dbPath, err)
+	}
+	return db, nil
+}
+
+func loadReplayMessages(ctx context.Context, srcDBPath string, requestedGroup *entmoot.GroupID, limit int) ([]entmoot.Message, entmoot.GroupID, error) {
+	db, err := openReadOnlySQLite(srcDBPath)
+	if err != nil {
+		return nil, entmoot.GroupID{}, err
+	}
+	defer func() { _ = db.Close() }()
+
+	distinctGroups, err := readDistinctGroups(ctx, db)
+	if err != nil {
+		return nil, entmoot.GroupID{}, err
+	}
+
+	var selectedGroup entmoot.GroupID
+	if requestedGroup != nil {
+		selectedGroup = *requestedGroup
+	} else {
+		switch len(distinctGroups) {
+		case 0:
+			// Empty messages table; nothing to replay.
+		case 1:
+			selectedGroup = distinctGroups[0]
+		default:
+			return nil, entmoot.GroupID{}, argError("source database %q holds %d groups; pass -group to select one", srcDBPath, len(distinctGroups))
+		}
+	}
+
+	var (
+		query string
+		qargs []any
+	)
+	if requestedGroup != nil {
+		query = "SELECT canonical_bytes FROM messages WHERE group_id = ? ORDER BY rowid"
+		qargs = append(qargs, requestedGroup[:])
+	} else {
+		query = "SELECT canonical_bytes FROM messages ORDER BY rowid"
+	}
+	if limit > 0 {
+		query += " LIMIT ?"
+		qargs = append(qargs, limit)
+	}
+
+	rows, err := db.QueryContext(ctx, query, qargs...)
+	if err != nil {
+		return nil, entmoot.GroupID{}, fmt.Errorf("query source messages: %w", err)
+	}
+	defer rows.Close()
+
+	var messages []entmoot.Message
+	for rows.Next() {
+		var canonBytes []byte
+		if err := rows.Scan(&canonBytes); err != nil {
+			return nil, entmoot.GroupID{}, fmt.Errorf("scan source message: %w", err)
+		}
+		msg, err := store.DecodeMessage(canonBytes)
+		if err != nil {
+			return nil, entmoot.GroupID{}, fmt.Errorf("decode source message: %w", err)
+		}
+		messages = append(messages, msg)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, entmoot.GroupID{}, fmt.Errorf("iterate source messages: %w", err)
+	}
+	if selectedGroup == (entmoot.GroupID{}) && len(messages) > 0 {
+		selectedGroup = messages[0].GroupID
+	}
+	return messages, selectedGroup, nil
+}
+
+func readDistinctGroups(ctx context.Context, db *sql.DB) ([]entmoot.GroupID, error) {
+	rows, err := db.QueryContext(ctx, "SELECT DISTINCT group_id FROM messages")
+	if err != nil {
+		return nil, fmt.Errorf("query distinct groups: %w", err)
+	}
+	defer rows.Close()
+
+	var out []entmoot.GroupID
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, fmt.Errorf("scan group_id: %w", err)
+		}
+		if len(raw) != len(entmoot.GroupID{}) {
+			return nil, fmt.Errorf("unexpected group_id length %d", len(raw))
+		}
+		var gid entmoot.GroupID
+		copy(gid[:], raw)
+		out = append(out, gid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate distinct groups: %w", err)
+	}
+	return out, nil
+}
+
+func takeResourceSnapshot() (resourceSnapshot, error) {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return resourceSnapshot{}, err
+	}
+	return resourceSnapshot{
+		wall:   time.Now(),
+		userUS: int64(ru.Utime.Sec)*1_000_000 + int64(ru.Utime.Usec),
+		sysUS:  int64(ru.Stime.Sec)*1_000_000 + int64(ru.Stime.Usec),
+		procIO: readProcSelfIO(),
+	}, nil
+}
+
+func readProcSelfIO() *procIOSnapshot {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	raw, err := os.ReadFile("/proc/self/io")
+	if err != nil {
+		return nil
+	}
+	var snap procIOSnapshot
+	var gotWChar, gotWriteBytes bool
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		switch key {
+		case "wchar":
+			if n, err := strconv.ParseInt(val, 10, 64); err == nil {
+				snap.wchar = n
+				gotWChar = true
+			}
+		case "write_bytes":
+			if n, err := strconv.ParseInt(val, 10, 64); err == nil {
+				snap.writeBytes = n
+				gotWriteBytes = true
+			}
+		}
+	}
+	if !gotWChar || !gotWriteBytes {
+		return nil
+	}
+	return &snap
+}
+
+func computePhaseMetrics(start, end resourceSnapshot, inserted int) storeReplayPhaseMetrics {
+	wallMS := float64(end.wall.Sub(start.wall).Nanoseconds()) / 1e6
+	userUS := end.userUS - start.userUS
+	sysUS := end.sysUS - start.sysUS
+	totalUS := userUS + sysUS
+
+	m := storeReplayPhaseMetrics{
+		WallMS:     wallMS,
+		CPUUserUS:  userUS,
+		CPUSysUS:   sysUS,
+		CPUTotalUS: totalUS,
+	}
+	if inserted > 0 {
+		m.CPUUSPerMessage = new(float64(totalUS) / float64(inserted))
+	}
+	if start.procIO != nil && end.procIO != nil {
+		writeBytes := end.procIO.writeBytes - start.procIO.writeBytes
+		wchar := end.procIO.wchar - start.procIO.wchar
+		m.WriteBytes = new(writeBytes)
+		m.WChar = new(wchar)
+		if inserted > 0 {
+			m.WriteBytesPerMessage = new(float64(writeBytes) / float64(inserted))
+			m.WCharPerMessage = new(float64(wchar) / float64(inserted))
+		}
+	}
+	return m
+}
+
+func statSQLiteFiles(dbPath string) storeReplayFilesBeforeClose {
+	return storeReplayFilesBeforeClose{
+		DBBytes:  fileSizeOrZero(dbPath),
+		WALBytes: fileSizeOrZero(dbPath + "-wal"),
+		SHMBytes: fileSizeOrZero(dbPath + "-shm"),
+	}
+}
+
+func fileSizeOrZero(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return 0
+	}
+	return info.Size()
+}
