@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `-pprof-addr 127.0.0.1:PORT` serves Go profiles (CPU, heap, goroutines,
+  mutex and block contention) from a running daemon for load profiling. Off by
+  default; only literal loopback IP addresses are accepted.
+
+### Fixed
+
+- A daemon on a host with little RAM could refuse webrtc-direct connections
+  well below `-max-conns`, because libp2p sized its memory limit to the host
+  rather than to the connection cap. The limit now covers every connection
+  the cap allows (#274).
+- An answer cut off by a failed write, such as a sync deadline passing under
+  load, now resets the stream. Callers previously received truncated JSON
+  that looked like a complete answer ("Unterminated string in JSON") (#272).
+- Runtime discovery recognises every global flag that takes a value, so a
+  daemon started with `-max-conns`, `-p2p-listen`, `-p2p-announce` or
+  `-relay-allow-peer` is still found by `entmootd env` (#275).
+
 ## [1.5.107] - 2026-12-18
 
 ### Added

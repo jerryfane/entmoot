@@ -6,7 +6,10 @@ import (
 	"time"
 
 	libp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
+	multiaddr "github.com/multiformats/go-multiaddr"
 
 	"entmoot/pkg/entmoot/keystore"
 )
@@ -90,6 +93,42 @@ func TestConfiguredHostRaisedMaxConnectionsKeepsRelayBudgetOnTop(t *testing.T) {
 	defer relaying.Close()
 	if got := systemConnLimit(t, relaying); got != 257 {
 		t.Fatalf("relaying host with MaxConnections 256 and one allowed peer admits %d connections, want 257", got)
+	}
+}
+
+// On a small host the machine-scaled memory limit used to admit far fewer
+// webrtc-direct browsers than -max-conns: each one reserves its SCTP buffer at
+// medium priority. With the cap at 256 on a host scaled like a 2 GiB VPS,
+// all 256 reservations must fit.
+func TestHostResourceLimitsLetEveryCappedWebRTCConnectionReserveItsBuffer(t *testing.T) {
+	const hostConns = 256
+	smallHost := rcmgr.DefaultLimits.Scale(256<<20, 1024)
+	manager, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(hostResourceLimits(hostConns, smallHost)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	endpoint := multiaddr.StringCast("/ip4/127.0.0.1/udp/47004/webrtc-direct")
+	for i := range hostConns {
+		scope, err := manager.OpenConnection(network.DirInbound, false, endpoint)
+		if err != nil {
+			t.Fatalf("connection %d: open: %v", i, err)
+		}
+		// The listener reserves before the remote peer is known, then attaches it.
+		if err := scope.ReserveMemory(webrtcConnReservation, network.ReservationPriorityMedium); err != nil {
+			t.Fatalf("connection %d of %d could not reserve its webrtc buffer: %v", i+1, hostConns, err)
+		}
+		identity, err := keystore.Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding, err := BindingFromPublicKey(identity.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := scope.SetPeer(binding.PeerID); err != nil {
+			t.Fatalf("connection %d: attach peer: %v", i+1, err)
+		}
 	}
 }
 

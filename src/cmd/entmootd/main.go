@@ -48,6 +48,7 @@ type globalFlags struct {
 	relayService     bool
 	relayAllowPeers  stringListFlag
 	maxConns         int
+	pprofAddr        string
 }
 
 func main() {
@@ -138,22 +139,7 @@ func run() int {
 	}
 
 	gf := &globalFlags{}
-	fs.StringVar(&gf.identity, "identity", "~/.entmoot/identity.json", "Entmoot identity file")
-	fs.StringVar(&gf.data, "data", defaultEntmootDataDir, "Entmoot data root")
-	fs.BoolVar(&gf.allowNewIdentity, "allow-new-identity", false,
-		"allow first-time Entmoot identity creation when the identity file is absent")
-	fs.UintVar(&gf.listenPort, "listen-port", defaultListenPort,
-		"Entmoot listen port; if not given and the default cannot be bound (privileged or in use), an OS-assigned port is used")
-	fs.Var(&gf.p2pListen, "p2p-listen", "libp2p listen multiaddr; repeatable, replaces the default TCP listener")
-	fs.Var(&gf.p2pAnnounce, "p2p-announce", "externally reachable libp2p multiaddr without /p2p; repeatable, replaces advertised listener addresses")
-	fs.StringVar(&gf.controlTransport, "control-transport", "auto", "local control transport: auto (Unix socket, or authenticated loopback tcp where Unix sockets are forbidden), unix or tcp")
-	fs.StringVar(&gf.logLevel, "log-level", "info", "slog level: debug|info|warn|error")
-	fs.StringVar(&gf.connectivity, "connectivity", "direct", "connectivity profile: direct|relay-only")
-	fs.Var(&gf.controlledRelays, "controlled-relay", "controlled Circuit Relay v2 multiaddr ending in /p2p/<peer-id>; repeatable")
-	fs.BoolVar(&gf.relayService, "relay-service", false, "also relay for -relay-allow-peer members from this daemon (publicly reachable hosts only)")
-	fs.Var(&gf.relayAllowPeers, "relay-allow-peer", "peer id allowed to reserve on this daemon's relay service; repeatable, required with -relay-service")
-	fs.IntVar(&gf.maxConns, "max-conns", libp2ptransport.DefaultMaxConnections,
-		fmt.Sprintf("host-wide libp2p connection cap shared by all groups, 1..%d; a -relay-service budget is added on top", libp2ptransport.MaxConnectionsCeiling))
+	registerGlobalFlags(fs, gf)
 
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -182,6 +168,12 @@ func run() int {
 	if err := libp2ptransport.ValidateMaxConnections(gf.maxConns); err != nil {
 		fmt.Fprintf(os.Stderr, "entmootd: -max-conns: %v\n", err)
 		return exitInvalidArgument
+	}
+	if gf.pprofAddr != "" {
+		if err := validatePprofAddr(gf.pprofAddr); err != nil {
+			fmt.Fprintf(os.Stderr, "entmootd: -pprof-addr: %v\n", err)
+			return exitInvalidArgument
+		}
 	}
 
 	if v, err := expandHome(gf.identity); err == nil {
@@ -267,4 +259,27 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "entmootd: unknown subcommand %q\n", args[0])
 		return exitInvalidArgument
 	}
+}
+
+// registerGlobalFlags defines the flags shared by every subcommand. It is the
+// one list of them: runtime discovery asks the same FlagSet which flags take
+// a value, so a new global flag cannot be missed there.
+func registerGlobalFlags(fs *flag.FlagSet, gf *globalFlags) {
+	fs.StringVar(&gf.identity, "identity", "~/.entmoot/identity.json", "Entmoot identity file")
+	fs.StringVar(&gf.data, "data", defaultEntmootDataDir, "Entmoot data root")
+	fs.BoolVar(&gf.allowNewIdentity, "allow-new-identity", false,
+		"allow first-time Entmoot identity creation when the identity file is absent")
+	fs.UintVar(&gf.listenPort, "listen-port", defaultListenPort,
+		"Entmoot listen port; if not given and the default cannot be bound (privileged or in use), an OS-assigned port is used")
+	fs.Var(&gf.p2pListen, "p2p-listen", "libp2p listen multiaddr; repeatable, replaces the default TCP listener")
+	fs.Var(&gf.p2pAnnounce, "p2p-announce", "externally reachable libp2p multiaddr without /p2p; repeatable, replaces advertised listener addresses")
+	fs.StringVar(&gf.controlTransport, "control-transport", "auto", "local control transport: auto (Unix socket, or authenticated loopback tcp where Unix sockets are forbidden), unix or tcp")
+	fs.StringVar(&gf.logLevel, "log-level", "info", "slog level: debug|info|warn|error")
+	fs.StringVar(&gf.connectivity, "connectivity", "direct", "connectivity profile: direct|relay-only")
+	fs.Var(&gf.controlledRelays, "controlled-relay", "controlled Circuit Relay v2 multiaddr ending in /p2p/<peer-id>; repeatable")
+	fs.BoolVar(&gf.relayService, "relay-service", false, "also relay for -relay-allow-peer members from this daemon (publicly reachable hosts only)")
+	fs.Var(&gf.relayAllowPeers, "relay-allow-peer", "peer id allowed to reserve on this daemon's relay service; repeatable, required with -relay-service")
+	fs.IntVar(&gf.maxConns, "max-conns", libp2ptransport.DefaultMaxConnections,
+		fmt.Sprintf("host-wide libp2p connection cap shared by all groups, 1..%d; a -relay-service budget is added on top", libp2ptransport.MaxConnectionsCeiling))
+	fs.StringVar(&gf.pprofAddr, "pprof-addr", "", "serve Go net/http/pprof on this loopback host:port while the daemon runs (off by default)")
 }

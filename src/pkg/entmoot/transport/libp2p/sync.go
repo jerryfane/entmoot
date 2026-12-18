@@ -530,20 +530,29 @@ func (s *SyncServer) releaseSnapshot(token string) {
 }
 
 func (s *SyncServer) writePeerRecords(stream network.Stream, response PeerRecordResponse) {
-	if err := encodeJSONLimit(stream, response, maxPeerRecordResponse); err != nil {
-		fallback := PeerRecordResponse{Version: 1, Error: SyncResourceExhausted}
-		if fallbackErr := encodeJSONLimit(stream, fallback, maxPeerRecordResponse); fallbackErr != nil {
-			_ = stream.Reset()
-		}
+	err := encodeJSONLimit(stream, response, maxPeerRecordResponse)
+	if errors.Is(err, errAnswerTooLarge) {
+		err = encodeJSONLimit(stream, PeerRecordResponse{Version: 1, Error: SyncResourceExhausted}, maxPeerRecordResponse)
 	}
+	resetOnWriteError(stream, err)
 }
 
 func (s *SyncServer) writeHistory(stream network.Stream, response HistorySyncResponse, limit int) {
-	if err := encodeJSONLimit(stream, response, limit); err != nil {
-		fallback := HistorySyncResponse{Version: 2, RequestID: response.RequestID, GroupID: response.GroupID, Error: SyncResourceExhausted}
-		if fallbackErr := encodeJSONLimit(stream, fallback, maxHistoryListBytes); fallbackErr != nil {
-			_ = stream.Reset()
-		}
+	err := encodeJSONLimit(stream, response, limit)
+	if errors.Is(err, errAnswerTooLarge) {
+		err = encodeJSONLimit(stream, HistorySyncResponse{Version: 2, RequestID: response.RequestID, GroupID: response.GroupID, Error: SyncResourceExhausted}, maxHistoryListBytes)
+	}
+	resetOnWriteError(stream, err)
+}
+
+// resetOnWriteError resets a stream whose answer could not be written. A write
+// that fails - typically the handler's deadline passing mid-answer under load -
+// may already have sent part of the frame; closing the stream would then end
+// it cleanly after a truncated JSON value, which a caller reads as a corrupt
+// answer instead of a failed one.
+func resetOnWriteError(stream network.Stream, err error) {
+	if err != nil {
+		_ = stream.Reset()
 	}
 }
 
@@ -567,13 +576,17 @@ func decodeJSONLimit(reader io.Reader, limit int64, value any) error {
 	return nil
 }
 
+// errAnswerTooLarge means a JSON frame exceeded its size limit before anything
+// was written; only then may a smaller fallback answer follow.
+var errAnswerTooLarge = errors.New("encoded frame exceeds its limit")
+
 func encodeJSONLimit(writer io.Writer, value any, limit int) error {
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
 	if len(payload) > limit {
-		return fmt.Errorf("encoded response is %d bytes, limit %d", len(payload), limit)
+		return fmt.Errorf("%w: %d bytes, limit %d", errAnswerTooLarge, len(payload), limit)
 	}
 	payload = append(payload, '\n')
 	_, err = writer.Write(payload)

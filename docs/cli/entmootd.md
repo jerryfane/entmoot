@@ -14,6 +14,7 @@ Common global flags:
 -relay-service
 -relay-allow-peer <PEER_ID>
 -max-conns 64
+-pprof-addr 127.0.0.1:6060
 -allow-new-identity
 ```
 
@@ -24,7 +25,11 @@ peers named by `-relay-allow-peer`; it needs at least one such peer and is
 refused with `-connectivity relay-only`. See [Relay](./relay.md).
 `-max-conns` caps the daemon's libp2p connections across all its groups
 (default 64, 1..1024). Raise it on a node that many browsers dial directly; each
-webrtc-direct connection costs roughly 1 MiB of memory.
+webrtc-direct connection reserves about 2.6 MiB of buffer memory, and the daemon
+raises its libp2p memory limit so that every connection under the cap can.
+`-pprof-addr` serves Go's `net/http/pprof` profiles (CPU, heap, goroutines,
+mutex and block contention) on a loopback IP address while the daemon runs; it
+is off by default and refuses any address that is not a literal loopback IP.
 
 Container/OpenClaw-style agents should use the installed wrapper instead of
 typing these paths by hand:
