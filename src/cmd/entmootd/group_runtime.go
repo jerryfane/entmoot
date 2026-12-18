@@ -1456,6 +1456,7 @@ retry:
 		slog.Int("unknown_heads", summary.UnknownHeads),
 		slog.Int("unauthorized_authors", summary.UnauthorizedAuthors),
 		slog.Int("rate_limited", summary.RateLimited),
+		slog.Int("snapshot_changes", summary.SnapshotChanges),
 		slog.Int("converged_hints", summary.ConvergedHints),
 		slog.String("last_error", lastErr))
 	// History insertion writes straight to the store, so it never passes

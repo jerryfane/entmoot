@@ -117,7 +117,12 @@ type KeeperProgress struct {
 	// keeper's fault: the message is not stored, the pass continues with the
 	// rest of the keeper's history, and a later pass fetches it once the
 	// budget refills.
-	RateLimited      int
+	RateLimited int
+	// SnapshotChanges counts list pages on which the keeper reported that its
+	// store changed since the pass began. The pass carries on from where it
+	// was, since a change ahead of the cursor is listed anyway; one behind it
+	// is picked up by the next pass, which starts from the beginning.
+	SnapshotChanges  int
 	ConvergedHint    bool
 	CoverageFloorMS  int64
 	TransferredBytes int
@@ -153,6 +158,10 @@ type keeperSyncState struct {
 	// batch shrinks when a keeper refuses a body page, so a peer running an
 	// older server that cannot truncate still makes progress.
 	batch int
+	// snapshotChanged records that the keeper's store changed during this
+	// pass, so a message inserted behind the cursor may not have been listed
+	// and the pass has not converged.
+	snapshotChanged bool
 }
 
 type KeeperAvailability string
@@ -174,8 +183,10 @@ type SyncSummary struct {
 	// UnauthorizedAuthors totals KeeperProgress.UnauthorizedAuthors.
 	UnauthorizedAuthors int
 	// RateLimited totals KeeperProgress.RateLimited.
-	RateLimited    int
-	ConvergedHints int
+	RateLimited int
+	// SnapshotChanges totals KeeperProgress.SnapshotChanges.
+	SnapshotChanges int
+	ConvergedHints  int
 }
 
 func SummarizeKeeperProgress(progress []KeeperProgress) SyncSummary {
@@ -190,6 +201,7 @@ func SummarizeKeeperProgress(progress []KeeperProgress) SyncSummary {
 		summary.UnknownHeads += item.UnknownHeads
 		summary.UnauthorizedAuthors += item.UnauthorizedAuthors
 		summary.RateLimited += item.RateLimited
+		summary.SnapshotChanges += item.SnapshotChanges
 		if item.ConvergedHint {
 			summary.ConvergedHints++
 		}
@@ -285,18 +297,26 @@ func syncFromKeeper(ctx context.Context, h host.Host, groupID entmoot.GroupID, k
 			if err != nil {
 				if listed.Error == SyncSnapshotExpired {
 					// An expired token does not discard the tuple cursor. If the
-					// store changed, a fresh-token request reports that separately.
+					// store changed, a fresh-token request reports that
+					// separately; a keeper whose token outlived its generation
+					// reports only the expiry, so ask again at once.
 					cursor.request.SnapshotToken = ""
+					progress.TransferredBytes += encodedJSONSize(listed) + 1
 					if listed.SnapshotChanged {
+						// Every message a keeper stores changes its generation,
+						// so in a busy group nearly every page reports this.
+						// Restarting from the beginning would then never reach
+						// the end of the history (#294). Keep the tuple cursor
+						// and continue under the new generation instead: a
+						// message stored ahead of the cursor is listed anyway,
+						// and one stored behind it, or deleted, is caught by the
+						// next pass, which this one now cannot claim to make
+						// unnecessary.
 						cursor.request.Generation = 0
-						cursor.request.AfterTimestampMS = 0
-						cursor.request.AfterAuthorMemberID = entmoot.MemberID{}
-						cursor.request.AfterID = nil
-						cursor.missingBodies = 0
-						cursor.unknownHeads = 0
-						cursor.unauthorized = 0
-						cursor.rateLimited = 0
+						cursor.snapshotChanged = true
+						progress.SnapshotChanges++
 					}
+					continue
 				}
 				return err
 			}
@@ -445,7 +465,7 @@ func syncFromKeeper(ctx context.Context, h host.Host, groupID entmoot.GroupID, k
 		}
 		cursor.page = nil
 		if !listed.HasMore {
-			progress.ConvergedHint = cursor.missingBodies == 0 && cursor.unknownHeads == 0 && cursor.unauthorized == 0 && cursor.rateLimited == 0
+			progress.ConvergedHint = !cursor.snapshotChanged && cursor.missingBodies == 0 && cursor.unknownHeads == 0 && cursor.unauthorized == 0 && cursor.rateLimited == 0
 			return nil
 		}
 		cursor.request.SnapshotToken = listed.SnapshotToken
