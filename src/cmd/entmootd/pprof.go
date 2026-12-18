@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -39,9 +40,12 @@ func loopbackHostOnly(next http.Handler) http.Handler {
 		host := r.Host
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
+		} else {
+			// A Host without a port, e.g. "[::1]" for port 80.
+			host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 		}
 		ip := net.ParseIP(host)
-		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
