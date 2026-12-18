@@ -2132,7 +2132,9 @@ func (s *ipcServer) handleTail(ctx context.Context, c net.Conn, sub *ipc.TailSub
 		}
 	}
 
-	ch := make(chan entmoot.Message, 32)
+	// Broadcast never blocks, so the buffer must hold a burst: group commit
+	// and a live commit window both deliver up to 64 messages at once.
+	ch := make(chan entmoot.Message, 256)
 	unsub := s.notify.subscribe(ch)
 	defer unsub()
 

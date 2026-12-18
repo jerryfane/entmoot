@@ -44,6 +44,14 @@ func founderPolicyUpdate(group *membership.Group, groupID entmoot.GroupID, messa
 	return update, nil
 }
 
+// HasTombstone is forwarded because catch-up syncs into this wrapper: without
+// it history sync sees a store that never pruned anything and fetches,
+// verifies and authorizes every pruned identifier again, only for Put to
+// refuse it.
+func (s *policyMessageStore) HasTombstone(ctx context.Context, groupID entmoot.GroupID, id entmoot.MessageID) (bool, error) {
+	return store.HasTombstone(ctx, s.MessageStore, groupID, id)
+}
+
 func (s *policyMessageStore) Put(ctx context.Context, groupID entmoot.GroupID, message entmoot.Message) (bool, error) {
 	if !isPolicyUpdate(message) {
 		return s.MessageStore.Put(ctx, groupID, message)
