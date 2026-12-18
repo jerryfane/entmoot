@@ -1649,6 +1649,11 @@ func notNilBytes(b []byte) []byte {
 	return b
 }
 
+// DecodeMessage reconstructs a Message from its stored canonical_bytes.
+func DecodeMessage(canonBytes []byte) (entmoot.Message, error) {
+	return decodeMessage(canonBytes)
+}
+
 // decodeMessage reconstructs a Message from its canonical_bytes. The canonical
 // encoding is the ground truth on disk; re-decoding it via encoding/json and
 // re-encoding through canonical.Encode produces byte-identical output for rows
