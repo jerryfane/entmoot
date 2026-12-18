@@ -60,6 +60,8 @@ type groupRuntimeConfig struct {
 	// forwarded member addresses are filtered exactly as dial hints are.
 	Mode             libp2ptransport.ConnectivityMode
 	ControlledRelays []peer.AddrInfo
+	// LiveCommitWindow is LiveConfig.CommitWindow for every group.
+	LiveCommitWindow time.Duration
 }
 
 type groupRuntime struct {
@@ -72,6 +74,7 @@ type groupRuntime struct {
 	logger           *slog.Logger
 	mode             libp2ptransport.ConnectivityMode
 	controlledRelays []peer.AddrInfo
+	liveCommitWindow time.Duration
 	policyStore      *entpolicy.FileStore
 	invites          *libp2ptransport.InviteLedger
 	liveRouter       *libp2ptransport.LiveRouter
@@ -207,6 +210,7 @@ func newGroupRuntime(cfg groupRuntimeConfig) (*groupRuntime, error) {
 		logger:           cfg.Logger,
 		mode:             cfg.Mode,
 		controlledRelays: cfg.ControlledRelays,
+		liveCommitWindow: cfg.LiveCommitWindow,
 		policyStore:      policyStore,
 		profiles:         cfg.Profiles,
 		invites:          invites,
@@ -363,6 +367,7 @@ func (r *groupRuntime) AddLocalGroup(ctx context.Context, groupID entmoot.GroupI
 	sessionCtx, cancel := context.WithCancel(context.Background())
 	live, err := r.liveRouter.AddGroup(sessionCtx, libp2ptransport.LiveConfig{
 		Host: r.host, GroupID: groupID, Group: group, Store: policyMessages,
+		CommitWindow: r.liveCommitWindow,
 		Authorize: func(message entmoot.Message) error {
 			return r.enforceGroupPolicy(context.Background(), groupID, message)
 		},

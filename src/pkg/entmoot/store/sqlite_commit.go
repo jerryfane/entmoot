@@ -134,14 +134,26 @@ func (c *groupCommit) put(ctx context.Context, db *sql.DB, message entmoot.Messa
 	return results[0].inserted, results[0].err
 }
 
-// commitBatch stores batch in one transaction. If that transaction fails for
-// any reason other than a message refused as pruned, it stores each message
+// commitBatch stores batch in one transaction. If one message's insert fails
+// for any reason other than being refused as pruned, it stores each message
 // in a transaction of its own instead, so every caller gets the outcome it
-// would have had alone.
+// would have had alone. If the transaction itself fails (begin, the group's
+// sync row, commit: typically a lock another process holds past the busy
+// timeout), that is every message's outcome: retrying each alone would only
+// wait out the timeout once per message (#303).
 func commitBatch(db *sql.DB, groupID entmoot.GroupID, batch []*putRequest) ([]putResult, uint64, uint64) {
 	results := make([]putResult, len(batch))
 	if len(batch) > 1 {
-		if inserted, ok := commitTogether(db, groupID, batch, results); ok {
+		inserted, retryAlone, err := commitTogether(db, groupID, batch, results)
+		if !retryAlone {
+			if err != nil {
+				for i := range results {
+					if results[i].err == nil {
+						results[i] = putResult{err: err}
+					}
+				}
+				return results, 0, 0
+			}
 			transactions := uint64(0)
 			if inserted > 0 {
 				transactions = 1
@@ -161,17 +173,18 @@ func commitBatch(db *sql.DB, groupID entmoot.GroupID, batch []*putRequest) ([]pu
 	return results, transactions, inserted
 }
 
-func commitTogether(db *sql.DB, groupID entmoot.GroupID, batch []*putRequest, results []putResult) (uint64, bool) {
+// commitTogether reports retryAlone when one message's insert failed, and a
+// failure of the transaction itself as err.
+func commitTogether(db *sql.DB, groupID entmoot.GroupID, batch []*putRequest, results []putResult) (inserted uint64, retryAlone bool, err error) {
 	ctx := context.Background()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, false
+		return 0, false, fmt.Errorf("store: begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	if err := ensureGroupSyncStateTx(ctx, tx, groupID); err != nil {
-		return 0, false
+		return 0, false, err
 	}
-	var inserted uint64
 	for i, request := range batch {
 		if err := request.ctx.Err(); err != nil {
 			results[i].err = err
@@ -183,7 +196,7 @@ func commitTogether(db *sql.DB, groupID entmoot.GroupID, batch []*putRequest, re
 			continue
 		}
 		if err != nil {
-			return 0, false
+			return 0, true, nil
 		}
 		results[i].inserted = ok
 		if ok {
@@ -191,9 +204,9 @@ func commitTogether(db *sql.DB, groupID entmoot.GroupID, batch []*putRequest, re
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, false
+		return 0, false, fmt.Errorf("store: commit: %w", err)
 	}
-	return inserted, true
+	return inserted, false, nil
 }
 
 func commitAlone(db *sql.DB, groupID entmoot.GroupID, request *putRequest) putResult {

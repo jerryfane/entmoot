@@ -286,6 +286,11 @@ func SyncFromKeepers(
 
 func syncFromKeeper(ctx context.Context, h host.Host, groupID entmoot.GroupID, keeper peer.AddrInfo, destination store.MessageStore, validate func(entmoot.Message, *merkle.Proof) error, keeperIndex int, progress *KeeperProgress, cursor *keeperSyncState) error {
 	const transferBudget = 16 << 20
+	// An honest keeper serves a request without a token or generation, so a
+	// page needs at most a fresh-token and a fresh-generation retry; a keeper
+	// that keeps answering snapshot_expired is faulty (#296).
+	const maxExpiriesPerPage = 2
+	expiries := 0
 	for pageNumber := 0; pageNumber < 1024; pageNumber++ {
 		if cursor.page == nil {
 			if progress.TransferredBytes+maxHistoryListBytes+1 > transferBudget {
@@ -295,7 +300,8 @@ func syncFromKeeper(ctx context.Context, h host.Host, groupID entmoot.GroupID, k
 			cursor.request.RequestID = fmt.Sprintf("keeper-%d-page-%d", keeperIndex, pageNumber)
 			listed, err := RequestHistoryPage(ctx, h, keeper, cursor.request)
 			if err != nil {
-				if listed.Error == SyncSnapshotExpired {
+				if listed.Error == SyncSnapshotExpired && expiries < maxExpiriesPerPage {
+					expiries++
 					// An expired token does not discard the tuple cursor. If the
 					// store changed, a fresh-token request reports that
 					// separately; a keeper whose token outlived its generation
@@ -320,6 +326,7 @@ func syncFromKeeper(ctx context.Context, h host.Host, groupID entmoot.GroupID, k
 				}
 				return err
 			}
+			expiries = 0
 			progress.TransferredBytes += encodedJSONSize(listed) + 1
 			progress.Listed += len(listed.IDs)
 			cursor.page = &listed

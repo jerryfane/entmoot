@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -125,7 +126,7 @@ func TestStoreReplayRoundTripAndReadOnlySource(t *testing.T) {
 	if report.CPUUSPerMessage == nil {
 		t.Fatal("report.CPUUSPerMessage is nil, want non-nil")
 	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" && !onTmpfs(destRoot) {
 		if report.Total.WriteBytes == nil || report.Total.WChar == nil || report.WriteBytesPerMessage == nil {
 			t.Fatalf("expected Linux /proc/self/io fields to be populated: %+v", report.Total)
 		}
@@ -277,5 +278,100 @@ func TestStoreReplayTopicRetentionFollowsReplayTime(t *testing.T) {
 		if has != (i >= 12) {
 			t.Fatalf("message %d present=%t", i, has)
 		}
+	}
+}
+
+// A source copied off a live node has a non-empty WAL and no -shm. Reading
+// that WAL in place would create a -shm beside it; replay reads a copy and
+// leaves the source directory as it was (#299).
+func TestStoreReplayLeavesASourceWithAWALAndNoSHMUntouched(t *testing.T) {
+	live := t.TempDir()
+	gid := randomGroupID(t)
+	ids := seedReplayStore(t, live, gid, 5, 1000)
+	liveDB := filepath.Join(live, "groups", gid.DirName(), "messages.sqlite")
+
+	// Keep a writer open with checkpoints off, so the copy carries a WAL.
+	writer, err := sql.Open("sqlite", liveDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	writer.SetMaxOpenConns(1)
+	for _, stmt := range []string{"PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0", "CREATE TABLE replay_probe(x)", "INSERT INTO replay_probe VALUES (1)"} {
+		if _, err := writer.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	srcDir := filepath.Join(t.TempDir(), "groups", gid.DirName())
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srcDB := filepath.Join(srcDir, "messages.sqlite")
+	for _, suffix := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(liveDB + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) == 0 {
+			t.Fatalf("live %q is empty", suffix)
+		}
+		if err := os.WriteFile(srcDB+suffix, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listDir := func() string {
+		entries, err := os.ReadDir(srcDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		return strings.Join(names, ",")
+	}
+	before := listDir()
+
+	var stdout, stderr bytes.Buffer
+	code := cmdStoreReplayWithIO([]string{"-from", srcDB, "-to", filepath.Join(t.TempDir(), "out")}, &stdout, &stderr)
+	if code != exitOK {
+		t.Fatalf("exit = %d; stderr=%s", code, stderr.String())
+	}
+	var report storeReplayReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Inserted != len(ids) {
+		t.Fatalf("inserted %d, want %d", report.Inserted, len(ids))
+	}
+	if after := listDir(); after != before {
+		t.Fatalf("source directory went from [%s] to [%s]", before, after)
+	}
+}
+
+// tmpfs writes never show in write_bytes, so a replay onto tmpfs reports
+// the write cost as unknown, not zero (#300).
+func TestStoreReplayOntoTmpfsDoesNotReportZeroWrites(t *testing.T) {
+	if !onTmpfs("/dev/shm") {
+		t.Skip("no tmpfs at /dev/shm")
+	}
+	srcRoot := t.TempDir()
+	seedReplayStore(t, srcRoot, randomGroupID(t), 5, 1000)
+	dest, err := os.MkdirTemp("/dev/shm", "entmoot-replay-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dest) })
+	var stdout, stderr bytes.Buffer
+	if code := cmdStoreReplayWithIO([]string{"-from", srcRoot, "-to", dest}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("exit = %d; stderr=%s", code, stderr.String())
+	}
+	var report storeReplayReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.WriteBytesPerMessage != nil || report.Total.WriteBytes != nil || report.Warning == "" {
+		t.Fatalf("write_bytes_per_message=%v write_bytes=%v warning=%q, want unknown and a warning",
+			report.WriteBytesPerMessage, report.Total.WriteBytes, report.Warning)
 	}
 }

@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   follows the messages' timestamps and expired messages are pruned every
   replayed minute (Blockline Guests, 9,669 messages: 74 → 52 KB written per
   message, store 42 → 5 MB).
+- `entmootd -live-commit-window D join` (off by default, up to 5s): the
+  daemon accepts and relays a live message without waiting for its store
+  and stores each window's messages together, so a busy group writes far
+  fewer transactions and a slow disk no longer holds up relaying. Local
+  subscribers see a message up to one window later, and a crash can lose up
+  to one window of messages, which catch-up fetches again from other
+  members.
 - `entmootd store-replay` replays messages read-only from an existing group
   `messages.sqlite` or data root into a fresh SQLite store at a configurable
   rate and concurrency, reporting insert and post-checkpoint wall time, CPU
@@ -44,6 +51,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `-pprof-addr` answers only requests whose Host is a loopback name or IP,
+  so a browser page cannot read profiles through DNS rebinding (#283).
+- History catch-up reports a keeper that answers `snapshot_expired` to every
+  request as failing after two retries for a page, instead of retrying to
+  the page cap and reporting it available (#296).
+- When a shared store transaction fails on a lock another process holds,
+  every message in it fails together instead of retrying each alone and
+  waiting out the busy timeout once per message (#303).
+- `entmootd store-replay` no longer creates a `-shm` file beside a source
+  with a WAL and no `-shm` (it reads a copy), and onto tmpfs it reports
+  `write_bytes` as unknown with a `warning` instead of 0 (#299, #300).
 - A node that held membership records a checkpoint did not reflect refused
   that checkpoint and then every later one, so it stayed on its old
   membership for good. This happened to a member whose record the founder

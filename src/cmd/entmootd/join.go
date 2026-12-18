@@ -433,6 +433,7 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 		Profiles:         espState,
 		Mode:             hostConfig.Mode,
 		ControlledRelays: hostConfig.ControlledRelays,
+		LiveCommitWindow: gf.liveCommitWindow,
 	})
 	if err != nil {
 		slog.Error(opts.command+": new group runtime", slog.String("err", err.Error()))
