@@ -30,6 +30,25 @@ func validatePprofAddr(addr string) error {
 	return nil
 }
 
+// loopbackHostOnly refuses requests whose Host is not a loopback name or IP.
+// The listener is already loopback only, but a page in a browser on this
+// machine could reach it under its own name through DNS rebinding and then
+// read profiles as same-origin (#283).
+func loopbackHostOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		ip := net.ParseIP(host)
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // startPprof serves net/http/pprof on addr until ctx ends. Mutex and block
 // profiling are switched on at a low sampling rate only when it is enabled.
 func startPprof(ctx context.Context, addr string) (func(), error) {
@@ -45,7 +64,7 @@ func startPprof(ctx context.Context, addr string) (func(), error) {
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	server := &http.Server{Handler: loopbackHostOnly(mux), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Warn("pprof: serve", slog.String("err", err.Error()))

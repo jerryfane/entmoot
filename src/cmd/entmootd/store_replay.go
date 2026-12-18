@@ -74,6 +74,7 @@ type storeReplayReport struct {
 	Total                storeReplayPhaseMetrics     `json:"total"`
 	WriteBytesPerMessage *float64                    `json:"write_bytes_per_message"`
 	CPUUSPerMessage      *float64                    `json:"cpu_us_per_message"`
+	Warning              string                      `json:"warning,omitempty"`
 }
 
 type procIOSnapshot struct {
@@ -319,6 +320,18 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 
 	insertMetrics := computePhaseMetrics(startSnap, afterInsertSnap, inserted)
 	totalMetrics := computePhaseMetrics(startSnap, afterCloseSnap, inserted)
+	var warning string
+	if onTmpfs(destDir) {
+		// tmpfs writes never count in write_bytes: report them as unknown
+		// rather than as a cost of zero (#300).
+		for _, m := range []*storeReplayPhaseMetrics{&insertMetrics, &totalMetrics} {
+			m.WriteBytes, m.WriteBytesPerMessage = nil, nil
+		}
+		warning = "destination is on tmpfs: write_bytes is not measured and fsync timing is not a disk's; pass -to on a disk"
+		if stderr != nil {
+			fmt.Fprintf(stderr, "store-replay: warning: %s\n", warning)
+		}
+	}
 
 	groupStr := ""
 	if selectedGroup != (entmoot.GroupID{}) {
@@ -346,6 +359,7 @@ func runStoreReplay(ctx context.Context, cfg storeReplayConfig, stderr io.Writer
 		Insert:               insertMetrics,
 		Total:                totalMetrics,
 		WriteBytesPerMessage: totalMetrics.WriteBytesPerMessage,
+		Warning:              warning,
 		CPUUSPerMessage:      totalMetrics.CPUUSPerMessage,
 	}, nil
 }
@@ -457,14 +471,41 @@ func prepareReplayDestDir(to string, keep bool) (destDir string, cleanup bool, k
 	return absTo, false, true, nil
 }
 
-func openReadOnlySQLite(dbPath string) (*sql.DB, error) {
+// openReadOnlySQLite opens the source database without changing its
+// directory. closeDB closes it and removes any copy it read instead.
+func openReadOnlySQLite(dbPath string) (db *sql.DB, closeDB func(), err error) {
 	q := url.Values{}
 	q.Set("mode", "ro")
 	q.Add("_pragma", "query_only(ON)")
-	// When no non-empty WAL sidecar exists, mark immutable so SQLite never
-	// creates a -shm file in the source directory.
-	if walInfo, err := os.Stat(dbPath + "-wal"); errors.Is(err, os.ErrNotExist) || (err == nil && walInfo.Size() == 0) {
+	removeCopy := func() {}
+	walInfo, err := os.Stat(dbPath + "-wal")
+	switch {
+	case errors.Is(err, os.ErrNotExist) || (err == nil && walInfo.Size() == 0):
+		// No WAL to read: immutable keeps SQLite from creating a -shm file.
 		q.Set("immutable", "1")
+	case err != nil:
+		return nil, nil, fmt.Errorf("stat source WAL: %w", err)
+	default:
+		// Reading a WAL needs its -shm index, which SQLite creates beside the
+		// database even read-only (readonly_shm refuses to open without one).
+		// A live daemon has one already; without it, read a copy (#299).
+		if _, err := os.Stat(dbPath + "-shm"); errors.Is(err, os.ErrNotExist) {
+			dir, err := os.MkdirTemp("", "entmoot-store-replay-source-*")
+			if err != nil {
+				return nil, nil, fmt.Errorf("create source copy dir: %w", err)
+			}
+			removeCopy = func() { _ = os.RemoveAll(dir) }
+			copied := filepath.Join(dir, filepath.Base(dbPath))
+			for _, suffix := range []string{"", "-wal"} {
+				if err := copyReplaySourceFile(dbPath+suffix, copied+suffix); err != nil {
+					removeCopy()
+					return nil, nil, err
+				}
+			}
+			dbPath = copied
+		} else if err != nil {
+			return nil, nil, fmt.Errorf("stat source -shm: %w", err)
+		}
 	}
 	dsn := (&url.URL{
 		Scheme:   "file",
@@ -472,25 +513,44 @@ func openReadOnlySQLite(dbPath string) (*sql.DB, error) {
 		RawQuery: q.Encode(),
 	}).String()
 
-	db, err := sql.Open("sqlite", dsn)
+	db, err = sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open source sqlite %q: %w", dbPath, err)
+		removeCopy()
+		return nil, nil, fmt.Errorf("open source sqlite %q: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ping source sqlite %q: %w", dbPath, err)
+		removeCopy()
+		return nil, nil, fmt.Errorf("ping source sqlite %q: %w", dbPath, err)
 	}
-	return db, nil
+	return db, func() { _ = db.Close(); removeCopy() }, nil
+}
+
+func copyReplaySourceFile(from, to string) error {
+	src, err := os.Open(from)
+	if err != nil {
+		return fmt.Errorf("copy source: %w", err)
+	}
+	defer func() { _ = src.Close() }()
+	dst, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("copy source: %w", err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return fmt.Errorf("copy source %s: %w", from, err)
+	}
+	return dst.Close()
 }
 
 func loadReplayMessages(ctx context.Context, srcDBPath string, requestedGroup *entmoot.GroupID, limit int) ([]entmoot.Message, entmoot.GroupID, error) {
-	db, err := openReadOnlySQLite(srcDBPath)
+	db, closeDB, err := openReadOnlySQLite(srcDBPath)
 	if err != nil {
 		return nil, entmoot.GroupID{}, err
 	}
-	defer func() { _ = db.Close() }()
+	defer closeDB()
 
 	distinctGroups, err := readDistinctGroups(ctx, db)
 	if err != nil {

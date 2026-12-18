@@ -213,3 +213,47 @@ func TestHistoryResumesInterruptedPageWithoutRestartingSnapshot(t *testing.T) {
 		t.Fatalf("restarted history from the beginning %d times", starts)
 	}
 }
+
+type alwaysChangedStore struct {
+	*store.SQLite
+	pages atomic.Uint64
+}
+
+func (s *alwaysChangedStore) MessageIDsPage(ctx context.Context, group entmoot.GroupID, since int64, after *store.RangeCursor, generation uint64, limit int) (store.MessageIDPage, error) {
+	s.pages.Add(1)
+	page, err := s.SQLite.MessageIDsPage(ctx, group, since, after, generation, limit)
+	page.SnapshotChanged = true
+	return page, err
+}
+
+// An honest keeper serves a page within a fresh-token and a fresh-generation
+// retry. One that answers snapshot_expired to everything is reported as
+// failing after those, not retried to the page cap and reported available
+// (#296).
+func TestHistoryCatchUpGivesUpOnAKeeperThatAlwaysExpires(t *testing.T) {
+	f := newSnapshotLifecycleFixture(t)
+	group := f.groups[0]
+	faulty := &alwaysChangedStore{SQLite: f.store}
+	server := &SyncServer{
+		Host: f.serverHost, Store: faulty,
+		Group: func(id entmoot.GroupID) (*membership.Group, bool) {
+			group, ok := f.membership[id]
+			return group, ok
+		},
+	}
+	if err := server.Install(); err != nil {
+		t.Fatal(err)
+	}
+	destination := storetest.New(t)
+	defer destination.Close()
+	validate := func(message entmoot.Message, _ *merkle.Proof) error {
+		return signing.VerifyMessage(message, message.Author)
+	}
+	item := SyncFromKeepers(f.ctx, f.client, group, []peer.AddrInfo{f.remote}, destination, validate, new(HistorySyncState))[0]
+	if item.Err == nil {
+		t.Fatalf("a keeper that always expires was reported fine: %+v", item)
+	}
+	if pages := faulty.pages.Load(); pages > 3 {
+		t.Fatalf("asked a keeper that always expires for %d pages", pages)
+	}
+}

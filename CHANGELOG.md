@@ -36,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `-pprof-addr` answers only requests whose Host is a loopback name or IP,
+  so a browser page cannot read profiles through DNS rebinding (#283).
+- History catch-up reports a keeper that answers `snapshot_expired` to every
+  request as failing after two retries for a page, instead of retrying to
+  the page cap and reporting it available (#296).
+- When a shared store transaction fails on a lock another process holds,
+  every message in it fails together instead of retrying each alone and
+  waiting out the busy timeout once per message (#303).
+- `entmootd store-replay` no longer creates a `-shm` file beside a source
+  with a WAL and no `-shm` (it reads a copy), and onto tmpfs it reports
+  `write_bytes` as unknown with a `warning` instead of 0 (#299, #300).
 - A node that held membership records a checkpoint did not reflect refused
   that checkpoint and then every later one, so it stayed on its old
   membership for good. This happened to a member whose record the founder
