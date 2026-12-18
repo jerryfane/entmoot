@@ -568,6 +568,16 @@ func (s *SQLite) Get(ctx context.Context, groupID entmoot.GroupID, id entmoot.Me
 // parameter limit.
 const getEncodedChunk = 500
 
+// getEncodedQuery selects the bodies of n ids. The unary + keeps group_id
+// from driving the plan: with bound parameters SQLite otherwise picks
+// idx_messages_group_author for group_id = ?, and since every row of a
+// group store has the same group_id, each page scanned the whole group.
+// The ids then go through the primary key.
+func getEncodedQuery(n int) string {
+	return `SELECT message_id, canonical_bytes FROM messages
+		WHERE +group_id = ? AND message_id IN (?` + strings.Repeat(",?", n-1) + `);`
+}
+
 // GetEncoded implements MessageStore.GetEncoded with one query per
 // getEncodedChunk ids.
 func (s *SQLite) GetEncoded(ctx context.Context, groupID entmoot.GroupID, ids []entmoot.MessageID) (map[entmoot.MessageID][]byte, error) {
@@ -585,11 +595,7 @@ func (s *SQLite) GetEncoded(ctx context.Context, groupID entmoot.GroupID, ids []
 		for i := range chunk {
 			args = append(args, chunk[i][:])
 		}
-		rows, err := db.QueryContext(ctx, `
-			SELECT message_id, canonical_bytes FROM messages
-			WHERE group_id = ? AND message_id IN (?`+strings.Repeat(",?", len(chunk)-1)+`);`,
-			args...,
-		)
+		rows, err := db.QueryContext(ctx, getEncodedQuery(len(chunk)), args...)
 		if err != nil {
 			return nil, fmt.Errorf("store: get encoded: %w", err)
 		}
