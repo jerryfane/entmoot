@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.107] - 2026-12-18
+
 ### Added
 
 - `-max-conns N` sets the daemon's host-wide libp2p connection cap, which
