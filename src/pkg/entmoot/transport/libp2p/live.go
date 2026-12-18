@@ -287,7 +287,15 @@ func (g *LiveGroup) validate(_ context.Context, _ peer.ID, envelope *pubsub.Mess
 func (g *LiveGroup) storeLater(message entmoot.Message) bool {
 	g.deferredMu.Lock()
 	defer g.deferredMu.Unlock()
-	if g.closed || len(g.outstanding) >= maxDeferredMessages {
+	if g.closed {
+		return false
+	}
+	if _, queued := g.outstanding[message.ID]; queued {
+		// Already waiting or being stored: queuing it again would only
+		// grow the backlog past its cap.
+		return true
+	}
+	if len(g.outstanding) >= maxDeferredMessages {
 		return false
 	}
 	if g.outstanding == nil {
@@ -459,11 +467,17 @@ func (g *LiveGroup) StoreForHistory(ctx context.Context, message entmoot.Message
 // one, whether a client retry or someone replaying it, never spends its
 // author's rate budget.
 func (g *LiveGroup) authorizeAndStore(ctx context.Context, message entmoot.Message) (bool, error) {
+	// Deferred first: a deferred message leaves that set only after its Put
+	// returns, so checking the store second cannot miss one committing in
+	// between.
+	if g.Deferred(message.ID) {
+		return false, nil
+	}
 	held, err := g.cfg.Store.Has(ctx, g.cfg.GroupID, message.ID)
 	if err != nil {
 		return false, err
 	}
-	if held || g.Deferred(message.ID) {
+	if held {
 		return false, nil
 	}
 	if g.cfg.Authorize != nil {

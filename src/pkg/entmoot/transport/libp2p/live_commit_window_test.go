@@ -21,9 +21,11 @@ import (
 type stalledStore struct {
 	store.MessageStore
 	release chan struct{}
+	puts    atomic.Int32
 }
 
 func (s *stalledStore) Put(ctx context.Context, groupID entmoot.GroupID, message entmoot.Message) (bool, error) {
+	s.puts.Add(1)
 	<-s.release
 	return s.MessageStore.Put(ctx, groupID, message)
 }
@@ -192,8 +194,14 @@ func TestLiveCommitWindowBoundsWhatWaitsForTheStore(t *testing.T) {
 	for i := range maxDeferredMessages + 10 {
 		var id entmoot.MessageID
 		id[0], id[1] = byte(i), byte(i>>8)
-		if g.storeLater(entmoot.Message{ID: id, Timestamp: int64(i)}) {
+		message := entmoot.Message{ID: id, Timestamp: int64(i)}
+		if g.storeLater(message) {
 			deferred++
+		}
+		// A repeat of a waiting message is accepted but not queued again,
+		// so repeats cannot grow the backlog past the cap.
+		if g.Deferred(id) && !g.storeLater(message) {
+			t.Fatal("a message already waiting was refused")
 		}
 	}
 	if deferred != maxDeferredMessages {
@@ -210,5 +218,8 @@ func TestLiveCommitWindowBoundsWhatWaitsForTheStore(t *testing.T) {
 	g.flushes.Wait()
 	if len(g.outstanding) != 0 {
 		t.Fatalf("%d deferred messages still counted after their Puts returned", len(g.outstanding))
+	}
+	if n := stalled.puts.Load(); n != maxDeferredMessages {
+		t.Fatalf("%d Puts for %d messages: repeats of a waiting message grew the backlog", n, maxDeferredMessages)
 	}
 }
