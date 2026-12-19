@@ -23,6 +23,9 @@ import (
 func TestGroupAddedAfterPeersConnectSeesEachSubscription(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	grace := lateSubscriptionGrace
+	lateSubscriptionGrace = 200 * time.Millisecond
+	defer func() { lateSubscriptionGrace = grace }()
 	identities := []*keystore.Identity{mustIdentity(t), mustIdentity(t)}
 	hosts := make([]host.Host, 2)
 	routers := make([]*LiveRouter, 2)
@@ -72,6 +75,9 @@ func TestRefusedSubscriptionIsAcceptedOnceThePeerIsAMember(t *testing.T) {
 	interval := refusedResyncInterval
 	refusedResyncInterval = 100 * time.Millisecond
 	defer func() { refusedResyncInterval = interval }()
+	grace := lateSubscriptionGrace
+	lateSubscriptionGrace = 0 // the check after adding the group runs before any peer connects
+	defer func() { lateSubscriptionGrace = grace }()
 	founder, joiner, outsider := mustIdentity(t), mustIdentity(t), mustIdentity(t)
 	node, _, err := NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	if err != nil {
@@ -141,5 +147,67 @@ func TestRefusedSubscriptionIsAcceptedOnceThePeerIsAMember(t *testing.T) {
 	}
 	if node.Network().Connectedness(peers[joiner].ID()) != network.Connected {
 		t.Fatal("the new member is not connected after the restart")
+	}
+}
+
+// A member announcing many groups this node does not have, and this one,
+// before the node adds it: its subscription is held once the node does,
+// however many other topics came with it.
+func TestGroupAddedLaterHoldsAMemberThatAnnouncedManyTopics(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	grace := lateSubscriptionGrace
+	lateSubscriptionGrace = 200 * time.Millisecond
+	defer func() { lateSubscriptionGrace = grace }()
+	founder, member := mustIdentity(t), mustIdentity(t)
+	node, _, err := NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	router, err := NewLiveRouter(ctx, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+	groupID, group := mustOpenGroup(t, founder, member)
+	h, _, err := NewHost(ctx, member, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ps, err := pubsub.NewGossipSub(ctx, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 12; i++ {
+		topic, err := ps.Join(GroupTopic(mustGroupID(t)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := topic.Subscribe(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	topic, err := ps.Join(GroupTopic(groupID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := topic.Subscribe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Connect(ctx, peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond) // the member's hello, with all 13 topics, was refused
+	if _, err := router.AddGroup(ctx, LiveConfig{Host: node, GroupID: groupID, Group: group, Store: storetest.New(t)}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for !holdsSubscription(router.pubsub.ListPeers(GroupTopic(groupID)), h.ID()) {
+		if time.Now().After(deadline) {
+			t.Fatal("the member's subscription is not held after the node added the group")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
