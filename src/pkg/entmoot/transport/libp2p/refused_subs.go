@@ -178,7 +178,9 @@ func (r *LiveRouter) resyncRefused(ctx context.Context) {
 
 // resyncNewGroup restarts, after grace, the session with each connected
 // native member of a group just added whose subscription the node does not
-// hold: one it announced before the node had the group was refused.
+// hold: one it announced before the node had the group was refused. A
+// connected native peer that is not a member yet is noted as refused for the
+// group, so the timer restarts it once it is one.
 func (r *LiveRouter) resyncNewGroup(ctx context.Context, topic string, group *membership.Group, grace time.Duration) {
 	select {
 	case <-ctx.Done():
@@ -187,7 +189,11 @@ func (r *LiveRouter) resyncNewGroup(ctx context.Context, topic string, group *me
 	}
 	held := r.pubsub.ListPeers(topic)
 	for _, p := range r.host.Network().Peers() {
-		if holdsSubscription(held, p) || browserOnly(r.host, p) || !peerIsMember(r.host, group, p) {
+		if holdsSubscription(held, p) || browserOnly(r.host, p) {
+			continue
+		}
+		if !peerIsMember(r.host, group, p) {
+			r.filter.refused.note(p, topic)
 			continue
 		}
 		if r.filter.refused.claimRestart(p, time.Now()) {
