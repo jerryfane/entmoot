@@ -211,3 +211,59 @@ func TestGroupAddedLaterHoldsAMemberThatAnnouncedManyTopics(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// A peer subscribed before the node added the group, and a member only after
+// the check that follows adding it: the timer still picks it up.
+func TestPeerRefusedBeforeTheGroupAndAMemberAfterItIsHeld(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	interval, grace := refusedResyncInterval, lateSubscriptionGrace
+	refusedResyncInterval, lateSubscriptionGrace = 100*time.Millisecond, 100*time.Millisecond
+	defer func() { refusedResyncInterval, lateSubscriptionGrace = interval, grace }()
+	founder, joiner := mustIdentity(t), mustIdentity(t)
+	node, _, err := NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	router, err := NewLiveRouter(ctx, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+	groupID, group := mustOpenGroup(t, founder)
+	h, _, err := NewHost(ctx, joiner, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ps, err := pubsub.NewGossipSub(ctx, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic, err := ps.Join(GroupTopic(groupID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := topic.Subscribe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Connect(ctx, peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond) // refused: the node has no such group yet
+	if _, err := router.AddGroup(ctx, LiveConfig{Host: node, GroupID: groupID, Group: group, Store: storetest.New(t)}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond) // past the check after adding the group
+	if _, err := group.SignRecord(joiner, membership.Record{Kind: membership.KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for !holdsSubscription(router.pubsub.ListPeers(GroupTopic(groupID)), h.ID()) {
+		if time.Now().After(deadline) {
+			t.Fatal("the late member's subscription is not held")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
