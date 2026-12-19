@@ -20,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accepted live message to the feeds it matches; a feed that falls behind
   drops its oldest messages and says how many. History mode `recent` returns
   the newest messages under a set of patterns, so a feed client fills a gap
-  after connecting. Clients that subscribe to the group topic are unchanged.
+  after connecting; `has_more` says older matches may exist that the answer
+  does not hold. Clients that subscribe to the group topic are unchanged.
 
 ### Changed
 

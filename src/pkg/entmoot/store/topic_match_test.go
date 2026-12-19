@@ -57,7 +57,7 @@ func TestLatestEncodedMatchingReturnsNewestMatchesOnce(t *testing.T) {
 	patterns := mustTopicSet(t, "world/hello/1,1", "world/signal/me", "blockline/plot1/+", "zone/#")
 	contents := func(limit int, set *topic.Set) []string {
 		t.Helper()
-		bodies, err := s.LatestEncodedMatching(ctx, gid, set, limit)
+		bodies, _, err := s.LatestEncodedMatching(ctx, gid, set, limit)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +87,7 @@ func TestLatestEncodedMatchingReturnsNewestMatchesOnce(t *testing.T) {
 	if got := contents(64, mustTopicSet(t, "nothing/here")); len(got) != 0 {
 		t.Fatalf("unmatched pattern returned %v", got)
 	}
-	if bodies, err := s.LatestEncodedMatching(ctx, randGroupID(t), patterns, 64); err != nil || len(bodies) != 0 {
+	if bodies, _, err := s.LatestEncodedMatching(ctx, randGroupID(t), patterns, 64); err != nil || len(bodies) != 0 {
 		t.Fatalf("unknown group: %d bodies, err %v", len(bodies), err)
 	}
 }
@@ -165,24 +165,29 @@ func TestLatestEncodedMatchingBoundsItsWork(t *testing.T) {
 		put(timestamp, fmt.Sprintf("world/hello/%d", timestamp%5))
 	}
 	const indexCap, scanCap = 8, 16
-	count := func(limit int, patterns ...string) int {
+	// cut must say when the walk stopped short (#327): the answer then may
+	// miss older matches, and the client is told so through has_more.
+	count := func(limit int, wantCut bool, patterns ...string) int {
 		t.Helper()
-		bodies, err := s.latestEncodedMatching(ctx, gid, mustTopicSet(t, patterns...), limit, indexCap, scanCap)
+		bodies, cut, err := s.latestEncodedMatching(ctx, gid, mustTopicSet(t, patterns...), limit, indexCap, scanCap)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if cut != wantCut {
+			t.Fatalf("%v limit %d: cut %v, want %v", patterns, limit, cut, wantCut)
+		}
 		return len(bodies)
 	}
-	if got := count(64, "world/#"); got != scanCap {
+	if got := count(64, true, "world/#"); got != scanCap {
 		t.Fatalf("world/# over 39 matches returned %d, want the %d the walk may scan", got, scanCap)
 	}
-	if got := count(4, "world/#"); got != 4 {
+	if got := count(4, false, "world/#"); got != 4 {
 		t.Fatalf("world/# limit 4 returned %d", got)
 	}
-	if got := count(64, "rare/old"); got != 1 {
+	if got := count(64, false, "rare/old"); got != 1 {
 		t.Fatalf("a sparse exact topic older than the scan cap returned %d, want 1", got)
 	}
-	if got := count(64, "+/old"); got != 0 {
+	if got := count(64, true, "+/old"); got != 0 {
 		t.Fatalf("a pattern without a literal prefix reached past the scan cap: %d", got)
 	}
 }
@@ -221,7 +226,7 @@ func BenchmarkLatestEncodedMatching(b *testing.B) {
 	set := mustTopicSet(b, patterns...)
 	b.ResetTimer()
 	for b.Loop() {
-		bodies, err := s.LatestEncodedMatching(ctx, gid, set, 64)
+		bodies, _, err := s.LatestEncodedMatching(ctx, gid, set, 64)
 		if err != nil || len(bodies) != 64 {
 			b.Fatalf("%d bodies, err %v", len(bodies), err)
 		}

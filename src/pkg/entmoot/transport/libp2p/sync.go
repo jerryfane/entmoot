@@ -39,6 +39,9 @@ const (
 	// asks for up to maxRecentItems.
 	defaultRecentItems = 64
 	maxRecentItems     = 256
+	// recentQueryTimeout bounds the store's work for one "recent" request,
+	// well inside the stream's deadline.
+	recentQueryTimeout = 10 * time.Second
 	// historyBodyPageReserve leaves room for the response envelope fields that
 	// grow as bodies are added, so a fitted page never trips the encoder cap.
 	historyBodyPageReserve    = 8 << 10
@@ -497,8 +500,10 @@ func (s *SyncServer) handleHistoryBodies(stream network.Stream, request HistoryS
 // of request.Topics, oldest first: request.Limit of them, default
 // defaultRecentItems, at most maxRecentItems. A client that follows part of
 // a group over the feed protocol fills a gap with it after connecting.
-// HasMore says the page cap cut older matches. Version-0 messages are left
-// out: they need a legacy proof and predate live topics.
+// HasMore says older matches may exist that the answer does not hold: the
+// page cap cut them, or the patterns matched so much that the store stopped
+// at the group's newest messages. Version-0 messages are left out: they need
+// a legacy proof and predate live topics.
 func (s *SyncServer) handleHistoryRecent(stream network.Stream, request HistorySyncRequest, response HistorySyncResponse) {
 	patterns, err := topicPatterns(request.Topics)
 	if err != nil {
@@ -512,14 +517,15 @@ func (s *SyncServer) handleHistoryRecent(stream network.Stream, request HistoryS
 		s.writeHistory(stream, response, maxHistoryBodyBytes)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), recentQueryTimeout)
 	defer cancel()
-	bodies, err := matching.LatestEncodedMatching(ctx, request.GroupID, patterns, boundedLimit(request.Limit, defaultRecentItems, maxRecentItems))
+	bodies, cut, err := matching.LatestEncodedMatching(ctx, request.GroupID, patterns, boundedLimit(request.Limit, defaultRecentItems, maxRecentItems))
 	if err != nil {
 		response.Error = SyncInternal
 		s.writeHistory(stream, response, maxHistoryBodyBytes)
 		return
 	}
+	response.HasMore = cut
 	budget := maxHistoryBodyBytes - encodedJSONSize(response) - historyBodyPageReserve
 	messages := make([]json.RawMessage, 0, len(bodies))
 	for _, body := range bodies {

@@ -18,8 +18,10 @@ type TopicMatchStore interface {
 	// messages with a topic matching patterns, newest first in the order
 	// Latest uses. Its work is bounded whatever the group's size: when the
 	// patterns match many messages, it looks only at the newest
-	// recentScanMessages messages of the group.
-	LatestEncodedMatching(ctx context.Context, groupID entmoot.GroupID, patterns *topic.Set, limit int) ([][]byte, error)
+	// recentScanMessages messages of the group. cut reports that it stopped
+	// there with fewer than limit matches, so older matches may exist that
+	// it did not look for.
+	LatestEncodedMatching(ctx context.Context, groupID entmoot.GroupID, patterns *topic.Set, limit int) (bodies [][]byte, cut bool, err error)
 }
 
 const (
@@ -98,24 +100,24 @@ const topicWalkQuery = `SELECT m.message_id, mt.topic FROM messages m
 	ORDER BY m.timestamp_ms DESC, m.author_member_id DESC, m.message_id DESC;`
 
 // LatestEncodedMatching implements TopicMatchStore.
-func (s *SQLite) LatestEncodedMatching(ctx context.Context, groupID entmoot.GroupID, patterns *topic.Set, limit int) ([][]byte, error) {
+func (s *SQLite) LatestEncodedMatching(ctx context.Context, groupID entmoot.GroupID, patterns *topic.Set, limit int) ([][]byte, bool, error) {
 	return s.latestEncodedMatching(ctx, groupID, patterns, limit, recentIndexCandidates, recentScanMessages)
 }
 
-func (s *SQLite) latestEncodedMatching(ctx context.Context, groupID entmoot.GroupID, patterns *topic.Set, limit, indexCandidates, scanMessages int) ([][]byte, error) {
+func (s *SQLite) latestEncodedMatching(ctx context.Context, groupID entmoot.GroupID, patterns *topic.Set, limit, indexCandidates, scanMessages int) ([][]byte, bool, error) {
 	if limit <= 0 || patterns == nil || len(patterns.Patterns()) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	db, exists, err := s.dbForExisting(groupID)
 	if err != nil || !exists {
-		return nil, err
+		return nil, false, err
 	}
 	terms, termArgs, narrowed := topicMatchTerms(patterns)
 	walk := !narrowed
 	if narrowed {
 		var candidates int
 		if err := db.QueryRowContext(ctx, topicCountQuery(terms), append(termArgs, indexCandidates)...).Scan(&candidates); err != nil {
-			return nil, fmt.Errorf("store: latest matching count: %w", err)
+			return nil, false, fmt.Errorf("store: latest matching count: %w", err)
 		}
 		walk = candidates >= indexCandidates
 	}
@@ -126,28 +128,30 @@ func (s *SQLite) latestEncodedMatching(ctx context.Context, groupID entmoot.Grou
 		rows, err = db.QueryContext(ctx, topicIndexQuery(terms), append([]any{groupID[:]}, termArgs...)...)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("store: latest matching: %w", err)
+		return nil, false, fmt.Errorf("store: latest matching: %w", err)
 	}
 	ids := make([]entmoot.MessageID, 0, limit)
 	seen := make(map[entmoot.MessageID]struct{}, limit)
 	var previous entmoot.MessageID
 	scanned := 0
+	cut := false
 	for len(ids) < limit && rows.Next() {
 		var rawID []byte
 		var name string
 		if err := rows.Scan(&rawID, &name); err != nil {
 			_ = rows.Close()
-			return nil, fmt.Errorf("store: latest matching scan: %w", err)
+			return nil, false, fmt.Errorf("store: latest matching scan: %w", err)
 		}
 		var id entmoot.MessageID
 		if len(rawID) != len(id) {
 			_ = rows.Close()
-			return nil, fmt.Errorf("store: latest matching: message id of %d bytes", len(rawID))
+			return nil, false, fmt.Errorf("store: latest matching: message id of %d bytes", len(rawID))
 		}
 		copy(id[:], rawID)
 		if walk && id != previous {
 			// The walk returns a message's topics together.
 			if scanned++; scanned > scanMessages {
+				cut = true
 				break
 			}
 			previous = id
@@ -160,12 +164,12 @@ func (s *SQLite) latestEncodedMatching(ctx context.Context, groupID entmoot.Grou
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, fmt.Errorf("store: latest matching iterate: %w", err)
+		return nil, false, fmt.Errorf("store: latest matching iterate: %w", err)
 	}
 	_ = rows.Close()
 	bodies, err := s.GetEncoded(ctx, groupID, ids)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := make([][]byte, 0, len(ids))
 	for _, id := range ids {
@@ -174,5 +178,5 @@ func (s *SQLite) latestEncodedMatching(ctx context.Context, groupID entmoot.Grou
 			out = append(out, body)
 		}
 	}
-	return out, nil
+	return out, cut, nil
 }
