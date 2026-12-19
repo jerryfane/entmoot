@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one home router, carrier NAT or school network share an address, and the
   ninth of them could not join a node. The per-address connection rate limit
   scales with it.
+- Topic feeds (`/entmoot/feed/1`): a member can follow only the topics it
+  wants, as MQTT-style patterns it can replace at any time, instead of
+  receiving and verifying every live message in the group. Nodes send each
+  accepted live message to the feeds it matches; a feed that falls behind
+  drops its oldest messages and says how many. History mode `recent` returns
+  the newest messages under a set of patterns, so a feed client fills a gap
+  after connecting. Clients that subscribe to the group topic are unchanged.
 
 ### Changed
 

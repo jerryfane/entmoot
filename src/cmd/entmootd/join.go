@@ -979,6 +979,13 @@ func (n *notifyingStore) LatestByTopicBefore(ctx context.Context, gid entmoot.Gr
 func (n *notifyingStore) MerkleRoot(ctx context.Context, gid entmoot.GroupID) ([32]byte, error) {
 	return n.inner.MerkleRoot(ctx, gid)
 }
+func (n *notifyingStore) LatestEncodedMatching(ctx context.Context, gid entmoot.GroupID, patterns *topic.Set, limit int) ([][]byte, error) {
+	matching, ok := n.inner.(store.TopicMatchStore)
+	if !ok {
+		return nil, errors.New("message store does not support topic matching")
+	}
+	return matching.LatestEncodedMatching(ctx, gid, patterns, limit)
+}
 func (n *notifyingStore) MessageIDsPage(ctx context.Context, gid entmoot.GroupID, sinceMillis int64, after *store.RangeCursor, expectedGeneration uint64, limit int) (store.MessageIDPage, error) {
 	paged, ok := n.inner.(store.PagedMessageIDStore)
 	if !ok {

@@ -1,6 +1,10 @@
 package topic
 
-import "testing"
+import (
+	"math/rand/v2"
+	"strings"
+	"testing"
+)
 
 func TestValidPattern(t *testing.T) {
 	t.Parallel()
@@ -133,5 +137,53 @@ func TestMatch(t *testing.T) {
 				t.Fatalf("Match(%q, %q) = %v, want %v", tc.pattern, tc.topic, got, tc.want)
 			}
 		})
+	}
+}
+
+// A Set compiles its patterns once and walks topics without splitting them;
+// it must still answer exactly what Match answers for every pattern in it.
+func TestSetAgreesWithMatch(t *testing.T) {
+	t.Parallel()
+	random := rand.New(rand.NewPCG(278, 1))
+	segments := []string{"a", "b", "world", "hello", "1,2", "+", "#"}
+	pick := func(wildcards bool) string {
+		parts := make([]string, 1+random.IntN(4))
+		for i := range parts {
+			for {
+				parts[i] = segments[random.IntN(len(segments))]
+				if wildcards || (parts[i] != "+" && parts[i] != "#") {
+					break
+				}
+			}
+		}
+		return strings.Join(parts, "/")
+	}
+	checked := 0
+	for checked < 500 {
+		patterns := make([]string, 1+random.IntN(3))
+		valid := true
+		for i := range patterns {
+			patterns[i] = pick(true)
+			valid = valid && ValidPattern(patterns[i]) == nil
+		}
+		set, err := NewSet(patterns)
+		if !valid {
+			if err == nil {
+				t.Fatalf("NewSet(%q) accepted an invalid pattern", patterns)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("NewSet(%q): %v", patterns, err)
+		}
+		topic := pick(false)
+		want := false
+		for _, pattern := range patterns {
+			want = want || Match(pattern, topic)
+		}
+		if got := set.Match(topic); got != want {
+			t.Fatalf("Set%q.Match(%q) = %v, Match says %v", patterns, topic, got, want)
+		}
+		checked++
 	}
 }

@@ -16,7 +16,7 @@ import (
 // mkMsg constructs a Message with a canonical-encoding-derived ID. Parents
 // and Signature are left zero; the store does not verify signatures, so this
 // keeps the test cases focused on storage behavior.
-func mkMsg(t *testing.T, gid entmoot.GroupID, author entmoot.NodeInfo, ts int64, content string) entmoot.Message {
+func mkMsg(t testing.TB, gid entmoot.GroupID, author entmoot.NodeInfo, ts int64, content string) entmoot.Message {
 	t.Helper()
 	m := entmoot.Message{
 		GroupID:   gid,
@@ -29,7 +29,7 @@ func mkMsg(t *testing.T, gid entmoot.GroupID, author entmoot.NodeInfo, ts int64,
 }
 
 // randGroupID returns a fresh, non-zero GroupID. Fatal on rand failure.
-func randGroupID(t *testing.T) entmoot.GroupID {
+func randGroupID(t testing.TB) entmoot.GroupID {
 	t.Helper()
 	var g entmoot.GroupID
 	if _, err := rand.Read(g[:]); err != nil {

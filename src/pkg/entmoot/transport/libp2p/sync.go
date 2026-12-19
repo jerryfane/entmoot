@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"entmoot/pkg/entmoot/membership"
 	"entmoot/pkg/entmoot/merkle"
 	"entmoot/pkg/entmoot/store"
+	"entmoot/pkg/entmoot/topic"
 )
 
 const (
@@ -30,6 +32,10 @@ const (
 	maxHistoryBodyBytes = 384 << 10
 	maxSyncPageItems    = 1024
 	maxHistoryBodyItems = 64
+	// A "recent" history answer holds defaultRecentItems unless the request
+	// asks for up to maxRecentItems.
+	defaultRecentItems = 64
+	maxRecentItems     = 256
 	// historyBodyPageReserve leaves room for the response envelope fields that
 	// grow as bodies are added, so a fitted page never trips the encoder cap.
 	historyBodyPageReserve    = 8 << 10
@@ -72,6 +78,8 @@ type HistorySyncRequest struct {
 	AfterID             *entmoot.MessageID   `json:"after_message_id,omitempty"`
 	IDs                 []entmoot.MessageID  `json:"ids,omitempty"`
 	Limit               int                  `json:"limit,omitempty"`
+	// Topics are the patterns of a "recent" request.
+	Topics []string `json:"topics,omitempty"`
 }
 type LegacyHistoryProof struct {
 	MessageID entmoot.MessageID `json:"message_id"`
@@ -333,6 +341,8 @@ func (s *SyncServer) handleHistory(stream network.Stream) {
 		s.handleHistoryList(stream, request, response)
 	case "bodies":
 		s.handleHistoryBodies(stream, request, response)
+	case "recent":
+		s.handleHistoryRecent(stream, request, response)
 	default:
 		response.Error = SyncMalformed
 		s.writeHistory(stream, response, maxHistoryListBytes)
@@ -478,6 +488,70 @@ func (s *SyncServer) handleHistoryBodies(stream network.Stream, request HistoryS
 		messages = append(messages, body)
 	}
 	s.writeHistoryAnswer(stream, historyBodiesAnswer{HistorySyncResponse: response, Messages: messages}, response, maxHistoryBodyBytes)
+}
+
+// handleHistoryRecent answers the newest messages with a topic matching one
+// of request.Topics, oldest first: request.Limit of them, default
+// defaultRecentItems, at most maxRecentItems. A client that follows part of
+// a group over the feed protocol fills a gap with it after connecting.
+// HasMore says the page cap cut older matches. Version-0 messages are left
+// out: they need a legacy proof and predate live topics.
+func (s *SyncServer) handleHistoryRecent(stream network.Stream, request HistorySyncRequest, response HistorySyncResponse) {
+	patterns, err := topicPatterns(request.Topics)
+	if err != nil {
+		response.Error = SyncMalformed
+		s.writeHistory(stream, response, maxHistoryBodyBytes)
+		return
+	}
+	matching, ok := s.Store.(store.TopicMatchStore)
+	if !ok {
+		response.Error = SyncInternal
+		s.writeHistory(stream, response, maxHistoryBodyBytes)
+		return
+	}
+	bodies, err := matching.LatestEncodedMatching(context.Background(), request.GroupID, patterns, boundedLimit(request.Limit, defaultRecentItems, maxRecentItems))
+	if err != nil {
+		response.Error = SyncInternal
+		s.writeHistory(stream, response, maxHistoryBodyBytes)
+		return
+	}
+	budget := maxHistoryBodyBytes - encodedJSONSize(response) - historyBodyPageReserve
+	messages := make([]json.RawMessage, 0, len(bodies))
+	for _, body := range bodies {
+		var head struct {
+			Version uint8 `json:"version"`
+		}
+		if err := json.Unmarshal(body, &head); err != nil {
+			response.Error = SyncInternal
+			s.writeHistory(stream, response, maxHistoryBodyBytes)
+			return
+		}
+		if head.Version == 0 {
+			continue
+		}
+		if len(body) > budget {
+			response.HasMore = true
+			break
+		}
+		budget -= len(body)
+		messages = append(messages, body)
+	}
+	slices.Reverse(messages)
+	s.writeHistoryAnswer(stream, historyBodiesAnswer{HistorySyncResponse: response, Messages: messages}, response, maxHistoryBodyBytes)
+}
+
+// topicPatterns compiles the patterns of a recent request or a feed: one to
+// MaxFeedTopics, each a valid pattern of at most MaxMessageTopicBytes.
+func topicPatterns(patterns []string) (*topic.Set, error) {
+	if len(patterns) == 0 || len(patterns) > MaxFeedTopics {
+		return nil, fmt.Errorf("libp2p: %d topic patterns, want 1 to %d", len(patterns), MaxFeedTopics)
+	}
+	for _, pattern := range patterns {
+		if len(pattern) > MaxMessageTopicBytes {
+			return nil, fmt.Errorf("libp2p: topic pattern of %d bytes", len(pattern))
+		}
+	}
+	return topic.NewSet(patterns)
 }
 
 // historyBodiesAnswer is a body page on the wire: a HistorySyncResponse whose
