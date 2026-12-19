@@ -52,9 +52,11 @@ topics match, as it accepts it. A client that falls behind loses the oldest of
 connecting or after a drop, it asks `/entmoot/history/2` for mode `recent` with
 the same `topics` (the whole request at most 20 KiB) and a `limit` up to 256
 (default 64): the newest matching messages, oldest first. Patterns that match
-many messages are searched among the group's newest 16,384 messages only;
-when that search stops short, the answer sets `has_more`, as when the page
-size limit cuts it, so the client knows older matches may exist.
+many messages are searched among the group's newest 16,384 messages only.
+`has_more` says the node stopped looking before it had `limit` messages:
+that search stopped short, or the answer reached the 384 KiB size cap. A
+client that wants older matches then pages history instead. An answer of
+`limit` messages without `has_more` says nothing about older ones.
 A peer may hold 4 feeds per group on a node. The client still publishes on
 the group topic; nodes accept and relay a message from a peer that is not
 subscribed exactly as from one that is.

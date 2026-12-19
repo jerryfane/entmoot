@@ -187,11 +187,6 @@ func (g *LiveGroup) DrainQuarantine(ctx context.Context) (ingested int, dropped 
 	return ingested, dropped
 }
 
-// authorizeDrained applies the live rule when the held message still names the
-// canonical checkpoint, and the historical rule once membership has moved on. A
-// message is never accepted on weaker grounds than it would have been at
-// arrival: both paths verify author authority at the named head and the author
-// signature.
 // known reports whether this node can now place a cited head: a checkpoint it
 // holds, or a record it holds. A message whose head is a record is refused by
 // both rules since #291 (records are not roster heads); releasing it once the
@@ -200,6 +195,11 @@ func (g *LiveGroup) known(head entmoot.RosterEntryID) bool {
 	return g.cfg.Group.HasCheckpoint(head) || g.cfg.Group.HasRecord(head)
 }
 
+// authorizeDrained applies the live rule when the held message still names the
+// canonical checkpoint, and the historical rule once membership has moved on. A
+// message is never accepted on weaker grounds than it would have been at
+// arrival: both paths verify author authority at the named head and the author
+// signature.
 func (g *LiveGroup) authorizeDrained(message entmoot.Message) error {
 	if message.RosterHead != nil && *message.RosterHead != g.cfg.Group.Canonical().ID {
 		if err := VerifyHistoricalMessage(g.cfg.Group, message, g.now()); err != nil {

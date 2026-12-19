@@ -39,9 +39,11 @@ const (
 	// asks for up to maxRecentItems.
 	defaultRecentItems = 64
 	maxRecentItems     = 256
+	// historyStreamDeadline bounds one /entmoot/history/2 exchange.
+	historyStreamDeadline = 30 * time.Second
 	// recentQueryTimeout bounds the store's work for one "recent" request,
-	// well inside the stream's deadline.
-	recentQueryTimeout = 10 * time.Second
+	// well inside historyStreamDeadline.
+	recentQueryTimeout = historyStreamDeadline / 3
 	// historyBodyPageReserve leaves room for the response envelope fields that
 	// grow as bodies are added, so a fitted page never trips the encoder cap.
 	historyBodyPageReserve    = 8 << 10
@@ -325,7 +327,7 @@ func (s *SyncServer) servingAuthority(group *membership.Group, capability *entmo
 
 func (s *SyncServer) handleHistory(stream network.Stream) {
 	defer stream.Close()
-	_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = stream.SetDeadline(time.Now().Add(historyStreamDeadline))
 	var request HistorySyncRequest
 	if err := decodeJSONLimit(stream, maxHistoryRequestBytes, &request); err != nil {
 		s.writeHistory(stream, HistorySyncResponse{Version: 2, Error: SyncMalformed}, maxHistoryListBytes)
