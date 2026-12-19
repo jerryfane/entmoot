@@ -87,6 +87,7 @@ type LiveRouter struct {
 	// closeStaleWebRTCConns.
 	staleConns network.Notifiee
 	stats      *gossipStats
+	ctx        context.Context
 	cancel     context.CancelFunc
 	closeOnce  sync.Once
 
@@ -137,7 +138,7 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 		return nil, errors.New("libp2p: host is required for live delivery")
 	}
 	routerCtx, cancel := context.WithCancel(ctx)
-	filter := &memberSubscriptionFilter{host: h, groups: make(map[string]*membership.Group)}
+	filter := &memberSubscriptionFilter{host: h, groups: make(map[string]*membership.Group), refused: newRefusedSubs()}
 	params := pubsub.DefaultGossipSubParams()
 	params.D = 4
 	params.Dlo = 2
@@ -161,8 +162,9 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 		return nil, fmt.Errorf("libp2p: create GossipSub: %w", err)
 	}
 	staleConns := closeStaleWebRTCConns(h)
-	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, stats: stats, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
+	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, stats: stats, ctx: routerCtx, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
 	h.SetStreamHandler(FeedProtocol, router.handleFeed)
+	go router.resyncLoop(routerCtx, refusedResyncInterval)
 	return router, nil
 }
 
@@ -211,6 +213,8 @@ func (r *LiveRouter) AddGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, 
 	r.groupsMu.Lock()
 	r.groups[cfg.GroupID] = group
 	r.groupsMu.Unlock()
+	// peers that announced this topic before the node had it were refused
+	go r.resyncRefused(r.ctx)
 	return group, nil
 }
 
@@ -596,6 +600,8 @@ type memberSubscriptionFilter struct {
 	mu     sync.RWMutex
 	host   host.Host
 	groups map[string]*membership.Group
+	// refused notes subscriptions refused from native peers; see refused_subs.go.
+	refused *refusedSubs
 }
 
 func (f *memberSubscriptionFilter) add(topic string, group *membership.Group) bool {
@@ -634,8 +640,14 @@ func (f *memberSubscriptionFilter) peerAllowed(remote peer.ID, topic string) boo
 func (f *memberSubscriptionFilter) FilterIncomingSubscriptions(remote peer.ID, subscriptions []*pubsubpb.RPC_SubOpts) ([]*pubsubpb.RPC_SubOpts, error) {
 	filtered := make([]*pubsubpb.RPC_SubOpts, 0, len(subscriptions))
 	for _, subscription := range subscriptions {
-		if f.peerAllowed(remote, subscription.GetTopicid()) {
+		topic := subscription.GetTopicid()
+		switch {
+		case f.peerAllowed(remote, topic):
 			filtered = append(filtered, subscription)
+		case !subscription.GetSubscribe():
+			f.refused.forget(remote, topic)
+		case isGroupTopic(topic) && !browserOnly(f.host, remote):
+			f.refused.note(remote, topic)
 		}
 	}
 	return filtered, nil
