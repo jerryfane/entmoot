@@ -353,7 +353,7 @@ func TestHistoryRecentAnswersNewestMatchingMessages(t *testing.T) {
 	nodeID, memberID := mustIdentity(t), mustIdentity(t)
 	groupID, group := mustOpenGroup(t, nodeID, memberID)
 	node, member := mustHost(t, ctx, nodeID), mustHost(t, ctx, memberID)
-	messages := storetest.New(t)
+	messages := &cuttingStore{SQLite: storetest.New(t)}
 	server := SyncServer{Host: node, Store: messages, Group: func(want entmoot.GroupID) (*membership.Group, bool) { return group, want == groupID }}
 	if err := server.Install(); err != nil {
 		t.Fatal(err)
@@ -387,6 +387,16 @@ func TestHistoryRecentAnswersNewestMatchingMessages(t *testing.T) {
 	if want := "cell 2,signal,cell 3"; strings.Join(got, ",") != want {
 		t.Fatalf("recent answered %q, want %q", strings.Join(got, ","), want)
 	}
+	if response.HasMore {
+		t.Fatal("a complete answer says has_more")
+	}
+	// A store that stopped at the group's newest messages may have missed
+	// older matches: the client is told so (#327).
+	messages.cut.Store(true)
+	if response, err := recent(3, "+/old"); err != nil || !response.HasMore {
+		t.Fatalf("cut answer: has_more %v, err %v", response.HasMore, err)
+	}
+	messages.cut.Store(false)
 	// A feed accepts 64 patterns of up to 256 bytes; a recent request must
 	// carry the same set (#323).
 	long := []string{"world/hello/1,1"}
@@ -409,6 +419,17 @@ func TestHistoryRecentAnswersNewestMatchingMessages(t *testing.T) {
 }
 
 var _ store.TopicMatchStore = (*store.SQLite)(nil)
+
+// cuttingStore reports every topic match as cut short while cut is set.
+type cuttingStore struct {
+	*store.SQLite
+	cut atomic.Bool
+}
+
+func (s *cuttingStore) LatestEncodedMatching(ctx context.Context, groupID entmoot.GroupID, patterns *topic.Set, limit int) ([][]byte, bool, error) {
+	bodies, cut, err := s.SQLite.LatestEncodedMatching(ctx, groupID, patterns, limit)
+	return bodies, cut || s.cut.Load(), err
+}
 
 // A live message held for a roster head this node had not synced reaches
 // feeds when it is drained, as it reaches subscribers' stores: the validator

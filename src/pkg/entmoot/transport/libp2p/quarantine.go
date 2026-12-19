@@ -192,9 +192,10 @@ func (g *LiveGroup) DrainQuarantine(ctx context.Context) (ingested int, dropped 
 // message is never accepted on weaker grounds than it would have been at
 // arrival: both paths verify author authority at the named head and the author
 // signature.
-// known reports whether this node can now place a cited head: either a
-// checkpoint it holds, or a record it holds, which is what the live rule needs
-// to tell a synchronisation gap from a fabricated head.
+// known reports whether this node can now place a cited head: a checkpoint it
+// holds, or a record it holds. A message whose head is a record is refused by
+// both rules since #291 (records are not roster heads); releasing it once the
+// record arrives drops it now instead of holding it until it expires.
 func (g *LiveGroup) known(head entmoot.RosterEntryID) bool {
 	return g.cfg.Group.HasCheckpoint(head) || g.cfg.Group.HasRecord(head)
 }
