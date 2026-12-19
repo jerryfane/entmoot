@@ -386,3 +386,46 @@ func TestUnauthorizedHistoricalAuthorIsSkippedNotFatal(t *testing.T) {
 		t.Fatalf("a keeper serving a forged nonmember message was not failed: %v", failed.Err)
 	}
 }
+
+// A topic rule prunes without a tombstone, so a keeper without the rule keeps
+// listing what this node dropped. Once the store has refused a body, later
+// passes must not fetch and verify it again (#305).
+func TestRefusedBodiesAreNotFetchedAgain(t *testing.T) {
+	f := newSnapshotLifecycleFixture(t)
+	group := f.groups[0]
+	for sequence := 5; sequence <= 12; sequence++ {
+		f.addMessage(t, group, sequence)
+	}
+	local, err := store.OpenSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	base := wrappedStore{inner: local}
+	validate := func(message entmoot.Message, _ *merkle.Proof) error {
+		return signing.VerifyMessage(message, message.Author)
+	}
+	keepers := []peer.AddrInfo{f.remote}
+	if first := SyncFromKeepers(f.ctx, f.client, group, keepers, base, validate, new(HistorySyncState))[0]; first.Err != nil {
+		t.Fatalf("initial sync failed: %v", first.Err)
+	}
+	pruned, err := store.PruneBeforeExceptTopics(context.Background(), local, group, int64(10_000+12), nil)
+	if err != nil || pruned == 0 {
+		t.Fatalf("prune removed %d messages: %v", pruned, err)
+	}
+	// Hiding the tombstones stands in for a topic prune, which leaves none.
+	destination := hidesTombstones{wrappedStore: base}
+	state := new(HistorySyncState)
+	refusing := SyncFromKeepers(f.ctx, f.client, group, keepers, destination, validate, state)[0]
+	if refusing.Err != nil || refusing.PrunedLocally != int(pruned) {
+		t.Fatalf("refusing pass: pruned %d of %d, err %v", refusing.PrunedLocally, pruned, refusing.Err)
+	}
+	later := SyncFromKeepers(f.ctx, f.client, group, keepers, destination, validate, state)[0]
+	if later.Err != nil || later.PrunedLocally != int(pruned) || later.Inserted != 0 {
+		t.Fatalf("later pass: pruned %d of %d, inserted %d, err %v", later.PrunedLocally, pruned, later.Inserted, later.Err)
+	}
+	if later.TransferredBytes*4 >= refusing.TransferredBytes {
+		t.Fatalf("later pass transferred %d bytes against %d for the refusing pass: refused bodies were fetched again",
+			later.TransferredBytes, refusing.TransferredBytes)
+	}
+}
