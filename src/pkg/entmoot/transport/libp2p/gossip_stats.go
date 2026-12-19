@@ -13,8 +13,9 @@ import (
 // telling a node that drops gossip to slow peers from peers that never ask.
 type GossipStats struct {
 	// RPCsSent and RPCsDropped count outbound RPCs queued for a peer and
-	// dropped because that peer's queue was full; MessagesSent and
-	// MessagesDropped count the full messages in them.
+	// dropped instead: mostly because that peer's queue was full, also when
+	// the peer had no queue left (gone) or the RPC was over the size limit.
+	// MessagesSent and MessagesDropped count the full messages in them.
 	RPCsSent, RPCsDropped         uint64
 	MessagesSent, MessagesDropped uint64
 	// DropPeers is how many distinct peers had an RPC dropped.
@@ -35,18 +36,21 @@ type GossipStats struct {
 func (s GossipStats) IsZero() bool { return s == GossipStats{} }
 
 // gossipStats is a pubsub.RawTracer counting into GossipStats. Pubsub calls it
-// synchronously from its event loop, so every method only adds.
+// synchronously from its event loop, its validation workers and its stream
+// readers, concurrently, so every method only adds: atomically, or under mu
+// for the drops, which take() reads together so a drop never splits across
+// intervals.
 type gossipStats struct {
-	rpcsSent, rpcsDropped         atomic.Uint64
-	messagesSent, messagesDropped atomic.Uint64
-	ihaveSent, iwantReceived      atomic.Uint64
-	grafts, prunes                atomic.Uint64
-	delivered, duplicates         atomic.Uint64
-	rejected                      atomic.Uint64
-	writersOpened, writersClosed  atomic.Uint64
+	rpcsSent, messagesSent       atomic.Uint64
+	ihaveSent, iwantReceived     atomic.Uint64
+	grafts, prunes               atomic.Uint64
+	delivered, duplicates        atomic.Uint64
+	rejected                     atomic.Uint64
+	writersOpened, writersClosed atomic.Uint64
 
-	mu        sync.Mutex
-	dropPeers map[peer.ID]struct{}
+	mu                           sync.Mutex
+	rpcsDropped, messagesDropped uint64
+	dropPeers                    map[peer.ID]struct{}
 }
 
 var _ pubsub.RawTracer = (*gossipStats)(nil)
@@ -54,12 +58,12 @@ var _ pubsub.RawTracer = (*gossipStats)(nil)
 // take returns the counts since the previous take and starts a new interval.
 func (g *gossipStats) take() GossipStats {
 	g.mu.Lock()
-	dropPeers := len(g.dropPeers)
-	g.dropPeers = nil
+	rpcsDropped, messagesDropped, dropPeers := g.rpcsDropped, g.messagesDropped, len(g.dropPeers)
+	g.rpcsDropped, g.messagesDropped, g.dropPeers = 0, 0, nil
 	g.mu.Unlock()
 	return GossipStats{
-		RPCsSent: g.rpcsSent.Swap(0), RPCsDropped: g.rpcsDropped.Swap(0),
-		MessagesSent: g.messagesSent.Swap(0), MessagesDropped: g.messagesDropped.Swap(0),
+		RPCsSent: g.rpcsSent.Swap(0), RPCsDropped: rpcsDropped,
+		MessagesSent: g.messagesSent.Swap(0), MessagesDropped: messagesDropped,
 		DropPeers: dropPeers,
 		IHaveSent: g.ihaveSent.Swap(0), IWantReceived: g.iwantReceived.Swap(0),
 		Grafts: g.grafts.Swap(0), Prunes: g.prunes.Swap(0),
@@ -79,9 +83,9 @@ func (g *gossipStats) SendRPC(rpc *pubsub.RPC, _ peer.ID) {
 }
 
 func (g *gossipStats) DropRPC(rpc *pubsub.RPC, p peer.ID) {
-	g.rpcsDropped.Add(1)
-	g.messagesDropped.Add(uint64(len(rpc.GetPublish())))
 	g.mu.Lock()
+	g.rpcsDropped++
+	g.messagesDropped += uint64(len(rpc.GetPublish()))
 	if g.dropPeers == nil {
 		g.dropPeers = make(map[peer.ID]struct{})
 	}
