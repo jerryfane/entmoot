@@ -53,6 +53,7 @@ type globalFlags struct {
 	relayService     bool
 	relayAllowPeers  stringListFlag
 	maxConns         int
+	maxConnsPerIP    int
 	pprofAddr        string
 	liveCommitWindow time.Duration
 }
@@ -181,6 +182,10 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "entmootd: -max-conns: %v\n", err)
 		return exitInvalidArgument
 	}
+	if err := libp2ptransport.ValidateMaxConnectionsPerIP(gf.maxConnsPerIP); err != nil {
+		fmt.Fprintf(os.Stderr, "entmootd: -max-conns-per-ip: %v\n", err)
+		return exitInvalidArgument
+	}
 	if gf.liveCommitWindow < 0 || gf.liveCommitWindow > maxLiveCommitWindow {
 		fmt.Fprintf(os.Stderr, "entmootd: -live-commit-window must be between 0 and %s\n", maxLiveCommitWindow)
 		return exitInvalidArgument
@@ -299,6 +304,8 @@ func registerGlobalFlags(fs *flag.FlagSet, gf *globalFlags) {
 	fs.Var(&gf.relayAllowPeers, "relay-allow-peer", "peer id allowed to reserve on this daemon's relay service; repeatable, required with -relay-service")
 	fs.IntVar(&gf.maxConns, "max-conns", libp2ptransport.DefaultMaxConnections,
 		fmt.Sprintf("host-wide libp2p connection cap shared by all groups, 1..%d; a -relay-service budget is added on top", libp2ptransport.MaxConnectionsCeiling))
+	fs.IntVar(&gf.maxConnsPerIP, "max-conns-per-ip", libp2ptransport.DefaultMaxConnectionsPerIP,
+		fmt.Sprintf("libp2p connections admitted from one IPv4 address or IPv6 /56, 1..%d; raise it when many players share a router, carrier NAT or school network", libp2ptransport.MaxConnectionsCeiling))
 	fs.StringVar(&gf.pprofAddr, "pprof-addr", "", "serve Go net/http/pprof on this loopback host:port while the daemon runs (off by default)")
 	fs.DurationVar(&gf.liveCommitWindow, "live-commit-window", 0,
 		fmt.Sprintf("accept live messages without waiting for the store and store each window's messages together (up to %s; 0 stores each before accepting it). Fewer disk writes; local subscribers see a message up to one window later", maxLiveCommitWindow))

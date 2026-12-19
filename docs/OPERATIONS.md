@@ -107,6 +107,7 @@ restart independently.
 
 Application hosts enforce hard admission limits of 64 total connections (set
 with `-max-conns`, 1..1024, shared by every group on the host), eight
+connections per IPv4 address or IPv6 /56 (`-max-conns-per-ip`), eight
 connections per peer, and 64 streams per peer; a host running `-relay-service`
 raises only its total by one connection per distinct allowlisted peer, so relay
 clients cannot crowd out the daemon's own group peers. Each webrtc-direct

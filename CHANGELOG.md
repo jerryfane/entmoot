@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `entmootd -max-conns-per-ip N join` (default 8, as before): how many
+  libp2p connections one IPv4 address or IPv6 /56 may hold. Players behind
+  one home router, carrier NAT or school network share an address, and the
+  ninth of them could not join a node. The per-address connection rate limit
+  scales with it.
+
 ### Changed
 
 - Serving history to catching-up members reads a page's messages in one

@@ -15,6 +15,7 @@ Important flags:
 -relay-service
 -relay-allow-peer <PEER_ID>
 -max-conns 64
+-max-conns-per-ip 8
 ```
 
 Without `-listen-port`, the daemon tries port 1004 and, when that cannot be
