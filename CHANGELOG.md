@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.110] - 2026-12-19
+
 ### Added
 
 - A `gossip` log line (at info level, once a minute while gossip moves):
