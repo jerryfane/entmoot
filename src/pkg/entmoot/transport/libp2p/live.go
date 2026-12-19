@@ -230,6 +230,40 @@ func NewLiveGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, error) {
 	return group, nil
 }
 
+// TopicStats is one live group's topic as GossipSub holds it now.
+type TopicStats struct {
+	// Subscribers counts peers whose SUBSCRIBE this node holds for the topic:
+	// other nodes and gossip-mode browsers.
+	Subscribers int
+	// ConnectedMembers counts connected peers that are group members:
+	// subscribers, feed-mode browsers (they never subscribe) and members whose
+	// SUBSCRIBE this node does not hold.
+	ConnectedMembers int
+}
+
+// TopicStats returns, per live group, how many peers are subscribed to its
+// topic and how many connected peers are members.
+func (r *LiveRouter) TopicStats() map[entmoot.GroupID]TopicStats {
+	r.groupsMu.RLock()
+	groups := make([]*LiveGroup, 0, len(r.groups))
+	for _, group := range r.groups {
+		groups = append(groups, group)
+	}
+	r.groupsMu.RUnlock()
+	connected := r.host.Network().Peers()
+	out := make(map[entmoot.GroupID]TopicStats, len(groups))
+	for _, group := range groups {
+		stats := TopicStats{Subscribers: len(group.topic.ListPeers())}
+		for _, p := range connected {
+			if peerIsMember(r.host, group.cfg.Group, p) {
+				stats.ConnectedMembers++
+			}
+		}
+		out[group.cfg.GroupID] = stats
+	}
+	return out
+}
+
 // TakeGossipStats returns what GossipSub did since the previous call (or since
 // the router started) and starts a new interval. It is for one periodic reader.
 func (r *LiveRouter) TakeGossipStats() GossipStats {

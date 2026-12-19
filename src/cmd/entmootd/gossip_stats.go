@@ -5,11 +5,13 @@ import (
 	"log/slog"
 	"time"
 
+	"entmoot/pkg/entmoot"
 	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
 )
 
 type gossipStatsSource interface {
 	TakeGossipStats() libp2ptransport.GossipStats
+	TopicStats() map[entmoot.GroupID]libp2ptransport.TopicStats
 }
 
 // logGossipStats logs, once per interval in which GossipSub did anything, what
@@ -29,6 +31,15 @@ func logGossipStats(ctx context.Context, logger *slog.Logger, source gossipStats
 		s := source.TakeGossipStats()
 		if s.IsZero() {
 			continue
+		}
+		// Connected members that are not subscribers are feed-mode browsers, or
+		// gossip-mode ones whose SUBSCRIBE this node does not hold and which so
+		// get nothing on the topic.
+		for groupID, topic := range source.TopicStats() {
+			logger.Info("gossip topic",
+				slog.String("group_id", groupID.String()),
+				slog.Int("subscribers", topic.Subscribers),
+				slog.Int("connected_members", topic.ConnectedMembers))
 		}
 		logger.Info("gossip",
 			slog.Duration("interval", interval),
