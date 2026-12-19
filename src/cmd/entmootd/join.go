@@ -384,7 +384,7 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 	rootCtx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if gf.pprofAddr != "" && !opts.exitAfterLoad {
-		stopPprof, err := startPprof(rootCtx, gf.pprofAddr)
+		stopPprof, err := startPprof(gf.pprofAddr)
 		if err != nil {
 			slog.Error(opts.command+": pprof", slog.String("err", err.Error()))
 			return exitTransport

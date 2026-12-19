@@ -2,6 +2,9 @@ package libp2ptransport
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,4 +234,31 @@ func TestValidateMaxConnectionsPerIPRange(t *testing.T) {
 			t.Errorf("refused %d: %v", n, err)
 		}
 	}
+}
+
+// webrtcConnReservation and perIPLimits copy values go-libp2p keeps
+// unexported (the webrtc SCTP receive buffer; the resource manager's
+// per-address connection and rate limits). Nothing else would notice if a
+// dependency bump changed them, so the copies are pinned to the version they
+// were read from (#286, #319). On a bump, re-read
+// p2p/transport/webrtc/{transport,stream,listener}.go and
+// p2p/host/resource-manager's default per-subnet limits and conn rate
+// limiter, update the copies, then this pin.
+func TestCopiedLibp2pDefaultsMatchPinnedVersion(t *testing.T) {
+	const pinned = "v0.49.0"
+	// The test runs in this package's directory; go.mod is at the module root.
+	goMod, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(goMod), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "github.com/libp2p/go-libp2p" {
+			if fields[1] != pinned {
+				t.Fatalf("go-libp2p is %s; webrtcConnReservation and perIPLimits were copied from %s", fields[1], pinned)
+			}
+			return
+		}
+	}
+	t.Fatal("go.mod does not require github.com/libp2p/go-libp2p")
 }

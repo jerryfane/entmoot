@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"net"
 	"net/http"
 	"testing"
@@ -32,9 +31,7 @@ func TestPprofRefusesNonLoopbackHosts(t *testing.T) {
 	}
 	addr := probe.Addr().String()
 	_ = probe.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stop, err := startPprof(ctx, addr)
+	stop, err := startPprof(addr)
 	if err != nil {
 		t.Fatal(err)
 	}
