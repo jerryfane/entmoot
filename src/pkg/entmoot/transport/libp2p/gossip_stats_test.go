@@ -95,10 +95,18 @@ func TestGossipStatsCountsRealGossip(t *testing.T) {
 	if sent.MessagesSent < 1 || sent.WritersOpened < 1 || sent.RPCsDropped != 0 {
 		t.Fatalf("sender stats = %+v, want the message sent on an opened writer and nothing dropped", sent)
 	}
-	got := routers[1].TakeGossipStats()
-	if got.Delivered != 1 || got.Rejected != 0 {
-		t.Fatalf("receiver stats = %+v, want one delivered message", got)
+	// The validator stores the message before pubsub traces its delivery, so
+	// the count can trail the store by a moment.
+	var delivered, rejected uint64
+	for delivered == 0 && ctx.Err() == nil {
+		got := routers[1].TakeGossipStats()
+		delivered, rejected = delivered+got.Delivered, rejected+got.Rejected
+		time.Sleep(10 * time.Millisecond)
 	}
+	if delivered != 1 || rejected != 0 {
+		t.Fatalf("receiver delivered=%d rejected=%d, want one delivered message", delivered, rejected)
+	}
+	time.Sleep(200 * time.Millisecond)
 	if next := routers[1].TakeGossipStats(); next.Delivered != 0 {
 		t.Fatalf("receiver next interval = %+v, want the delivery counted once", next)
 	}
