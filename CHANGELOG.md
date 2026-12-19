@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `gossip` log line (at info level, once a minute while gossip moves):
+  how many RPCs and messages the node sent and dropped on full peer queues
+  (and to how many peers), message ids it announced and peers asked for,
+  mesh grafts and prunes, delivered, duplicate and rejected messages, and
+  gossip streams opened and closed. It tells a node that drops gossip to
+  slow browser peers from peers that stop asking for it.
 - `entmootd -max-conns-per-ip N join` (default 8, as before): how many
   libp2p connections one IPv4 address or IPv6 /56 may hold. Players behind
   one home router, carrier NAT or school network share an address, and the

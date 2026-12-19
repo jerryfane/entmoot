@@ -238,6 +238,7 @@ func newGroupRuntime(cfg groupRuntimeConfig) (*groupRuntime, error) {
 }
 
 func (r *groupRuntime) Start(ctx context.Context) error {
+	go logGossipStats(ctx, r.logger, r.liveRouter, time.Minute)
 	<-ctx.Done()
 	return ctx.Err()
 }

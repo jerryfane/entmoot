@@ -86,6 +86,7 @@ type LiveRouter struct {
 	// staleConns closes a reloaded browser's dead connection; see
 	// closeStaleWebRTCConns.
 	staleConns network.Notifiee
+	stats      *gossipStats
 	cancel     context.CancelFunc
 	closeOnce  sync.Once
 
@@ -143,6 +144,7 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 	params.Dhi = 6
 	params.Dout = 1
 	params.HeartbeatInterval = time.Second
+	stats := &gossipStats{}
 	ps, err := pubsub.NewGossipSub(routerCtx, h,
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictSign),
 		pubsub.WithMessageIdFn(envelopeMessageID),
@@ -152,13 +154,14 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 		pubsub.WithPeerOutboundQueueSize(128),
 		pubsub.WithSubscriptionFilter(filter),
 		pubsub.WithPeerFilter(filter.peerAllowed),
+		pubsub.WithRawTracer(stats),
 	)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("libp2p: create GossipSub: %w", err)
 	}
 	staleConns := closeStaleWebRTCConns(h)
-	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
+	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, stats: stats, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
 	h.SetStreamHandler(FeedProtocol, router.handleFeed)
 	return router, nil
 }
@@ -225,6 +228,12 @@ func NewLiveGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, error) {
 	}
 	group.ownedRouter = router
 	return group, nil
+}
+
+// TakeGossipStats returns what GossipSub did since the previous call (or since
+// the router started) and starts a new interval. It is for one periodic reader.
+func (r *LiveRouter) TakeGossipStats() GossipStats {
+	return r.stats.take()
 }
 
 func (r *LiveRouter) Close() error {
