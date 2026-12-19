@@ -172,3 +172,33 @@ func TestHostResourceLimitsLetEveryCappedWebRTCHandshakeReserveAtOnce(t *testing
 		}
 	}
 }
+
+// Players behind one router, carrier NAT or school network share a public
+// address. The per-address cap is what decides how many of them can join one
+// node at once: go-libp2p's default of eight unless the operator raises it.
+func TestPerIPLimitAdmitsConfiguredConnectionsFromOneAddress(t *testing.T) {
+	endpoint := multiaddr.StringCast("/ip4/203.0.113.7/udp/4001/webrtc-direct")
+	admitted := func(perIP int) int {
+		resources, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(hostResourceLimits(256, rcmgr.DefaultLimits.AutoScale())), perIPLimits(perIP)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resources.Close()
+		n := 0
+		for range 4 * perIP {
+			scope, err := resources.OpenConnection(network.DirInbound, false, endpoint)
+			if err != nil {
+				break
+			}
+			defer scope.Done()
+			n++
+		}
+		return n
+	}
+	if n := admitted(DefaultMaxConnectionsPerIP); n != DefaultMaxConnectionsPerIP {
+		t.Fatalf("default admitted %d connections from one address, want %d", n, DefaultMaxConnectionsPerIP)
+	}
+	if n := admitted(40); n != 40 {
+		t.Fatalf("-max-conns-per-ip 40 admitted %d connections from one address", n)
+	}
+}

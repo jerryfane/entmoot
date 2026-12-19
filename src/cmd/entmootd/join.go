@@ -236,7 +236,7 @@ type groupDaemonLoadContext struct {
 }
 
 func daemonHostConfig(gf *globalFlags) (libp2ptransport.HostConfig, error) {
-	config := libp2ptransport.HostConfig{Mode: libp2ptransport.DirectConnectivity, MaxConnections: gf.maxConns}
+	config := libp2ptransport.HostConfig{Mode: libp2ptransport.DirectConnectivity, MaxConnections: gf.maxConns, MaxConnectionsPerIP: gf.maxConnsPerIP}
 	configured := gf.controlledRelays
 	if len(configured) == 0 {
 		// Relays adopted from an invite have to survive a restart, otherwise a

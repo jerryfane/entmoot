@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	connmgr "github.com/libp2p/go-libp2p/p2p/net/connmgr"
 	relayclient "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
+	"github.com/libp2p/go-libp2p/x/rate"
 	multiaddr "github.com/multiformats/go-multiaddr"
 
 	"entmoot/pkg/entmoot"
@@ -41,13 +43,55 @@ const (
 	// MaxConnectionsCeiling bounds an operator-set cap, so a typo cannot
 	// remove the admission limit.
 	MaxConnectionsCeiling = 1024
-	maxPeerConnections    = 8
-	maxPeerStreams        = 64
+	// DefaultMaxConnectionsPerIP is go-libp2p's own per-address limit: eight
+	// connections per IPv4 address or IPv6 /56.
+	DefaultMaxConnectionsPerIP = 8
+	maxPeerConnections         = 8
+	maxPeerStreams             = 64
 	// webrtcConnReservation is the memory go-libp2p's webrtc-direct listener
 	// reserves for each connection - its SCTP receive buffer, 10 x 257 KiB -
 	// at medium priority (p2p/transport/webrtc/listener.go).
 	webrtcConnReservation = 10 * (256<<10 + 1<<10)
 )
+
+// ValidateMaxConnectionsPerIP reports whether n is an acceptable
+// operator-set per-address connection cap.
+func ValidateMaxConnectionsPerIP(n int) error {
+	if n < 1 || n > MaxConnectionsCeiling {
+		return fmt.Errorf("libp2p: max connections per IP %d out of range 1..%d", n, MaxConnectionsCeiling)
+	}
+	return nil
+}
+
+// perIPLimits returns resource manager options that admit perIP connections
+// from one IPv4 address or IPv6 /56 (eight times that from an IPv6 /48), and
+// scale go-libp2p's per-address connection rate limit by the same factor.
+// Players behind one home router, carrier NAT or school network share an
+// address, so go-libp2p's default of eight turns the ninth away. Loopback
+// stays unlimited, as in go-libp2p.
+func perIPLimits(perIP int) []rcmgr.Option {
+	scale := float64(perIP) / DefaultMaxConnectionsPerIP
+	return []rcmgr.Option{
+		rcmgr.WithLimitPerSubnet(
+			[]rcmgr.ConnLimitPerSubnet{{PrefixLength: 32, ConnCount: perIP}},
+			[]rcmgr.ConnLimitPerSubnet{{PrefixLength: 56, ConnCount: perIP}, {PrefixLength: 48, ConnCount: 8 * perIP}},
+		),
+		rcmgr.WithConnRateLimiters(&rate.Limiter{
+			NetworkPrefixLimits: []rate.PrefixLimit{
+				{Prefix: netip.MustParsePrefix("127.0.0.0/8"), Limit: rate.Limit{}},
+				{Prefix: netip.MustParsePrefix("::1/128"), Limit: rate.Limit{}},
+			},
+			SubnetRateLimiter: rate.SubnetLimiter{
+				IPv4SubnetLimits: []rate.SubnetLimit{{PrefixLength: 32, Limit: rate.Limit{RPS: 0.2 * scale, Burst: 2 * perIP}}},
+				IPv6SubnetLimits: []rate.SubnetLimit{
+					{PrefixLength: 56, Limit: rate.Limit{RPS: 0.2 * scale, Burst: 2 * perIP}},
+					{PrefixLength: 48, Limit: rate.Limit{RPS: 0.5 * scale, Burst: 10 * perIP}},
+				},
+				GracePeriod: time.Minute,
+			},
+		}),
+	}
+}
 
 // ValidateMaxConnections reports whether n is an acceptable operator-set
 // host connection cap.
@@ -138,6 +182,9 @@ type HostConfig struct {
 	// the connection manager (low water 3/4, high water the cap) never has
 	// to trim.
 	MaxConnections int
+	// MaxConnectionsPerIP caps connections from one address (see
+	// perIPLimits); zero means DefaultMaxConnectionsPerIP.
+	MaxConnectionsPerIP int
 }
 
 // NewConfiguredHost applies the selected address/privacy profile. Relay-only
@@ -190,11 +237,18 @@ func NewConfiguredHost(ctx context.Context, identity *keystore.Identity, cfg Hos
 		}
 		hostConns += relayConnectionBudget(*cfg.RelayService)
 	}
+	perIP := DefaultMaxConnectionsPerIP
+	if cfg.MaxConnectionsPerIP != 0 {
+		if err := ValidateMaxConnectionsPerIP(cfg.MaxConnectionsPerIP); err != nil {
+			return nil, Binding{}, err
+		}
+		perIP = cfg.MaxConnectionsPerIP
+	}
 	manager, err := connmgr.NewConnManager(hostConns*3/4, hostConns)
 	if err != nil {
 		return nil, Binding{}, err
 	}
-	resources, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(hostResourceLimits(hostConns, rcmgr.DefaultLimits.AutoScale())))
+	resources, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(hostResourceLimits(hostConns, rcmgr.DefaultLimits.AutoScale())), perIPLimits(perIP)...)
 	if err != nil {
 		_ = manager.Close()
 		return nil, Binding{}, err
