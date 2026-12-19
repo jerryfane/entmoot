@@ -87,7 +87,6 @@ type LiveRouter struct {
 	// closeStaleWebRTCConns.
 	staleConns network.Notifiee
 	stats      *gossipStats
-	ctx        context.Context
 	cancel     context.CancelFunc
 	closeOnce  sync.Once
 
@@ -162,7 +161,7 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 		return nil, fmt.Errorf("libp2p: create GossipSub: %w", err)
 	}
 	staleConns := closeStaleWebRTCConns(h)
-	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, stats: stats, ctx: routerCtx, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
+	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, stats: stats, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
 	h.SetStreamHandler(FeedProtocol, router.handleFeed)
 	go router.resyncLoop(routerCtx, refusedResyncInterval)
 	return router, nil
@@ -213,8 +212,8 @@ func (r *LiveRouter) AddGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, 
 	r.groupsMu.Lock()
 	r.groups[cfg.GroupID] = group
 	r.groupsMu.Unlock()
-	// peers that announced this topic before the node had it were refused
-	go r.resyncRefused(r.ctx)
+	// members that announced this topic before the node had it were refused
+	go r.resyncNewGroup(liveCtx, topicName, cfg.Group, lateSubscriptionGrace)
 	return group, nil
 }
 
@@ -646,7 +645,9 @@ func (f *memberSubscriptionFilter) FilterIncomingSubscriptions(remote peer.ID, s
 			filtered = append(filtered, subscription)
 		case !subscription.GetSubscribe():
 			f.refused.forget(remote, topic)
-		case isGroupTopic(topic) && !browserOnly(f.host, remote):
+		case f.CanSubscribe(topic) && !browserOnly(f.host, remote):
+			// a group this node has, from a peer not (yet) a member here; a refused
+			// group the node does not have yet is caught when it adds the group
 			f.refused.note(remote, topic)
 		}
 	}

@@ -2,13 +2,14 @@ package libp2ptransport
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+
+	"entmoot/pkg/entmoot/membership"
 )
 
 // A SUBSCRIBE this node refuses, because it does not have the group yet or
@@ -18,16 +19,19 @@ import (
 // by itself), so the node that adds a group after its peers never holds their
 // subscriptions and gossip between them flows one way or not at all.
 //
-// So the filter notes what it refused from native peers, and once such a
-// subscription would be accepted, the router restarts its session with the
-// peer: closing the connection and dialling again makes both sides announce
-// their subscriptions afresh, now checked against what each holds. The filter
-// itself stays members-only: gossipsub flood-publishes the node's own messages
-// to every subscriber without asking the peer filter.
+// So once such a subscription would be accepted, the router restarts its
+// session with the peer: closing the connection and dialling again makes both
+// sides announce their subscriptions afresh, now checked against what each
+// holds. Two cases: a group added after its members connected (after adding
+// it, every connected native member that the node holds no subscription from
+// gets a restart), and a peer that becomes a member later (the filter notes
+// refusals for the groups the node has, and the router looks at them on a
+// timer). The filter itself stays members-only: gossipsub flood-publishes the
+// node's own messages to every subscriber without asking the peer filter.
 
 const (
-	groupTopicPrefix = "/entmoot/group/2/"
-	// maxRefusedTopicsPerPeer and maxRefusedPeers bound what the filter notes.
+	// maxRefusedTopicsPerPeer and maxRefusedPeers bound what the filter notes;
+	// it notes only the groups this node has.
 	maxRefusedTopicsPerPeer = 8
 	maxRefusedPeers         = 256
 	// sessionRestartInterval is the least time between two restarts of the
@@ -37,9 +41,15 @@ const (
 )
 
 // refusedResyncInterval is how often the router looks for refused
-// subscriptions that would now be accepted (a roster change); adding a group
-// looks at once. A variable so tests can shorten it.
+// subscriptions that would now be accepted (a roster change). A variable so
+// tests can shorten it.
 var refusedResyncInterval = 10 * time.Second
+
+// lateSubscriptionGrace is how long after adding a group the router waits for
+// its members' subscriptions before restarting the session with those it does
+// not hold: members that join the topic after us announce it themselves, and a
+// join's own reconnect re-announces.
+var lateSubscriptionGrace = 2 * time.Second
 
 type refusedSubs struct {
 	mu        sync.Mutex
@@ -115,10 +125,6 @@ func (s *refusedSubs) claimRestart(p peer.ID, now time.Time) bool {
 	return true
 }
 
-func isGroupTopic(topic string) bool {
-	return strings.HasPrefix(topic, groupTopicPrefix)
-}
-
 // browserOnly reports whether every connection to p is WebRTC-direct, as a
 // browser's are.
 func browserOnly(h host.Host, p peer.ID) bool {
@@ -165,6 +171,26 @@ func (r *LiveRouter) resyncRefused(ctx context.Context) {
 			restart = true
 		}
 		if restart && refused.claimRestart(p, time.Now()) {
+			go r.restartSession(ctx, p)
+		}
+	}
+}
+
+// resyncNewGroup restarts, after grace, the session with each connected
+// native member of a group just added whose subscription the node does not
+// hold: one it announced before the node had the group was refused.
+func (r *LiveRouter) resyncNewGroup(ctx context.Context, topic string, group *membership.Group, grace time.Duration) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(grace):
+	}
+	held := r.pubsub.ListPeers(topic)
+	for _, p := range r.host.Network().Peers() {
+		if holdsSubscription(held, p) || browserOnly(r.host, p) || !peerIsMember(r.host, group, p) {
+			continue
+		}
+		if r.filter.refused.claimRestart(p, time.Now()) {
 			go r.restartSession(ctx, p)
 		}
 	}
