@@ -24,7 +24,7 @@ func RequestHistoryPage(ctx context.Context, h host.Host, remote peer.AddrInfo, 
 	if request.Mode == "bodies" || request.Mode == "recent" {
 		limit = maxHistoryBodyBytes
 	}
-	if err := requestResponse(ctx, h, remote, HistoryProtocol, request, maxSyncRequestBytes, &response, limit); err != nil {
+	if err := requestResponse(ctx, h, remote, HistoryProtocol, request, maxHistoryRequestBytes, &response, limit); err != nil {
 		return response, err
 	}
 	if response.RequestID != request.RequestID || response.GroupID != request.GroupID || response.Version != 2 {

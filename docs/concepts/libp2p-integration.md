@@ -50,11 +50,12 @@ with `{"version":1,"ok":true}`, or `{"error":...}` and closes, then sends one
 topics match, as it accepts it. A client that falls behind loses the oldest of
 256 queued messages and is told `{"dropped":N}`. To fill a gap, after
 connecting or after a drop, it asks `/entmoot/history/2` for mode `recent` with
-the same `topics` (the whole request at most 8 KiB) and a `limit` up to 256
-(default 64): the newest matching messages, oldest first. A peer may hold 4
-feeds per group on a node. The client still publishes on the group topic; nodes
-accept and relay a message from a peer that is not subscribed exactly as from
-one that is.
+the same `topics` (the whole request at most 20 KiB) and a `limit` up to 256
+(default 64): the newest matching messages, oldest first. Patterns that match
+many messages are searched among the group's newest 16,384 messages only.
+A peer may hold 4 feeds per group on a node. The client still publishes on
+the group topic; nodes accept and relay a message from a peer that is not
+subscribed exactly as from one that is.
 
 Application authorization remains separate from secure transport. A valid
 libp2p connection is not group membership; the remote PeerID must bind to a

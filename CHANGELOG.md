@@ -36,6 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with 2,000 recent presence messages a pass went from about 107 ms to
   10 ms (#316).
 
+### Fixed
+
+- A node whose topic rules prune messages that another keeper still holds
+  no longer downloads and refuses the same bodies on every catch-up pass
+  (#305).
+- A live message that names a membership record instead of a checkpoint
+  as its roster head is refused when it arrives. Before, it was stored, and
+  then refused by every node catching up from this one (#291).
+
 ## [1.5.109] - 2026-12-18
 
 ### Added

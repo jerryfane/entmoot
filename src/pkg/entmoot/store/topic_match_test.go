@@ -115,8 +115,11 @@ func TestLatestEncodedMatchingSearchesTopicIndex(t *testing.T) {
 			patterns = append(patterns, fmt.Sprintf("world/hello/%d,%d", x, z))
 		}
 	}
-	query, args := topicMatchQuery(gid, mustTopicSet(t, patterns...))
-	plan := explainQueryPlan(t, db, query, args...)
+	terms, args, narrowed := topicMatchTerms(mustTopicSet(t, patterns...))
+	if !narrowed {
+		t.Fatal("patterns with literal prefixes were not narrowed")
+	}
+	plan := explainQueryPlan(t, db, topicIndexQuery(terms), append([]any{gid[:]}, args...)...)
 	joined := strings.Join(plan, "\n")
 	if !strings.Contains(joined, "idx_topic_lookup") {
 		t.Fatalf("plan does not search idx_topic_lookup:\n%s", joined)
@@ -125,6 +128,62 @@ func TestLatestEncodedMatchingSearchesTopicIndex(t *testing.T) {
 		if strings.HasPrefix(step, "SCAN ") {
 			t.Fatalf("plan scans a table:\n%s", joined)
 		}
+	}
+	count := strings.Join(explainQueryPlan(t, db, topicCountQuery(terms), append(args, 10)...), "\n")
+	if !strings.Contains(count, "COVERING INDEX idx_topic_lookup") {
+		t.Fatalf("candidate count does not read only idx_topic_lookup:\n%s", count)
+	}
+	// The walk must stream newest first so it can stop at its limit: a sort
+	// would read the whole group first.
+	walk := strings.Join(explainQueryPlan(t, db, topicWalkQuery, gid[:]), "\n")
+	if !strings.Contains(walk, "idx_messages_group_latest") || strings.Contains(walk, "TEMP B-TREE") {
+		t.Fatalf("walk plan does not stream idx_messages_group_latest:\n%s", walk)
+	}
+}
+
+// Work per request is bounded whatever the group's size (#322). Patterns
+// that match many messages walk only the newest scan-cap messages; patterns
+// with few candidates go through the topic index and reach any age.
+func TestLatestEncodedMatchingBoundsItsWork(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	gid := randGroupID(t)
+	put := func(timestamp int64, topics ...string) {
+		message := mkMsg(t, gid, testAuthor(1, 1), timestamp, fmt.Sprintf("m%d", timestamp))
+		message.Topics = topics
+		message.ID = canonical.MessageID(message)
+		if _, err := s.Put(ctx, gid, message); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(1, "rare/old")
+	for timestamp := int64(2); timestamp <= 40; timestamp++ {
+		put(timestamp, fmt.Sprintf("world/hello/%d", timestamp%5))
+	}
+	const indexCap, scanCap = 8, 16
+	count := func(limit int, patterns ...string) int {
+		t.Helper()
+		bodies, err := s.latestEncodedMatching(ctx, gid, mustTopicSet(t, patterns...), limit, indexCap, scanCap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(bodies)
+	}
+	if got := count(64, "world/#"); got != scanCap {
+		t.Fatalf("world/# over 39 matches returned %d, want the %d the walk may scan", got, scanCap)
+	}
+	if got := count(4, "world/#"); got != 4 {
+		t.Fatalf("world/# limit 4 returned %d", got)
+	}
+	if got := count(64, "rare/old"); got != 1 {
+		t.Fatalf("a sparse exact topic older than the scan cap returned %d, want 1", got)
+	}
+	if got := count(64, "+/old"); got != 0 {
+		t.Fatalf("a pattern without a literal prefix reached past the scan cap: %d", got)
 	}
 }
 

@@ -28,10 +28,13 @@ import (
 
 const (
 	maxSyncRequestBytes = 8 << 10
-	maxHistoryListBytes = 128 << 10
-	maxHistoryBodyBytes = 384 << 10
-	maxSyncPageItems    = 1024
-	maxHistoryBodyItems = 64
+	// maxHistoryRequestBytes fits a "recent" request with the patterns a feed
+	// accepts.
+	maxHistoryRequestBytes = maxFeedRequestBytes
+	maxHistoryListBytes    = 128 << 10
+	maxHistoryBodyBytes    = 384 << 10
+	maxSyncPageItems       = 1024
+	maxHistoryBodyItems    = 64
 	// A "recent" history answer holds defaultRecentItems unless the request
 	// asks for up to maxRecentItems.
 	defaultRecentItems = 64
@@ -321,7 +324,7 @@ func (s *SyncServer) handleHistory(stream network.Stream) {
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
 	var request HistorySyncRequest
-	if err := decodeJSONLimit(stream, maxSyncRequestBytes, &request); err != nil {
+	if err := decodeJSONLimit(stream, maxHistoryRequestBytes, &request); err != nil {
 		s.writeHistory(stream, HistorySyncResponse{Version: 2, Error: SyncMalformed}, maxHistoryListBytes)
 		return
 	}
@@ -509,7 +512,9 @@ func (s *SyncServer) handleHistoryRecent(stream network.Stream, request HistoryS
 		s.writeHistory(stream, response, maxHistoryBodyBytes)
 		return
 	}
-	bodies, err := matching.LatestEncodedMatching(context.Background(), request.GroupID, patterns, boundedLimit(request.Limit, defaultRecentItems, maxRecentItems))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bodies, err := matching.LatestEncodedMatching(ctx, request.GroupID, patterns, boundedLimit(request.Limit, defaultRecentItems, maxRecentItems))
 	if err != nil {
 		response.Error = SyncInternal
 		s.writeHistory(stream, response, maxHistoryBodyBytes)

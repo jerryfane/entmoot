@@ -22,6 +22,7 @@ import (
 	"entmoot/pkg/entmoot/signing"
 	"entmoot/pkg/entmoot/store"
 	"entmoot/pkg/entmoot/store/storetest"
+	"entmoot/pkg/entmoot/topic"
 )
 
 func signedTopicMessage(t *testing.T, identity *keystore.Identity, group *membership.Group, groupID entmoot.GroupID, timestamp int64, content string, topics ...string) entmoot.Message {
@@ -229,18 +230,45 @@ func TestFeedQueueDropsOldestAndCountsThem(t *testing.T) {
 	for i := range sent {
 		feed.push([]byte(fmt.Sprintf("%d\n", i)))
 	}
-	_, pending, dropped, _ := feed.take()
-	if dropped != sent-feedQueueLength || len(pending) != feedQueueLength {
-		t.Fatalf("kept %d, dropped %d of %d", len(pending), dropped, sent)
+	drain := func() (lines []string) {
+		for {
+			line, _ := feed.next()
+			if line == nil {
+				return lines
+			}
+			lines = append(lines, string(line))
+		}
 	}
-	if first := string(pending[0]); first != fmt.Sprintf("%d\n", sent-feedQueueLength) {
-		t.Fatalf("oldest kept frame is %q", first)
+	lines := drain()
+	if len(lines) != feedQueueLength+1 || lines[0] != `{"dropped":44}`+"\n" {
+		t.Fatalf("drained %d lines starting %q, want the drop notice and %d messages", len(lines), lines[0], feedQueueLength)
+	}
+	if lines[1] != fmt.Sprintf("%d\n", sent-feedQueueLength) {
+		t.Fatalf("oldest kept frame is %q", lines[1])
 	}
 	big := make([]byte, feedQueueBytes/2+1)
 	feed.push(big)
 	feed.push(big)
-	if _, pending, dropped, _ := feed.take(); len(pending) != 1 || dropped != 1 {
-		t.Fatalf("over the byte cap: kept %d, dropped %d", len(pending), dropped)
+	if lines := drain(); len(lines) != 2 || lines[0] != `{"dropped":1}`+"\n" {
+		t.Fatalf("over the byte cap drained %d lines, first %.20q", len(lines), lines[0])
+	}
+}
+
+// A slow reader is popped one line at a time: messages that arrive while it
+// reads still push out the oldest queued ones, and the client is told.
+func TestFeedQueueKeepsDroppingWhileTheClientReads(t *testing.T) {
+	feed := &liveFeed{wake: make(chan struct{}, 1)}
+	for i := range feedQueueLength {
+		feed.push([]byte(fmt.Sprintf("%d\n", i)))
+	}
+	if line, _ := feed.next(); string(line) != "0\n" {
+		t.Fatalf("first line %q", line)
+	}
+	for i := range 10 {
+		feed.push([]byte(fmt.Sprintf("late %d\n", i)))
+	}
+	if line, _ := feed.next(); string(line) != `{"dropped":9}`+"\n" {
+		t.Fatalf("after falling behind the next line is %q, want the drop notice", line)
 	}
 }
 
@@ -359,6 +387,15 @@ func TestHistoryRecentAnswersNewestMatchingMessages(t *testing.T) {
 	if want := "cell 2,signal,cell 3"; strings.Join(got, ",") != want {
 		t.Fatalf("recent answered %q, want %q", strings.Join(got, ","), want)
 	}
+	// A feed accepts 64 patterns of up to 256 bytes; a recent request must
+	// carry the same set (#323).
+	long := []string{"world/hello/1,1"}
+	for len(long) < MaxFeedTopics {
+		long = append(long, fmt.Sprintf("world/%s/%d/+", strings.Repeat("x", 120), len(long)))
+	}
+	if response, err := recent(1, long...); err != nil || len(response.Messages) != 1 {
+		t.Fatalf("recent with %d long patterns: %d messages, err %v", len(long), len(response.Messages), err)
+	}
 	if _, err := recent(3, "world/#/x"); err == nil || !strings.Contains(err.Error(), string(SyncMalformed)) {
 		t.Fatalf("bad pattern: err %v, want malformed", err)
 	}
@@ -372,3 +409,48 @@ func TestHistoryRecentAnswersNewestMatchingMessages(t *testing.T) {
 }
 
 var _ store.TopicMatchStore = (*store.SQLite)(nil)
+
+// A live message held for a roster head this node had not synced reaches
+// feeds when it is drained, as it reaches subscribers' stores: the validator
+// never handed it to them (#324).
+func TestDrainedQuarantineReachesFeeds(t *testing.T) {
+	f := newQuarantineFixture(t)
+	f.group.feeds = make(map[*liveFeed]struct{})
+	f.group.feedsPerPeer = make(map[peer.ID]int)
+	feed, ok := f.group.addFeed("client", mustTopicSet(t, "live"))
+	if !ok {
+		t.Fatal("feed refused")
+	}
+	newcomer := mustIdentity(t)
+	f.admitAhead(t, newcomer)
+	ahead := f.checkpointAhead(t)
+	message := f.signedAt(t, newcomer, ahead.ID, "held, then drained")
+	if got := f.ingest(t, newcomer, message); got != pubsub.ValidationIgnore {
+		t.Fatalf("validation = %v, want ignore", got)
+	}
+	if line, _ := feed.next(); line != nil {
+		t.Fatalf("a held message reached the feed before it was accepted: %q", line)
+	}
+	f.syncLocal(t, []membership.Checkpoint{ahead}, nil)
+	if ingested, _ := f.group.DrainQuarantine(context.Background()); ingested != 1 {
+		t.Fatalf("drained %d", ingested)
+	}
+	line, _ := feed.next()
+	var frame FeedFrame
+	if err := json.Unmarshal(line, &frame); err != nil {
+		t.Fatalf("feed line %q: %v", line, err)
+	}
+	var got entmoot.Message
+	if err := json.Unmarshal(frame.Message, &got); err != nil || got.ID != message.ID {
+		t.Fatalf("feed delivered %q (err %v), want the drained message", frame.Message, err)
+	}
+}
+
+func mustTopicSet(t *testing.T, patterns ...string) *topic.Set {
+	t.Helper()
+	set, err := topic.NewSet(patterns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
