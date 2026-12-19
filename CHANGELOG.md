@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Nodes of one group now hold each other's subscriptions whatever order
+  they start in. A node dropped a peer's subscription that arrived before it
+  had added the group, or before it knew the peer as a member, and the peer
+  never sent it again, so gossip between nodes flowed one way or not at all
+  (in feed mode, players on different nodes did not see each other). The
+  node now restarts its connection with such a peer once it would accept the
+  subscription, so both sides announce theirs again.
+
 ## [1.5.110] - 2026-12-19
 
 ### Added
