@@ -111,7 +111,13 @@ func VerifyLiveAuthor(group *membership.Group, message entmoot.Message, now time
 		// error either: membership is a set, so a member at an older
 		// checkpoint is still a member unless a record says otherwise. That
 		// is checked below, by looking the author up in current state.
-		if !group.HasCheckpoint(*message.RosterHead) && !group.HasRecord(*message.RosterHead) {
+		if group.HasRecord(*message.RosterHead) {
+			// A record is not a checkpoint. The historical rule, which
+			// catch-up applies, cannot place it either, so accepting it here
+			// would store a message no member catching up from us accepts.
+			return fmt.Errorf("%w: live head %s is a membership record, not a checkpoint", entmoot.ErrNotMember, message.RosterHead)
+		}
+		if !group.HasCheckpoint(*message.RosterHead) {
 			// Only report a gap for a message that is at least internally
 			// authentic. Without this, unsigned junk naming a fabricated head
 			// would be indistinguishable from a real race and would occupy a

@@ -418,3 +418,31 @@ func TestDrainDeliversHeldMessagesInArrivalOrder(t *testing.T) {
 		}
 	}
 }
+
+// A message names the checkpoint its author held. A membership record is not
+// one: the historical rule, which catch-up and the quarantine drain apply,
+// cannot place it, so the live rule must refuse it too rather than store a
+// message no node catching up from here would accept (#291).
+func TestMessageNamingARecordIsRefusedOnEveryPath(t *testing.T) {
+	f := newQuarantineFixture(t)
+	newcomer := mustIdentity(t)
+	join := f.admitAhead(t, newcomer)
+	held := f.signedAt(t, newcomer, join.ID, "named the join record before we had it")
+	// Before the record arrives the head is indistinguishable from a gap.
+	if got := f.ingest(t, newcomer, held); got != pubsub.ValidationIgnore {
+		t.Fatalf("validation of a message naming an unknown record = %v, want ignore", got)
+	}
+	f.syncLocal(t, nil, []membership.Record{join})
+	fresh := f.signedAt(t, newcomer, join.ID, "named the join record after we had it")
+	if got := f.ingest(t, newcomer, fresh); got != pubsub.ValidationReject {
+		t.Fatalf("validation of a message naming a held record = %v, want reject", got)
+	}
+	if ingested, dropped := f.group.DrainQuarantine(context.Background()); ingested != 0 || dropped != 1 {
+		t.Fatalf("drained %d dropped %d after sync, want 0 and 1", ingested, dropped)
+	}
+	for _, message := range []entmoot.Message{held, fresh} {
+		if has, err := f.store.Has(context.Background(), f.groupID, message.ID); err != nil || has {
+			t.Fatalf("message naming a record was stored: has=%t err=%v", has, err)
+		}
+	}
+}

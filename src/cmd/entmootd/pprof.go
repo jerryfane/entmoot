@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -53,9 +52,10 @@ func loopbackHostOnly(next http.Handler) http.Handler {
 	})
 }
 
-// startPprof serves net/http/pprof on addr until ctx ends. Mutex and block
-// profiling are switched on at a low sampling rate only when it is enabled.
-func startPprof(ctx context.Context, addr string) (func(), error) {
+// startPprof serves net/http/pprof on addr until the returned stop is called.
+// Mutex and block profiling are switched on at a low sampling rate only when
+// it is enabled.
+func startPprof(addr string) (func(), error) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -73,10 +73,6 @@ func startPprof(ctx context.Context, addr string) (func(), error) {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Warn("pprof: serve", slog.String("err", err.Error()))
 		}
-	}()
-	go func() {
-		<-ctx.Done()
-		_ = server.Close()
 	}()
 	slog.Info("pprof: serving", slog.String("addr", listener.Addr().String()))
 	return func() { _ = server.Close() }, nil

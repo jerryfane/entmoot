@@ -24,7 +24,7 @@ func RequestHistoryPage(ctx context.Context, h host.Host, remote peer.AddrInfo, 
 	if request.Mode == "bodies" || request.Mode == "recent" {
 		limit = maxHistoryBodyBytes
 	}
-	if err := requestResponse(ctx, h, remote, HistoryProtocol, request, maxSyncRequestBytes, &response, limit); err != nil {
+	if err := requestResponse(ctx, h, remote, HistoryProtocol, request, maxHistoryRequestBytes, &response, limit); err != nil {
 		return response, err
 	}
 	if response.RequestID != request.RequestID || response.GroupID != request.GroupID || response.Version != 2 {
@@ -137,6 +137,33 @@ type KeeperProgress struct {
 type HistorySyncState struct {
 	groupID entmoot.GroupID
 	keepers map[peer.ID]*keeperSyncState
+	refused refusedIDs
+}
+
+// refusedIDs remembers the identifiers the local store refused as pruned.
+// A topic rule prunes without a tombstone, so a keeper without the rule
+// lists those messages every pass, and without this the client would fetch,
+// verify and refuse each body again each time (#305). It holds up to
+// 2*refusedGeneration ids in two generations; filling the current one drops
+// the older, so an id a changed rule would now keep is fetched again after
+// at most that many refusals.
+type refusedIDs struct {
+	current, previous map[entmoot.MessageID]struct{}
+}
+
+const refusedGeneration = 1 << 15
+
+func (r *refusedIDs) add(id entmoot.MessageID) {
+	if len(r.current) >= refusedGeneration || r.current == nil {
+		r.previous, r.current = r.current, make(map[entmoot.MessageID]struct{})
+	}
+	r.current[id] = struct{}{}
+}
+
+func (r *refusedIDs) has(id entmoot.MessageID) bool {
+	_, inCurrent := r.current[id]
+	_, inPrevious := r.previous[id]
+	return inCurrent || inPrevious
 }
 
 type keeperSyncState struct {
@@ -239,6 +266,7 @@ func SyncFromKeepers(
 	if state.keepers == nil || state.groupID != groupID {
 		state.groupID = groupID
 		state.keepers = make(map[peer.ID]*keeperSyncState)
+		state.refused = refusedIDs{}
 	}
 	for id := range state.keepers {
 		present := false
@@ -266,7 +294,7 @@ func SyncFromKeepers(
 			state.keepers[keeper.ID] = cursor
 		}
 		keeperCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := syncFromKeeper(keeperCtx, h, groupID, keeper, destination, validate, keeperIndex, &item, cursor)
+		err := syncFromKeeper(keeperCtx, h, groupID, keeper, destination, validate, keeperIndex, &item, cursor, &state.refused)
 		cancel()
 		if err != nil {
 			item.Err = err
@@ -284,7 +312,7 @@ func SyncFromKeepers(
 	return progress
 }
 
-func syncFromKeeper(ctx context.Context, h host.Host, groupID entmoot.GroupID, keeper peer.AddrInfo, destination store.MessageStore, validate func(entmoot.Message, *merkle.Proof) error, keeperIndex int, progress *KeeperProgress, cursor *keeperSyncState) error {
+func syncFromKeeper(ctx context.Context, h host.Host, groupID entmoot.GroupID, keeper peer.AddrInfo, destination store.MessageStore, validate func(entmoot.Message, *merkle.Proof) error, keeperIndex int, progress *KeeperProgress, cursor *keeperSyncState, refused *refusedIDs) error {
 	const transferBudget = 16 << 20
 	// An honest keeper serves a request without a token or generation, so a
 	// page needs at most a fresh-token and a fresh-generation retry; a keeper
@@ -350,6 +378,10 @@ func syncFromKeeper(ctx context.Context, h host.Host, groupID entmoot.GroupID, k
 					return err
 				}
 				if has {
+					continue
+				}
+				if refused.has(id) {
+					progress.PrunedLocally++
 					continue
 				}
 				// A message this node pruned on purpose is absent, not
@@ -441,6 +473,7 @@ func syncFromKeeper(ctx context.Context, h host.Host, groupID entmoot.GroupID, k
 					// insertion. Refusing it is correct; aborting the sync over
 					// it is not.
 					if errors.Is(err, store.ErrPruned) {
+						refused.add(message.ID)
 						progress.PrunedLocally++
 						continue
 					}

@@ -113,12 +113,32 @@ func (f *liveFeed) signal() {
 	}
 }
 
-func (f *liveFeed) take() (controls, pending [][]byte, dropped uint64, final bool) {
+// next pops the next line to write: answers first, then a drop notice, then
+// the oldest queued message. Popping one at a time keeps the rest in the
+// queue, where newer messages still push the oldest out while a slow client
+// reads. last reports that the line closes the feed.
+func (f *liveFeed) next() (line []byte, last bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	controls, pending, dropped, final = f.controls, f.pending, f.dropped, f.final
-	f.controls, f.pending, f.pendingBytes, f.dropped = nil, nil, 0, 0
-	return controls, pending, dropped, final
+	switch {
+	case len(f.controls) > 0:
+		line = f.controls[0]
+		f.controls = f.controls[1:]
+		return line, f.final && len(f.controls) == 0
+	case f.final:
+		return nil, true
+	case f.dropped > 0:
+		encoded, _ := json.Marshal(FeedFrame{Dropped: f.dropped})
+		f.dropped = 0
+		return append(encoded, '\n'), false
+	case len(f.pending) > 0:
+		line = f.pending[0]
+		f.pending[0] = nil
+		f.pending = f.pending[1:]
+		f.pendingBytes -= len(line)
+		return line, false
+	}
+	return nil, false
 }
 
 // encodeFeedMessage frames a message's accepted bytes, compacted onto one
@@ -244,27 +264,38 @@ func (r *LiveRouter) handleFeed(stream network.Stream) {
 			continue
 		case <-feed.wake:
 		}
-		controls, pending, dropped, final := feed.take()
-		_ = stream.SetWriteDeadline(time.Now().Add(feedWriteTimeout))
-		for _, frame := range controls {
-			_, _ = writer.Write(frame)
-		}
-		if !final {
-			if dropped > 0 {
-				encoded, _ := json.Marshal(FeedFrame{Dropped: dropped})
-				_, _ = writer.Write(append(encoded, '\n'))
+		// Each line gets its own deadline: a client that reads slowly but
+		// steadily falls behind and is told what it lost, and only one that
+		// stops reading is reset.
+		for written := 0; ; written++ {
+			var line []byte
+			var last bool
+			if written < feedQueueLength {
+				line, last = feed.next()
+			} else {
+				// Let the select above see a closing group or a membership
+				// check; the wake brings us back to the rest.
+				feed.signal()
 			}
-			for _, frame := range pending {
-				_, _ = writer.Write(frame)
+			if line != nil {
+				_ = stream.SetWriteDeadline(time.Now().Add(feedWriteTimeout))
+				if _, err := writer.Write(line); err != nil {
+					_ = stream.Reset()
+					return
+				}
 			}
-		}
-		if err := writer.Flush(); err != nil {
-			_ = stream.Reset()
-			return
-		}
-		if final {
-			_ = stream.Close()
-			return
+			if line == nil || last {
+				_ = stream.SetWriteDeadline(time.Now().Add(feedWriteTimeout))
+				if err := writer.Flush(); err != nil {
+					_ = stream.Reset()
+					return
+				}
+				if last {
+					_ = stream.Close()
+					return
+				}
+				break
+			}
 		}
 	}
 }

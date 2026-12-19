@@ -2,6 +2,7 @@ package libp2ptransport
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"sync"
 	"time"
@@ -174,6 +175,11 @@ func (g *LiveGroup) DrainQuarantine(ctx context.Context) (ingested int, dropped 
 			continue
 		}
 		ingested++
+		// Feeds get it now: the envelope was ignored on arrival, so the
+		// validator never handed it to them.
+		if data, err := json.Marshal(message); err == nil {
+			g.deliverToFeeds(message.Topics, data)
+		}
 		if g.cfg.OnIngest != nil {
 			g.cfg.OnIngest(message)
 		}
