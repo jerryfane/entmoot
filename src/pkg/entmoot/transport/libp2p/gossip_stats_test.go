@@ -2,9 +2,11 @@ package libp2ptransport
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
+	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/store"
 	"entmoot/pkg/entmoot/store/storetest"
@@ -91,6 +93,9 @@ func TestGossipStatsCountsRealGossip(t *testing.T) {
 	}
 	waitForStoredMessage(t, ctx, stores[1], groupID, message.ID)
 
+	if got, want := routers[0].TopicStats(), map[entmoot.GroupID]TopicStats{groupID: {Subscribers: 1, ConnectedMembers: 1}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("TopicStats() = %+v, want %+v", got, want)
+	}
 	sent := routers[0].TakeGossipStats()
 	if sent.MessagesSent < 1 || sent.WritersOpened < 1 || sent.RPCsDropped != 0 {
 		t.Fatalf("sender stats = %+v, want the message sent on an opened writer and nothing dropped", sent)
