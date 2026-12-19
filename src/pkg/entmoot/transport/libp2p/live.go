@@ -88,6 +88,10 @@ type LiveRouter struct {
 	staleConns network.Notifiee
 	cancel     context.CancelFunc
 	closeOnce  sync.Once
+
+	// groups are the live groups a feed may follow.
+	groupsMu sync.RWMutex
+	groups   map[entmoot.GroupID]*LiveGroup
 }
 
 // LiveGroup owns one authorized topic on its host's shared GossipSub router.
@@ -98,6 +102,7 @@ type LiveGroup struct {
 	topicName    string
 	topic        *pubsub.Topic
 	subscription *pubsub.Subscription
+	ctx          context.Context
 	cancel       context.CancelFunc
 	done         chan struct{}
 	quarantine   *rosterAheadQuarantine
@@ -112,6 +117,11 @@ type LiveGroup struct {
 	// outstanding holds deferred messages whose Put has not returned.
 	outstanding map[entmoot.MessageID]struct{}
 	flushes     sync.WaitGroup
+
+	// feeds are the open FeedProtocol streams following this group.
+	feedsMu      sync.RWMutex
+	feeds        map[*liveFeed]struct{}
+	feedsPerPeer map[peer.ID]int
 }
 
 func GroupTopic(groupID entmoot.GroupID) string {
@@ -148,7 +158,9 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 		return nil, fmt.Errorf("libp2p: create GossipSub: %w", err)
 	}
 	staleConns := closeStaleWebRTCConns(h)
-	return &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, cancel: cancel}, nil
+	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
+	h.SetStreamHandler(FeedProtocol, router.handleFeed)
+	return router, nil
 }
 
 func (r *LiveRouter) AddGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, error) {
@@ -164,7 +176,11 @@ func (r *LiveRouter) AddGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, 
 		return nil, fmt.Errorf("libp2p: group topic is already active")
 	}
 	liveCtx, cancel := context.WithCancel(ctx)
-	group := &LiveGroup{cfg: cfg, router: r, topicName: topicName, cancel: cancel, done: make(chan struct{}), quarantine: newRosterAheadQuarantine(cfg.Now)}
+	group := &LiveGroup{
+		cfg: cfg, router: r, topicName: topicName, ctx: liveCtx, cancel: cancel, done: make(chan struct{}),
+		quarantine: newRosterAheadQuarantine(cfg.Now),
+		feeds:      make(map[*liveFeed]struct{}), feedsPerPeer: make(map[peer.ID]int),
+	}
 	if err := r.pubsub.RegisterTopicValidator(topicName, group.validate,
 		pubsub.WithValidatorConcurrency(8)); err != nil {
 		r.filter.remove(topicName)
@@ -189,6 +205,9 @@ func (r *LiveRouter) AddGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, 
 	group.topic = topic
 	group.subscription = subscription
 	go group.consume(liveCtx)
+	r.groupsMu.Lock()
+	r.groups[cfg.GroupID] = group
+	r.groupsMu.Unlock()
 	return group, nil
 }
 
@@ -213,6 +232,7 @@ func (r *LiveRouter) Close() error {
 		return nil
 	}
 	r.closeOnce.Do(func() {
+		r.host.RemoveStreamHandler(FeedProtocol)
 		r.host.Network().StopNotify(r.staleConns)
 		r.cancel()
 	})
@@ -271,6 +291,7 @@ func (g *LiveGroup) validate(_ context.Context, _ peer.ID, envelope *pubsub.Mess
 	}
 	if g.cfg.CommitWindow > 0 && g.storeLater(message) {
 		// OnIngest fires from the flush, after the commit.
+		g.deliverToFeeds(message.Topics, envelope.Data)
 		return pubsub.ValidationAccept
 	}
 	inserted, err := g.cfg.Store.Put(context.Background(), g.cfg.GroupID, message)
@@ -278,6 +299,7 @@ func (g *LiveGroup) validate(_ context.Context, _ peer.ID, envelope *pubsub.Mess
 		return pubsub.ValidationReject
 	}
 	envelope.ValidatorData = validatedLiveMessage{message: message, inserted: inserted}
+	g.deliverToFeeds(message.Topics, envelope.Data)
 	return pubsub.ValidationAccept
 }
 
@@ -498,6 +520,11 @@ func (g *LiveGroup) authorizeAndStore(ctx context.Context, message entmoot.Messa
 func (g *LiveGroup) Close() error {
 	var closeErr error
 	g.closeOnce.Do(func() {
+		g.router.groupsMu.Lock()
+		if g.router.groups[g.cfg.GroupID] == g {
+			delete(g.router.groups, g.cfg.GroupID)
+		}
+		g.router.groupsMu.Unlock()
 		g.cancel()
 		g.subscription.Cancel()
 		closeErr = g.topic.Close()

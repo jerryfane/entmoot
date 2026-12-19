@@ -21,7 +21,7 @@ import (
 func RequestHistoryPage(ctx context.Context, h host.Host, remote peer.AddrInfo, request HistorySyncRequest) (HistorySyncResponse, error) {
 	var response HistorySyncResponse
 	limit := maxHistoryListBytes
-	if request.Mode == "bodies" {
+	if request.Mode == "bodies" || request.Mode == "recent" {
 		limit = maxHistoryBodyBytes
 	}
 	if err := requestResponse(ctx, h, remote, HistoryProtocol, request, maxSyncRequestBytes, &response, limit); err != nil {

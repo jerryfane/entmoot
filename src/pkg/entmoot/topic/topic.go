@@ -134,3 +134,80 @@ func Match(pattern, topic string) bool {
 	// All pattern segments consumed; topic must be exhausted for a match.
 	return len(patSegs) == len(topSegs)
 }
+
+// Set is a compiled list of patterns that reports whether a topic matches any
+// of them. Patterns without wildcards are looked up in a map, so a long list
+// of exact topics costs one lookup per topic.
+type Set struct {
+	patterns []string
+	exact    map[string]struct{}
+	wildcard [][]string
+}
+
+// NewSet compiles patterns, rejecting the first one ValidPattern rejects.
+func NewSet(patterns []string) (*Set, error) {
+	set := &Set{patterns: patterns, exact: make(map[string]struct{}, len(patterns))}
+	for _, pattern := range patterns {
+		if err := ValidPattern(pattern); err != nil {
+			return nil, err
+		}
+		if strings.ContainsAny(pattern, wildSingle+wildMulti) {
+			set.wildcard = append(set.wildcard, strings.Split(pattern, segSep))
+		} else {
+			set.exact[pattern] = struct{}{}
+		}
+	}
+	return set, nil
+}
+
+// Patterns returns the patterns the set was compiled from.
+func (s *Set) Patterns() []string { return s.patterns }
+
+// Match reports whether a well-formed topic matches any pattern in the set.
+// Unlike the package-level Match it does not validate topic: callers pass
+// topics of messages that were validated on the way in.
+func (s *Set) Match(topic string) bool {
+	if _, ok := s.exact[topic]; ok {
+		return true
+	}
+	for _, pattern := range s.wildcard {
+		if matchSegments(pattern, topic) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchAny reports whether any of topics matches the set.
+func (s *Set) MatchAny(topics []string) bool {
+	for _, topic := range topics {
+		if s.Match(topic) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchSegments is Match over a pattern already split into segments, walking
+// topic in place rather than splitting it.
+func matchSegments(pattern []string, topic string) bool {
+	remaining, exhausted := topic, false
+	for _, segment := range pattern {
+		if segment == wildMulti {
+			return true
+		}
+		if exhausted {
+			return false
+		}
+		current, rest, more := strings.Cut(remaining, segSep)
+		if more {
+			remaining = rest
+		} else {
+			exhausted = true
+		}
+		if segment != wildSingle && segment != current {
+			return false
+		}
+	}
+	return exhausted
+}
