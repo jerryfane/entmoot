@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -144,10 +145,11 @@ func checkDefaultListenPortFallback(t *testing.T, root, binary string, user *sys
 		return stdout
 	}
 	type info struct {
-		PeerID        string `json:"peer_id"`
-		EntmootPubKey string `json:"entmoot_pubkey"`
-		ListenPort    int    `json:"listen_port"`
-		Running       bool   `json:"running"`
+		PeerID        string   `json:"peer_id"`
+		EntmootPubKey string   `json:"entmoot_pubkey"`
+		ListenPort    int      `json:"listen_port"`
+		Addresses     []string `json:"addresses"`
+		Running       bool     `json:"running"`
 	}
 	readInfo := func(node string) (info, error) {
 		stdout, stderr, err := run(node, "info")
@@ -195,8 +197,9 @@ func checkDefaultListenPortFallback(t *testing.T, root, binary string, user *sys
 	// serve prints its event once the host is up and the control socket is
 	// listening.
 	var serving struct {
-		Event      string `json:"event"`
-		ListenPort int    `json:"listen_port"`
+		Event      string   `json:"event"`
+		ListenPort int      `json:"listen_port"`
+		Addresses  []string `json:"addresses"`
 	}
 	var raw []byte
 	for deadline := time.Now().Add(30 * time.Second); serving.Event == ""; {
@@ -221,6 +224,12 @@ func checkDefaultListenPortFallback(t *testing.T, root, binary string, user *sys
 	if err != nil || !founder.Running || founder.ListenPort != serving.ListenPort {
 		t.Fatalf("founder info %+v (%v), want running on listen_port %d", founder, err, serving.ListenPort)
 	}
+	dialable := fmt.Sprintf("/tcp/%d/p2p/%s", founder.ListenPort, founder.PeerID)
+	for source, addresses := range map[string][]string{"serve": serving.Addresses, "info": founder.Addresses} {
+		if !slices.ContainsFunc(addresses, func(address string) bool { return strings.HasSuffix(address, dialable) }) {
+			t.Fatalf("%s reports addresses %v, want one ending in %s", source, addresses, dialable)
+		}
+	}
 
 	joiner, err := readInfo("joiner")
 	if err != nil {
@@ -244,9 +253,10 @@ func checkDefaultListenPortFallback(t *testing.T, root, binary string, user *sys
 
 	stdout := mustRun("joiner", "join", invite)
 	var joined struct {
-		Event      string `json:"event"`
-		GroupID    string `json:"group_id"`
-		ListenPort int    `json:"listen_port"`
+		Event      string   `json:"event"`
+		GroupID    string   `json:"group_id"`
+		ListenPort int      `json:"listen_port"`
+		Addresses  []string `json:"addresses"`
 	}
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &joined); err != nil {
@@ -257,5 +267,9 @@ func checkDefaultListenPortFallback(t *testing.T, root, binary string, user *sys
 	}
 	if joined.ListenPort == 0 || joined.ListenPort == documentedDefaultPort {
 		t.Fatalf("join reports listen_port %d, want the OS-assigned port", joined.ListenPort)
+	}
+	dialable = fmt.Sprintf("/tcp/%d/p2p/%s", joined.ListenPort, joiner.PeerID)
+	if !slices.ContainsFunc(joined.Addresses, func(address string) bool { return strings.HasSuffix(address, dialable) }) {
+		t.Fatalf("join reports addresses %v, want one ending in %s", joined.Addresses, dialable)
 	}
 }

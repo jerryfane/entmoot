@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.112] - 2026-12-23
+
+### Added
+
+- `info` (while a daemon runs) and the `joined` and `serving` lines list the
+  node's full public addresses as `addresses`. A `webrtc-direct` address
+  includes its `/certhash`, so it can be pasted into a browser client as is.
+
 ## [1.5.111] - 2026-12-23
 
 ### Fixed
