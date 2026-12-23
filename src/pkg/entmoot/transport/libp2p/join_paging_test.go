@@ -27,7 +27,7 @@ func TestJoinGroupWithMembershipLargerThanOnePage(t *testing.T) {
 		name        string
 		checkpoints int  // signed after the first
 		pending     int  // records no checkpoint covers
-		siblings    bool // every checkpoint also has a losing one, sorted before it by id
+		siblings    bool // checkpoints also have a losing one, sorted before them by id
 		cutBySize   bool
 	}{
 		{name: "one page exactly", checkpoints: maxMembershipCheckpoints - 1},
@@ -141,7 +141,8 @@ func TestJoinGroupWithMembershipLargerThanOnePage(t *testing.T) {
 }
 
 // addLosingSibling stores a checkpoint of the winner's sequence that loses to it
-// for being dated earlier, and whose id sorts first.
+// for being dated earlier, and whose id sorts first. About one winner in 18 has
+// an id too low to find one, and then stays alone at its sequence.
 func addLosingSibling(t *testing.T, group *membership.Group, founder *keystore.Identity, winner membership.Checkpoint) {
 	t.Helper()
 	for earlier := int64(1); earlier < 18; earlier++ {
@@ -162,7 +163,6 @@ func addLosingSibling(t *testing.T, group *membership.Group, founder *keystore.I
 		}
 		return
 	}
-	t.Skip("no losing sibling happened to sort first")
 }
 
 // walkFromLastAnswer reads the whole membership like entmoot-lite's roster():
