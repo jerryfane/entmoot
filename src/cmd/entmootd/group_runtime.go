@@ -1434,6 +1434,18 @@ func (r *groupRuntime) drainHeldMessages(ctx context.Context, session *groupSess
 	}
 }
 
+// Addresses returns the full multiaddrs peers and invites get for this node:
+// announced ones if set, else those it listens on, each ending in /p2p and with
+// /certhash where a browser needs it.
+func (r *groupRuntime) Addresses() []string {
+	suffix := "/p2p/" + r.host.ID().String()
+	addresses := make([]string, 0, len(r.host.Addrs()))
+	for _, address := range r.host.Addrs() {
+		addresses = append(addresses, address.String()+suffix)
+	}
+	return addresses
+}
+
 func (r *groupRuntime) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

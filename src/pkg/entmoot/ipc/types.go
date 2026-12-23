@@ -386,9 +386,12 @@ type InfoResp struct {
 	PeerID        string           `json:"peer_id"`
 	EntmootPubKey []byte           `json:"entmoot_pubkey"`
 	ListenPort    uint16           `json:"listen_port"`
-	DataDir       string           `json:"data_dir"`
-	Groups        []GroupInfo      `json:"groups"`
-	Running       bool             `json:"running"`
+	// Addresses are the full multiaddrs peers and invites get for this node,
+	// each ending in /p2p. Empty when InfoResp.Running is false.
+	Addresses []string    `json:"addresses,omitempty"`
+	DataDir   string      `json:"data_dir"`
+	Groups    []GroupInfo `json:"groups"`
+	Running   bool        `json:"running"`
 }
 
 // GroupInfo summarises one joined group inside an InfoResp.

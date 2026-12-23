@@ -466,7 +466,7 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 	if opts.exitAfterLoad {
 		groups := runtime.ActiveGroupIDs()
 		members := groupRuntimeMemberCount(runtime, groups)
-		joinedEvent := groupDaemonEvent(opts.event, gf, listenPort, groups, members, buildJoinHealthSummary(rootCtx, runtime, rawStore, s.identity.PublicKey), sockPath)
+		joinedEvent := groupDaemonEvent(opts.event, gf, listenPort, runtime.Addresses(), groups, members, buildJoinHealthSummary(rootCtx, runtime, rawStore, s.identity.PublicKey), sockPath)
 		if data, err := json.Marshal(joinedEvent); err == nil {
 			fmt.Println(string(data))
 		}
@@ -510,7 +510,7 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 	// Emit the one-line "joined" event on stdout.
 	groups := runtime.ActiveGroupIDs()
 	members := groupRuntimeMemberCount(runtime, groups)
-	joinedEvent := groupDaemonEvent(opts.event, gf, listenPort, groups, members, buildJoinHealthSummary(rootCtx, runtime, rawStore, s.identity.PublicKey), sockPath)
+	joinedEvent := groupDaemonEvent(opts.event, gf, listenPort, runtime.Addresses(), groups, members, buildJoinHealthSummary(rootCtx, runtime, rawStore, s.identity.PublicKey), sockPath)
 	if data, err := json.Marshal(joinedEvent); err == nil {
 		fmt.Println(string(data))
 	}
@@ -537,7 +537,7 @@ func groupRuntimeMemberCount(runtime *groupRuntime, groups []entmoot.GroupID) in
 
 // groupDaemonEvent is the one-line join/serve event. listenPort is the port
 // the host bound, not necessarily -listen-port (see directListenAddr).
-func groupDaemonEvent(event string, gf *globalFlags, listenPort uint16, groups []entmoot.GroupID, members int, health joinHealthSummary, sockPath string) map[string]any {
+func groupDaemonEvent(event string, gf *globalFlags, listenPort uint16, addresses []string, groups []entmoot.GroupID, members int, health joinHealthSummary, sockPath string) map[string]any {
 	return map[string]any{
 		"event":          event,
 		"group_id":       groups[0],
@@ -545,6 +545,7 @@ func groupDaemonEvent(event string, gf *globalFlags, listenPort uint16, groups [
 		"members":        members,
 		"health":         health,
 		"listen_port":    listenPort,
+		"addresses":      addresses,
 		"control_socket": sockPath,
 		"next_command":   doctorNextCommand(gf, groups[0]),
 	}
@@ -1413,6 +1414,7 @@ func (s *ipcServer) joinReadinessEvent(ctx context.Context) json.RawMessage {
 		"joined",
 		gf,
 		s.listenPort,
+		s.runtime.Addresses(),
 		groups,
 		groupRuntimeMemberCount(s.runtime, groups),
 		buildJoinHealthSummary(ctx, s.runtime, s.store, s.identity.PublicKey),
@@ -1506,11 +1508,7 @@ func (s *ipcServer) issueInvite(c net.Conn, req *ipc.InviteCreateReq, refresh *e
 		// without being asked. It did not, which is how an ESP open invite
 		// created with no address list (the group_create open-invite mode
 		// never supplies one) minted a capability too large to redeem.
-		own := make([]string, 0, len(s.runtime.host.Addrs()))
-		for _, address := range s.runtime.host.Addrs() {
-			own = append(own, address.Encapsulate(multiaddr.StringCast("/p2p/"+localBinding.PeerID.String())).String())
-		}
-		req.BootstrapMultiaddrs = boundInviteAddresses(own)
+		req.BootstrapMultiaddrs = boundInviteAddresses(s.runtime.Addresses())
 	}
 	// Any current member may be named as a bootstrap peer, so an invite stays
 	// usable while its issuer is down. See the comment in cmdInviteCreate.
@@ -2098,6 +2096,7 @@ func (s *ipcServer) handleInfo(ctx context.Context, c net.Conn) {
 		PeerID:        s.peerID,
 		EntmootPubKey: pub,
 		ListenPort:    s.listenPort,
+		Addresses:     s.runtime.Addresses(),
 		DataDir:       s.dataDir,
 		Groups:        groups,
 		Running:       true,
