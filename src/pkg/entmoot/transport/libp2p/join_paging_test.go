@@ -58,11 +58,13 @@ func TestJoinGroupWithMembershipLargerThanOnePage(t *testing.T) {
 				mustJoinWithInvite(t, group, member, mustInvite(t, group, founder, member.PublicKey, 1, nil))
 			}
 			for i := 0; i < test.checkpoints; i++ {
+				if test.siblings {
+					// A checkpoint is dated by the join it covers: leave room between
+					// this one and the previous for losers dated earlier.
+					time.Sleep(25 * time.Millisecond)
+				}
 				if i < 10 { // enough to make them differ in size; each costs a disk sync
 					join()
-				}
-				if test.siblings {
-					time.Sleep(20 * time.Millisecond) // room to date the losers before the winner
 				}
 				winner, signed, err := group.SignCheckpoint(founder, true)
 				if err != nil || !signed {
