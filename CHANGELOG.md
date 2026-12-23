@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (in feed mode, players on different nodes did not see each other). The
   node now restarts its connection with such a peer once it would accept the
   subscription, so both sides announce theirs again.
+- Joining a group with more than four membership checkpoints works again. A
+  joining node showed its invite only on the first page of the group's
+  membership, so the peer answered the next page with `membership sync:
+  unauthorized`. Browser clients were not affected.
+- A membership answer larger than one response is now sent as smaller pages.
+  Before, a group of several thousand members answered `resource_exhausted`
+  to every node that was a few checkpoints behind.
 
 ## [1.5.110] - 2026-12-19
 

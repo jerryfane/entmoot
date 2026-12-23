@@ -240,8 +240,39 @@ func (s *SyncServer) removalRecordFor(stream network.Stream, groupID entmoot.Gro
 	return group.RemovalProof(binding.MemberID)
 }
 
+// shrinkMembership cuts an answer that does not fit one response to a smaller
+// page the caller can continue from, and reports false when nothing is left to
+// cut. Checkpoints go first: a caller holding any of them has progressed, and
+// asks for the records again from the cursor it already had.
+func shrinkMembership(response *MembershipSyncResponse) bool {
+	switch {
+	case len(response.Checkpoints) > 0 && len(response.Records) > 0:
+		response.Records = nil
+		response.NextTimestamp = 0
+		response.NextID = entmoot.RosterEntryID{}
+	case len(response.Checkpoints) > 1:
+		response.Checkpoints = response.Checkpoints[:len(response.Checkpoints)/2]
+	case len(response.Records) > 1:
+		response.Records = response.Records[:len(response.Records)/2]
+		last := response.Records[len(response.Records)-1]
+		response.NextTimestamp = last.Timestamp
+		response.NextID = last.ID
+	default:
+		return false
+	}
+	response.Complete = false
+	return true
+}
+
 func (s *SyncServer) writeMembership(stream network.Stream, response MembershipSyncResponse) {
-	err := encodeJSONLimit(stream, response, maxMembershipResponse)
+	limit := maxMembershipResponse
+	if s.membershipLimit > 0 {
+		limit = s.membershipLimit
+	}
+	err := encodeJSONLimit(stream, response, limit)
+	for errors.Is(err, errAnswerTooLarge) && shrinkMembership(&response) {
+		err = encodeJSONLimit(stream, response, limit)
+	}
 	if errors.Is(err, errAnswerTooLarge) {
 		// The only honest fallback is the error code itself: the bodies did
 		// not fit, and a caller that hears nothing cannot tell this from a
@@ -291,6 +322,12 @@ var ErrRemoved = errors.New("libp2p: this node was removed from the group")
 // and authority, and each record's signature, before it changes any state. A
 // peer serving junk therefore costs bandwidth, not correctness.
 func FetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, self entmoot.MemberID) (checkpoints int, records int, complete bool, err error) {
+	return fetchMembership(ctx, h, remote, group, self, nil)
+}
+
+// fetchMembership is FetchMembership with the invite a caller that is not a
+// member yet needs on every page, not only on the first.
+func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, self entmoot.MemberID, capability *entmoot.BootstrapCapability) (checkpoints int, records int, complete bool, err error) {
 	if group == nil {
 		return 0, 0, false, errors.New("libp2p: membership pull requires a local group")
 	}
@@ -303,6 +340,7 @@ func FetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			Version:        1,
 			RequestID:      fmt.Sprintf("membership-%d-%d", time.Now().UnixNano(), round),
 			GroupID:        group.GroupID(),
+			Capability:     capability,
 			HaveSequence:   canonical.Sequence,
 			HaveCheckpoint: canonical.ID,
 			AfterTimestamp: cursorTimestamp,
@@ -594,11 +632,17 @@ func completeJoin(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 	// The first answer may have been cut short by a page limit, and the join
 	// has to be signed against the newest membership this node can reach, or a
 	// record it has not seen yet could make the join ineffective.
-	if !response.Complete && applicant.MemberID != nil {
-		if _, _, _, err := FetchMembership(ctx, h, remote, group, *applicant.MemberID); err != nil &&
-			!errors.Is(err, ErrRemoved) {
+	// One fetch stops after maxMembershipRounds pages, so a long checkpoint chain
+	// takes several.
+	for complete := response.Complete; !complete && applicant.MemberID != nil; {
+		checkpoints, records, done, err := fetchMembership(ctx, h, remote, group, *applicant.MemberID, &capability)
+		if err != nil && !errors.Is(err, ErrRemoved) {
 			return err
 		}
+		if !done && checkpoints+records == 0 {
+			return errors.New("libp2p: peer stopped serving membership before it was complete")
+		}
+		complete = done
 	}
 	record := membership.Record{Kind: membership.KindJoin, Subject: applicant, Invite: &capability}
 	signed, err := group.SignRecord(identity, record)

@@ -153,6 +153,9 @@ type SyncServer struct {
 	// pushed record still lands here, it just travels no further.
 	MembershipGossip func(entmoot.GroupID, membership.Record)
 
+	// membershipLimit replaces maxMembershipResponse in tests.
+	membershipLimit int
+
 	snapshotMu sync.Mutex
 	snapshots  map[string]syncSnapshot
 }
