@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.111] - 2026-12-23
+
 ### Fixed
 
 - Nodes of one group now hold each other's subscriptions whatever order
@@ -23,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A membership answer larger than one response is now sent as smaller pages.
   Before, a group of several thousand members answered `resource_exhausted`
   to every node that was a few checkpoints behind.
+- A node no longer gets stuck when a membership page ends between two
+  checkpoints signed for the same step; it answered `checkpoint names an
+  unknown previous checkpoint`.
 
 ## [1.5.110] - 2026-12-19
 

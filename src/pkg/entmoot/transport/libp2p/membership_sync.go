@@ -42,6 +42,9 @@ const (
 	// durable in the sense that every applied record is, so the next round
 	// resumes from what landed.
 	maxMembershipRounds = 32
+	// maxJoinRounds bounds a join's pages. A join cannot stop halfway and resume
+	// later, so this only has to stop a peer that never finishes.
+	maxJoinRounds = 4096
 )
 
 // MembershipSyncRequest asks a peer for the membership state this node is
@@ -147,6 +150,11 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 	// walk them in order rather than being handed the newest few.
 	if request.HaveCheckpoint != canonical.ID {
 		checkpoints := group.CheckpointsSince(request.HaveSequence)
+		// Sequence 0 also means "nothing yet", so a caller holding only the first
+		// checkpoint would be sent it again.
+		if len(checkpoints) > 0 && checkpoints[0].ID == request.HaveCheckpoint {
+			checkpoints = checkpoints[1:]
+		}
 		if len(checkpoints) > maxMembershipCheckpoints {
 			checkpoints = checkpoints[:maxMembershipCheckpoints]
 			response.Complete = false
@@ -189,7 +197,7 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 		response.NextTimestamp = record.Timestamp
 		response.NextID = record.ID
 	}
-	s.writeMembership(stream, response)
+	s.writeMembershipPage(stream, request, response)
 }
 
 // afterCursor reports whether a record sorts strictly after a cursor in the
@@ -243,13 +251,14 @@ func (s *SyncServer) removalRecordFor(stream network.Stream, groupID entmoot.Gro
 // shrinkMembership cuts an answer that does not fit one response to a smaller
 // page the caller can continue from, and reports false when nothing is left to
 // cut. Checkpoints go first: a caller holding any of them has progressed, and
-// asks for the records again from the cursor it already had.
-func shrinkMembership(response *MembershipSyncResponse) bool {
+// asks for the records again from the cursor it sent, which goes back to it for
+// callers that only remember the last answer's.
+func shrinkMembership(request MembershipSyncRequest, response *MembershipSyncResponse) bool {
 	switch {
 	case len(response.Checkpoints) > 0 && len(response.Records) > 0:
 		response.Records = nil
-		response.NextTimestamp = 0
-		response.NextID = entmoot.RosterEntryID{}
+		response.NextTimestamp = request.AfterTimestamp
+		response.NextID = request.AfterID
 	case len(response.Checkpoints) > 1:
 		response.Checkpoints = response.Checkpoints[:len(response.Checkpoints)/2]
 	case len(response.Records) > 1:
@@ -264,13 +273,14 @@ func shrinkMembership(response *MembershipSyncResponse) bool {
 	return true
 }
 
-func (s *SyncServer) writeMembership(stream network.Stream, response MembershipSyncResponse) {
+// writeMembershipPage writes as much of an answer as fits one response.
+func (s *SyncServer) writeMembershipPage(stream network.Stream, request MembershipSyncRequest, response MembershipSyncResponse) {
 	limit := maxMembershipResponse
 	if s.membershipLimit > 0 {
 		limit = s.membershipLimit
 	}
 	err := encodeJSONLimit(stream, response, limit)
-	for errors.Is(err, errAnswerTooLarge) && shrinkMembership(&response) {
+	for errors.Is(err, errAnswerTooLarge) && shrinkMembership(request, &response) {
 		err = encodeJSONLimit(stream, response, limit)
 	}
 	if errors.Is(err, errAnswerTooLarge) {
@@ -286,6 +296,10 @@ func (s *SyncServer) writeMembership(stream network.Stream, response MembershipS
 		}, maxMembershipResponse)
 	}
 	resetOnWriteError(stream, err)
+}
+
+func (s *SyncServer) writeMembership(stream network.Stream, response MembershipSyncResponse) {
+	resetOnWriteError(stream, encodeJSONLimit(stream, response, maxMembershipResponse))
 }
 
 // RequestMembership performs one membership exchange with a peer.
@@ -322,19 +336,19 @@ var ErrRemoved = errors.New("libp2p: this node was removed from the group")
 // and authority, and each record's signature, before it changes any state. A
 // peer serving junk therefore costs bandwidth, not correctness.
 func FetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, self entmoot.MemberID) (checkpoints int, records int, complete bool, err error) {
-	return fetchMembership(ctx, h, remote, group, self, nil)
+	return fetchMembership(ctx, h, remote, group, self, nil, maxMembershipRounds)
 }
 
 // fetchMembership is FetchMembership with the invite a caller that is not a
-// member yet needs on every page, not only on the first.
-func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, self entmoot.MemberID, capability *entmoot.BootstrapCapability) (checkpoints int, records int, complete bool, err error) {
+// member yet needs on every page, not only on the first, and its own page limit.
+func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, self entmoot.MemberID, capability *entmoot.BootstrapCapability, rounds int) (checkpoints int, records int, complete bool, err error) {
 	if group == nil {
 		return 0, 0, false, errors.New("libp2p: membership pull requires a local group")
 	}
 	var firstErr error
 	var cursorTimestamp int64
 	var cursorID entmoot.RosterEntryID
-	for round := 0; round < maxMembershipRounds; round++ {
+	for round := 0; round < rounds; round++ {
 		canonical := group.Canonical()
 		request := MembershipSyncRequest{
 			Version:        1,
@@ -407,7 +421,8 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		// The page was cut short, so continue from where it stopped. A page
 		// that neither advanced the cursor nor applied anything would repeat
 		// for ever, so stop and let the next round try another peer.
-		advanced := response.NextTimestamp != 0 || response.NextID != (entmoot.RosterEntryID{})
+		advanced := (response.NextTimestamp != 0 || response.NextID != (entmoot.RosterEntryID{})) &&
+			(response.NextTimestamp != cursorTimestamp || response.NextID != cursorID)
 		if !advanced && !progressed {
 			return checkpoints, records, false, firstErr
 		}
@@ -632,17 +647,14 @@ func completeJoin(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 	// The first answer may have been cut short by a page limit, and the join
 	// has to be signed against the newest membership this node can reach, or a
 	// record it has not seen yet could make the join ineffective.
-	// One fetch stops after maxMembershipRounds pages, so a long checkpoint chain
-	// takes several.
-	for complete := response.Complete; !complete && applicant.MemberID != nil; {
-		checkpoints, records, done, err := fetchMembership(ctx, h, remote, group, *applicant.MemberID, &capability)
+	if !response.Complete && applicant.MemberID != nil {
+		_, _, complete, err := fetchMembership(ctx, h, remote, group, *applicant.MemberID, &capability, maxJoinRounds)
 		if err != nil && !errors.Is(err, ErrRemoved) {
 			return err
 		}
-		if !done && checkpoints+records == 0 {
+		if !complete {
 			return errors.New("libp2p: peer stopped serving membership before it was complete")
 		}
-		complete = done
 	}
 	record := membership.Record{Kind: membership.KindJoin, Subject: applicant, Invite: &capability}
 	signed, err := group.SignRecord(identity, record)

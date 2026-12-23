@@ -772,7 +772,8 @@ func (g *Group) HasCheckpoint(id entmoot.RosterEntryID) bool {
 }
 
 // CheckpointsSince returns retained checkpoints newer than a sequence, oldest
-// first, with the canonical one first within a sequence.
+// first, with the one on the canonical chain first within a sequence: a caller
+// handed only part of a sequence can then still chain the next one onto it.
 func (g *Group) CheckpointsSince(sequence uint64) []Checkpoint {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -782,13 +783,18 @@ func (g *Group) CheckpointsSince(sequence uint64) []Checkpoint {
 			out = append(out, cloneCheckpoint(cp))
 		}
 	}
-	canonical := g.canonicalID
+	chain := make(map[entmoot.RosterEntryID]struct{}, len(g.checkpoints))
+	for cp, ok := g.checkpoints[g.canonicalID]; ok && len(chain) < len(g.checkpoints); cp, ok = g.checkpoints[cp.Previous] {
+		chain[cp.ID] = struct{}{}
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Sequence != out[j].Sequence {
 			return out[i].Sequence < out[j].Sequence
 		}
-		if (out[i].ID == canonical) != (out[j].ID == canonical) {
-			return out[i].ID == canonical
+		_, iOnChain := chain[out[i].ID]
+		_, jOnChain := chain[out[j].ID]
+		if iOnChain != jOnChain {
+			return iOnChain
 		}
 		return bytes.Compare(out[i].ID[:], out[j].ID[:]) < 0
 	})
