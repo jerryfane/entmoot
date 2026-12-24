@@ -23,7 +23,6 @@ type Binding struct {
 	PeerID   peer.ID
 }
 
-// BindingFromPublicKey derives and cross-checks both identifiers from one key.
 // PeerBinding is BindingFromPublicKey for a peer's key, which its ID carries or
 // the host learned from it.
 func PeerBinding(h host.Host, id peer.ID) (Binding, error) {
@@ -48,6 +47,7 @@ func PeerBinding(h host.Host, id peer.ID) (Binding, error) {
 	return binding, nil
 }
 
+// BindingFromPublicKey derives and cross-checks both identifiers from one key.
 func BindingFromPublicKey(publicKey []byte) (Binding, error) {
 	memberID, err := entmoot.MemberIDFromPublicKey(publicKey)
 	if err != nil {

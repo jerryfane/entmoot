@@ -39,7 +39,7 @@ const (
 	// maxAnnouncedTopicsPerPeer and maxAnnouncingPeers bound what the filter
 	// notes; it notes only the groups this node has.
 	maxAnnouncedTopicsPerPeer = 64
-	maxAnnouncingPeers        = 256
+	maxAnnouncingPeers        = 1024
 	// sessionRestartInterval is the least time between two restarts of the
 	// session with one peer.
 	sessionRestartInterval = time.Minute
@@ -177,7 +177,11 @@ func (r *LiveRouter) resyncAnnounced(ctx context.Context) {
 			continue
 		}
 		if !isNative(r.host, p) {
-			// a browser, or a peer whose Identify is still to come
+			// Browsers would fill the notes; a peer whose Identify is still to
+			// come may be a node.
+			if IdentifiedWithout(r.host, p, MembershipProtocol) {
+				announced.drop(p)
+			}
 			continue
 		}
 		restart := false
@@ -223,17 +227,10 @@ func (r *LiveRouter) resyncNewGroup(ctx context.Context, topic string, group *me
 	}
 }
 
-// restartSession closes every connection to p and dials it again, so both
-// sides open new pubsub streams and announce their subscriptions afresh. A
-// peer this node cannot dial comes back by itself: nodes dial their group's
-// members for membership sync.
+// restartSession redials p. A peer this node cannot dial comes back by itself:
+// nodes dial their group's members for membership sync.
 func (r *LiveRouter) restartSession(ctx context.Context, p peer.ID) {
-	addrs := r.host.Peerstore().Addrs(p)
-	_ = r.host.Network().ClosePeer(p)
-	if len(addrs) == 0 {
-		return
-	}
 	dialCtx, cancel := context.WithTimeout(ctx, sessionRedialTimeout)
 	defer cancel()
-	_ = r.host.Connect(dialCtx, peer.AddrInfo{ID: p, Addrs: addrs})
+	_ = redial(dialCtx, r.host, peer.AddrInfo{ID: p, Addrs: r.host.Peerstore().Addrs(p)})
 }

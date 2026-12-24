@@ -1193,7 +1193,8 @@ func (r *groupRuntime) pullMembers(ctx context.Context, session *groupSession, p
 				return
 			}
 			if pull.err != nil {
-				pull.connected = r.host.Network().Connectedness(pull.remote.ID) == network.Connected
+				pull.connected = r.host.Network().Connectedness(pull.remote.ID) == network.Connected ||
+					errors.Is(pull.err, libp2ptransport.ErrReconnect)
 			}
 		}(&pulls[i])
 	}
@@ -1405,7 +1406,8 @@ func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int) ([]
 				continue
 			}
 			addrs := addrsFor(binding.PeerID)
-			if len(addrs) == 0 {
+			if len(addrs) == 0 && (r.host.Network().Connectedness(binding.PeerID) != network.Connected ||
+				libp2ptransport.IdentifiedWithout(r.host, binding.PeerID, libp2ptransport.MembershipProtocol)) {
 				continue
 			}
 			seen[binding.PeerID] = struct{}{}

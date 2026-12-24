@@ -37,6 +37,9 @@ func TestMembershipSyncAsksAConnectedNodePastMembersThatAreGone(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// a node behind NAT is connected without an address to dial
+	founderHost.Peerstore().ClearAddrs(nodeHost.ID())
+
 	joiner, joinerInfo := mustDaemonIdentity(t)
 	if _, err := nodeSession.group.SignRecord(joiner, membership.Record{Kind: membership.KindJoin}); err != nil {
 		t.Fatal(err)

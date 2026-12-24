@@ -79,11 +79,8 @@ func openStream(ctx context.Context, h host.Host, remote peer.AddrInfo, protocol
 	streamCtx := network.WithAllowLimitedConn(ctx, "entmoot-sync")
 	stream, err := h.NewStream(streamCtx, remote.ID, protocolID)
 	if err != nil && streamIDsExhausted(err) {
-		// Every connection, not only the used-up one, so that both sides'
-		// GossipSub starts over and announces its subscriptions again.
-		_ = h.Network().ClosePeer(remote.ID)
-		if err := h.Connect(ctx, remote); err != nil {
-			return nil, fmt.Errorf("libp2p: reconnect %s: %w", remote.ID, err)
+		if err := redial(ctx, h, remote); err != nil {
+			return nil, fmt.Errorf("%w %s: %w", ErrReconnect, remote.ID, err)
 		}
 		stream, err = h.NewStream(streamCtx, remote.ID, protocolID)
 	}
@@ -91,6 +88,17 @@ func openStream(ctx context.Context, h host.Host, remote peer.AddrInfo, protocol
 		return nil, fmt.Errorf("libp2p: open %s: %w", protocolID, err)
 	}
 	return stream, nil
+}
+
+// ErrReconnect marks a request to a peer that was connected until this node
+// closed the connection to replace it, and could not dial it again.
+var ErrReconnect = errors.New("libp2p: reconnect")
+
+// redial closes every connection to remote and dials it again, so that both
+// sides open new pubsub streams and announce their subscriptions afresh.
+func redial(ctx context.Context, h host.Host, remote peer.AddrInfo) error {
+	_ = h.Network().ClosePeer(remote.ID)
+	return h.Connect(ctx, remote)
 }
 
 // streamIDsExhausted recognises go-libp2p's error for a used-up webrtc-direct
