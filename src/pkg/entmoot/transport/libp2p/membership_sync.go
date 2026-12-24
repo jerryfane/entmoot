@@ -223,20 +223,8 @@ func (s *SyncServer) removalRecordFor(stream network.Stream, groupID entmoot.Gro
 	if !ok {
 		return nil, false
 	}
-	remote := stream.Conn().RemotePeer()
-	publicKey, err := remote.ExtractPublicKey()
-	if err != nil || publicKey == nil {
-		publicKey = s.Host.Peerstore().PubKey(remote)
-	}
-	if publicKey == nil {
-		return nil, false
-	}
-	raw, err := publicKey.Raw()
+	binding, err := PeerBinding(s.Host, stream.Conn().RemotePeer())
 	if err != nil {
-		return nil, false
-	}
-	binding, err := BindingFromPublicKey(raw)
-	if err != nil || binding.PeerID != remote {
 		return nil, false
 	}
 	// Ask the group which record it acted on. Anybody can sign a record

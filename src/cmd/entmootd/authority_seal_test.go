@@ -746,7 +746,8 @@ func TestHangingMembersCostOneTimeoutPerRound(t *testing.T) {
 	if !f.session.seal.isArmed() {
 		t.Fatal("the revoke is not waiting to be sealed")
 	}
-	if got := len(f.runtime.membershipPeersUpTo(f.session, math.MaxInt)); got != hanging {
+	peers, _ := f.runtime.membershipPeersUpTo(f.session, math.MaxInt)
+	if got := len(peers); got != hanging {
 		t.Fatalf("the fixture has %d addressable members, want %d", got, hanging)
 	}
 
@@ -782,7 +783,7 @@ func TestHangingMembersCannotKeepAnHonestMemberOutOfTheSeal(t *testing.T) {
 	defer cancel()
 	const hanging = 2*maxMembershipSyncPeers + 4
 	f := newHangingFixture(t, ctx, 0xaa, hanging, true)
-	peers := f.runtime.membershipPeersUpTo(f.session, math.MaxInt)
+	peers, _ := f.runtime.membershipPeersUpTo(f.session, math.MaxInt)
 	if len(peers) != hanging+1 {
 		t.Fatalf("the fixture has %d addressable members, want %d", len(peers), hanging+1)
 	}

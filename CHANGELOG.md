@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.113] - 2026-12-24
+
+### Fixed
+
+- Two nodes connected over `webrtc-direct` no longer stop exchanging members
+  and messages after about a day. Such a connection can open only 32767
+  streams per side in its life; after that it stayed connected but refused
+  every new one. The node now replaces it.
+- A node asks the members it is connected to for membership first, and the
+  others in turn. It used to ask the first eight members it had an address
+  for, so in a group with many past visitors it could ask only members that
+  were gone, and never learn who had joined through another node.
+- A node that loses another node's subscription while they stay connected, as
+  after the other's crash, now notices and restarts the connection. Nodes
+  connected over `webrtc-direct` alone were also taken for browsers and left
+  out of the repair added in 1.5.111.
+
 ## [1.5.112] - 2026-12-23
 
 ### Added

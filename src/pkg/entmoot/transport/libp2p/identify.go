@@ -67,6 +67,21 @@ func (h *identifiedHost) Close() error {
 	return h.Host.Close()
 }
 
+// identifiedWith reports whether an Identify answer on a live connection to id
+// advertised proto.
+func identifiedWith(h host.Host, id peer.ID, proto protocol.ID) bool {
+	tracked, ok := h.(*identifiedHost)
+	if !ok {
+		return false
+	}
+	conns := h.Network().ConnsToPeer(id)
+	tracked.mu.Lock()
+	defer tracked.mu.Unlock()
+	return slices.ContainsFunc(conns, func(conn network.Conn) bool {
+		return slices.Contains(tracked.advertised[conn], proto)
+	})
+}
+
 // IdentifiedWithout reports whether Identify succeeded on every live
 // connection to id, relay circuits included, and none of those Identify
 // answers advertised proto. A disconnected peer, or one with a connection

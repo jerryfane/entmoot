@@ -227,18 +227,8 @@ func (s *SyncServer) authorize(stream network.Stream, groupID entmoot.GroupID, c
 		return errors.New("unknown group")
 	}
 	remote := stream.Conn().RemotePeer()
-	publicKey, err := remote.ExtractPublicKey()
-	if err != nil || publicKey == nil {
-		publicKey = s.Host.Peerstore().PubKey(remote)
-	}
-	if publicKey != nil {
-		raw, marshalErr := publicKey.Raw()
-		if marshalErr == nil {
-			binding, bindingErr := BindingFromPublicKey(raw)
-			if bindingErr == nil && binding.PeerID == remote && group.IsMemberID(binding.MemberID) {
-				return nil
-			}
-		}
+	if peerIsMember(s.Host, group, remote) {
+		return nil
 	}
 	if capability == nil {
 		return ErrBootstrapDenied

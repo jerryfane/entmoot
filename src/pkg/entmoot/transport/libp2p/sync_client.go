@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
@@ -65,14 +66,52 @@ func equalMemberID(left, right *entmoot.MemberID) bool {
 	return *left == *right
 }
 
+// openStream connects to remote if needed and opens a stream to it.
+//
+// A webrtc-direct connection numbers its streams once and never reuses a
+// number, so each side can open 32767 of them in the connection's life, about
+// a day of sync between two nodes. After that it refuses every new stream but
+// stays connected, so nothing replaces it: closing it and dialling again does.
+func openStream(ctx context.Context, h host.Host, remote peer.AddrInfo, protocolID protocol.ID) (network.Stream, error) {
+	if err := h.Connect(ctx, remote); err != nil {
+		return nil, fmt.Errorf("libp2p: connect %s: %w", remote.ID, err)
+	}
+	streamCtx := network.WithAllowLimitedConn(ctx, "entmoot-sync")
+	stream, err := h.NewStream(streamCtx, remote.ID, protocolID)
+	if err != nil && streamIDsExhausted(err) {
+		if err := redial(ctx, h, remote); err != nil {
+			return nil, fmt.Errorf("%w %s: %w", ErrReconnect, remote.ID, err)
+		}
+		stream, err = h.NewStream(streamCtx, remote.ID, protocolID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("libp2p: open %s: %w", protocolID, err)
+	}
+	return stream, nil
+}
+
+// ErrReconnect marks a request to a peer that was connected until this node
+// closed the connection to replace it, and could not dial it again.
+var ErrReconnect = errors.New("libp2p: reconnect")
+
+// redial closes every connection to remote and dials it again, so that both
+// sides open new pubsub streams and announce their subscriptions afresh.
+func redial(ctx context.Context, h host.Host, remote peer.AddrInfo) error {
+	_ = h.Network().ClosePeer(remote.ID)
+	return h.Connect(ctx, remote)
+}
+
+// streamIDsExhausted recognises go-libp2p's error for a used-up webrtc-direct
+// connection, which has no type to match.
+func streamIDsExhausted(err error) bool {
+	return strings.Contains(err.Error(), "exhausted stream ID space")
+}
+
 // requestResponse performs one bounded request/response exchange on a stream.
 func requestResponse(ctx context.Context, h host.Host, remote peer.AddrInfo, protocolID protocol.ID, request any, requestLimit int, response any, responseLimit int) error {
-	if err := h.Connect(ctx, remote); err != nil {
-		return fmt.Errorf("libp2p: connect %s: %w", remote.ID, err)
-	}
-	stream, err := h.NewStream(network.WithAllowLimitedConn(ctx, "entmoot-sync"), remote.ID, protocolID)
+	stream, err := openStream(ctx, h, remote, protocolID)
 	if err != nil {
-		return fmt.Errorf("libp2p: open %s: %w", protocolID, err)
+		return err
 	}
 	defer stream.Close()
 	if deadline, ok := ctx.Deadline(); ok {
