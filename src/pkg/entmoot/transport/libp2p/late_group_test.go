@@ -2,6 +2,7 @@ package libp2ptransport
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -72,9 +73,9 @@ func TestGroupAddedAfterPeersConnectSeesEachSubscription(t *testing.T) {
 func TestRefusedSubscriptionIsAcceptedOnceThePeerIsAMember(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	interval := refusedResyncInterval
-	refusedResyncInterval = 100 * time.Millisecond
-	defer func() { refusedResyncInterval = interval }()
+	interval := resyncInterval
+	resyncInterval = 100 * time.Millisecond
+	defer func() { resyncInterval = interval }()
 	grace := lateSubscriptionGrace
 	lateSubscriptionGrace = 0 // the check after adding the group runs before any peer connects
 	defer func() { lateSubscriptionGrace = grace }()
@@ -124,7 +125,7 @@ func TestRefusedSubscriptionIsAcceptedOnceThePeerIsAMember(t *testing.T) {
 		}
 		peers[identity] = h
 	}
-	held := func(h host.Host) bool { return holdsSubscription(router.pubsub.ListPeers(GroupTopic(groupID)), h.ID()) }
+	held := func(h host.Host) bool { return slices.Contains(router.pubsub.ListPeers(GroupTopic(groupID)), h.ID()) }
 	time.Sleep(500 * time.Millisecond)
 	if held(peers[joiner]) || held(peers[outsider]) {
 		t.Fatal("a non-member's subscription was accepted")
@@ -204,7 +205,7 @@ func TestGroupAddedLaterHoldsAMemberThatAnnouncedManyTopics(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(8 * time.Second)
-	for !holdsSubscription(router.pubsub.ListPeers(GroupTopic(groupID)), h.ID()) {
+	for !slices.Contains(router.pubsub.ListPeers(GroupTopic(groupID)), h.ID()) {
 		if time.Now().After(deadline) {
 			t.Fatal("the member's subscription is not held after the node added the group")
 		}
@@ -217,9 +218,9 @@ func TestGroupAddedLaterHoldsAMemberThatAnnouncedManyTopics(t *testing.T) {
 func TestPeerRefusedBeforeTheGroupAndAMemberAfterItIsHeld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	interval, grace := refusedResyncInterval, lateSubscriptionGrace
-	refusedResyncInterval, lateSubscriptionGrace = 100*time.Millisecond, 100*time.Millisecond
-	defer func() { refusedResyncInterval, lateSubscriptionGrace = interval, grace }()
+	interval, grace := resyncInterval, lateSubscriptionGrace
+	resyncInterval, lateSubscriptionGrace = 100*time.Millisecond, 100*time.Millisecond
+	defer func() { resyncInterval, lateSubscriptionGrace = interval, grace }()
 	founder, joiner := mustIdentity(t), mustIdentity(t)
 	node, _, err := NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	if err != nil {
@@ -260,7 +261,7 @@ func TestPeerRefusedBeforeTheGroupAndAMemberAfterItIsHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(6 * time.Second)
-	for !holdsSubscription(router.pubsub.ListPeers(GroupTopic(groupID)), h.ID()) {
+	for !slices.Contains(router.pubsub.ListPeers(GroupTopic(groupID)), h.ID()) {
 		if time.Now().After(deadline) {
 			t.Fatal("the late member's subscription is not held")
 		}

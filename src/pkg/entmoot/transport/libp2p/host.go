@@ -5,6 +5,7 @@ package libp2ptransport
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 
 	libp2p "github.com/libp2p/go-libp2p"
@@ -23,6 +24,30 @@ type Binding struct {
 }
 
 // BindingFromPublicKey derives and cross-checks both identifiers from one key.
+// PeerBinding is BindingFromPublicKey for a peer's key, which its ID carries or
+// the host learned from it.
+func PeerBinding(h host.Host, id peer.ID) (Binding, error) {
+	publicKey, err := id.ExtractPublicKey()
+	if err != nil || publicKey == nil {
+		publicKey = h.Peerstore().PubKey(id)
+	}
+	if publicKey == nil {
+		return Binding{}, errors.New("libp2p: peer public key is unknown")
+	}
+	raw, err := publicKey.Raw()
+	if err != nil {
+		return Binding{}, err
+	}
+	binding, err := BindingFromPublicKey(raw)
+	if err != nil {
+		return Binding{}, err
+	}
+	if binding.PeerID != id {
+		return Binding{}, errors.New("libp2p: peer public key does not match its ID")
+	}
+	return binding, nil
+}
+
 func BindingFromPublicKey(publicKey []byte) (Binding, error) {
 	memberID, err := entmoot.MemberIDFromPublicKey(publicKey)
 	if err != nil {

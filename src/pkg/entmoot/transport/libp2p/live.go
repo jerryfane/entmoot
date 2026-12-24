@@ -137,7 +137,7 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 		return nil, errors.New("libp2p: host is required for live delivery")
 	}
 	routerCtx, cancel := context.WithCancel(ctx)
-	filter := &memberSubscriptionFilter{host: h, groups: make(map[string]*membership.Group), refused: newRefusedSubs()}
+	filter := &memberSubscriptionFilter{host: h, groups: make(map[string]*membership.Group), announced: newAnnouncedSubs()}
 	params := pubsub.DefaultGossipSubParams()
 	params.D = 4
 	params.Dlo = 2
@@ -163,7 +163,7 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 	staleConns := closeStaleWebRTCConns(h)
 	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, stats: stats, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
 	h.SetStreamHandler(FeedProtocol, router.handleFeed)
-	go router.resyncLoop(routerCtx, refusedResyncInterval)
+	go router.resyncLoop(routerCtx, resyncInterval)
 	return router, nil
 }
 
@@ -599,8 +599,8 @@ type memberSubscriptionFilter struct {
 	mu     sync.RWMutex
 	host   host.Host
 	groups map[string]*membership.Group
-	// refused notes subscriptions refused from native peers; see refused_subs.go.
-	refused *refusedSubs
+	// announced notes the subscriptions peers announced; see announced_subs.go.
+	announced *announcedSubs
 }
 
 func (f *memberSubscriptionFilter) add(topic string, group *membership.Group) bool {
@@ -640,34 +640,24 @@ func (f *memberSubscriptionFilter) FilterIncomingSubscriptions(remote peer.ID, s
 	filtered := make([]*pubsubpb.RPC_SubOpts, 0, len(subscriptions))
 	for _, subscription := range subscriptions {
 		topic := subscription.GetTopicid()
-		switch {
-		case f.peerAllowed(remote, topic):
+		allowed := f.peerAllowed(remote, topic)
+		if allowed {
 			filtered = append(filtered, subscription)
+		}
+		switch {
 		case !subscription.GetSubscribe():
-			f.refused.forget(remote, topic)
-		case f.CanSubscribe(topic) && !browserOnly(f.host, remote):
-			// a group this node has, from a peer not (yet) a member here; a refused
-			// group the node does not have yet is caught when it adds the group
-			f.refused.note(remote, topic)
+			f.announced.forget(remote, topic)
+		case f.CanSubscribe(topic):
+			// a group the node does not have yet is caught when it adds it
+			f.announced.note(remote, topic, !allowed)
 		}
 	}
 	return filtered, nil
 }
 
 func peerIsMember(h host.Host, group *membership.Group, peerID peer.ID) bool {
-	publicKey, err := peerID.ExtractPublicKey()
-	if err != nil || publicKey == nil {
-		publicKey = h.Peerstore().PubKey(peerID)
-	}
-	if publicKey == nil {
-		return false
-	}
-	raw, err := publicKey.Raw()
-	if err != nil {
-		return false
-	}
-	binding, err := BindingFromPublicKey(raw)
-	return err == nil && binding.PeerID == peerID && group.IsMemberID(binding.MemberID)
+	binding, err := PeerBinding(h, peerID)
+	return err == nil && group.IsMemberID(binding.MemberID)
 }
 
 func hostBinding(h host.Host) (Binding, error) {

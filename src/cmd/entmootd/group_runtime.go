@@ -109,6 +109,9 @@ type groupSession struct {
 	// members: the first member the previous round ran out of time before
 	// asking, so every member is asked within a few rounds however many hang.
 	pullOffset atomic.Int64
+	// peerTurn is where the next membership round starts among the members it
+	// has no connection to (see membershipPeersUpTo).
+	peerTurn atomic.Int64
 	// reconciler wakes reconcileInvites, the session's worker that keeps the
 	// invites this node issued in line with the group's membership.
 	reconciler *inviteReconciler
@@ -696,6 +699,9 @@ const (
 	// members never reaches them, because current members come first; with
 	// the whole budget they could crowd out ordinary sync.
 	maxRewoundSyncPeers = 3
+	// unconnectedSyncPeers reserves part of it for members this node has no
+	// connection to, however many it is connected to.
+	unconnectedSyncPeers = 2
 	// membershipSyncInterval is how often a session pulls membership. It is
 	// slower than the old roster tick because a pull now carries a set
 	// difference rather than a chain, and because a pushed record arrives
@@ -747,7 +753,8 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 	if session.seal.isArmed() {
 		limit = math.MaxInt
 	}
-	peers := r.membershipPeersUpTo(session, limit)
+	peers, turn := r.membershipPeersUpTo(session, limit)
+	session.peerTurn.Store(int64(turn))
 	if len(peers) == 0 {
 		// Nobody to pull from, which is not a reason to skip the cadence: a
 		// group whose only online node is the founder still accumulates the
@@ -1357,15 +1364,20 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession) {
 	}
 }
 
-// membershipPeers lists dialable members to exchange membership with: every
-// current member except this node, founder first because it is the most likely
-// to be reachable.
+// membershipPeers lists dialable members to exchange membership with, never
+// this node: the founder first because it is the most likely to be reachable,
+// then members it is connected to, then the others in turn.
 func (r *groupRuntime) membershipPeers(session *groupSession) []peer.AddrInfo {
-	return r.membershipPeersUpTo(session, maxMembershipSyncPeers)
+	peers, _ := r.membershipPeersUpTo(session, maxMembershipSyncPeers)
+	return peers
 }
 
-// membershipPeersUpTo is membershipPeers with the fan-out given by limit.
-func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int) []peer.AddrInfo {
+// membershipPeersUpTo is membershipPeers with the fan-out given by limit. It
+// also returns the peerTurn with which the next round goes on to the members
+// this one had no room for: an address outlives its member's visit, so a busy
+// group has more members with an address than places, most of them gone, and a
+// fixed order would never get past those.
+func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int) ([]peer.AddrInfo, int) {
 	cached, _ := loadGroupPeers(r.dataDir, session.groupID)
 	addrsFor := func(id peer.ID) []multiaddr.Multiaddr {
 		if addrs := r.host.Peerstore().Addrs(id); len(addrs) > 0 {
@@ -1380,10 +1392,10 @@ func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int) []p
 	}
 	out := make([]peer.AddrInfo, 0, min(limit, maxMembershipSyncPeers))
 	seen := make(map[peer.ID]struct{}, min(limit, maxMembershipSyncPeers))
-	take := func(infos []entmoot.NodeInfo, room int) {
-		for _, info := range infos {
+	take := func(infos []entmoot.NodeInfo, room int) (examined int) {
+		for i, info := range infos {
 			if room == 0 || len(out) == limit {
-				return
+				return i
 			}
 			binding, err := libp2ptransport.BindingFromPublicKey(info.EntmootPubKey)
 			if err != nil || binding.PeerID == r.host.ID() {
@@ -1400,6 +1412,7 @@ func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int) []p
 			out = append(out, peer.AddrInfo{ID: binding.PeerID, Addrs: addrs})
 			room--
 		}
+		return len(infos)
 	}
 	// The members a rewind dropped go first, and they are the reason this is
 	// not simply the current projection: they hold the records that restore
@@ -1408,7 +1421,34 @@ func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int) []p
 	// rewind cannot crowd out ordinary sync, and they go first so a group
 	// with more addressable members than this fan-out still reaches them.
 	take(session.group.RewoundMemberInfos(), maxRewoundSyncPeers)
-	take(session.group.ReachableMemberInfos(), limit)
+	members := session.group.ReachableMemberInfos()
+	if len(members) == 0 {
+		return out, 0
+	}
+	take(members[:1], 1) // the founder
+	take(r.connectedMembers(session.group), max(0, limit-len(out)-unconnectedSyncPeers))
+	start := int(session.peerTurn.Load() % int64(len(members)))
+	examined := take(members[start:], limit)
+	examined += take(members[:start], limit)
+	return out, (start + examined) % len(members)
+}
+
+// connectedMembers lists the members this node is connected to that serve
+// membership, or may: a browser client does not.
+func (r *groupRuntime) connectedMembers(group *membership.Group) []entmoot.NodeInfo {
+	var out []entmoot.NodeInfo
+	for _, id := range r.host.Network().Peers() {
+		if libp2ptransport.IdentifiedWithout(r.host, id, libp2ptransport.MembershipProtocol) {
+			continue
+		}
+		binding, err := libp2ptransport.PeerBinding(r.host, id)
+		if err != nil {
+			continue
+		}
+		if info, ok := group.MemberInfoByID(binding.MemberID); ok {
+			out = append(out, info)
+		}
+	}
 	return out
 }
 
