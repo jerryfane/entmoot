@@ -1422,8 +1422,11 @@ func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int) ([]
 	// with more addressable members than this fan-out still reaches them.
 	take(session.group.RewoundMemberInfos(), maxRewoundSyncPeers)
 	members := session.group.ReachableMemberInfos()
-	if len(members) == 0 {
-		return out, 0
+	if limit >= len(members) {
+		// Everybody fits. Keep one order from round to round: pullOffset is a
+		// place in it, and a seal relies on that to have asked every member.
+		take(members, limit)
+		return out, int(session.peerTurn.Load())
 	}
 	take(members[:1], 1) // the founder
 	take(r.connectedMembers(session.group), max(0, limit-len(out)-unconnectedSyncPeers))
