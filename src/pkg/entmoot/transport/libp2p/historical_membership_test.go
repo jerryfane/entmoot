@@ -373,33 +373,40 @@ func TestHistoricalMessageWithIncompleteRetiredWindowRejected(t *testing.T) {
 	// next checkpoint, which no longer names the member.
 	r.record(mustIdentity(t), membership.KindJoin)
 	r.checkpoints(3)
+
+	// edit changes the closed store, as an older version would have left it.
+	edit := func(what, query string, args ...any) {
+		t.Helper()
+		if err := r.group.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", filepath.Join(r.dir, "groups", r.groupID.DirName(), "membership.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := db.Exec(query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := result.RowsAffected(); n != 1 {
+			t.Fatalf("fixture: removed %d rows, want %s", n, what)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		group, err := membership.Open(r.dir, r.groupID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.adopt(group)
+	}
+	edit("the signed list of the window", `DELETE FROM membership_windows;`)
 	if err := r.verify(posted); err != nil {
-		t.Fatalf("fixture: complete history rejected: %v", err)
+		t.Fatalf("complete history without a signed list rejected: %v", err)
 	}
+	requireNotMember(t, r.verify(afterLeave), "message dated after a leave this node holds")
 
-	if err := r.group.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", filepath.Join(r.dir, "groups", r.groupID.DirName(), "membership.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := db.Exec(`DELETE FROM membership_history WHERE record_id = ?;`, leave.ID[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n, _ := result.RowsAffected(); n != 1 {
-		t.Fatalf("fixture: removed %d history rows, want the retired leave", n)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	group, err := membership.Open(r.dir, r.groupID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.adopt(group)
-
+	edit("the retired leave", `DELETE FROM membership_history WHERE record_id = ?;`, leave.ID[:])
 	requireNotMember(t, r.verify(afterLeave), "message dated after a leave this node no longer holds")
 	requireNotMember(t, r.verify(posted), "message in a window this node cannot reconstruct")
 }
