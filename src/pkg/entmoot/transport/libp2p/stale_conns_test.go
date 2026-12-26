@@ -2,10 +2,13 @@ package libp2ptransport
 
 import (
 	"context"
+	"io"
+	"slices"
 	"testing"
 	"time"
 
 	libp2p "github.com/libp2p/go-libp2p"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -21,23 +24,6 @@ import (
 // node, 2026-11-17: ~35 s, after which the page's subscription was gone and it
 // got no live messages for the rest of its session).
 func TestReloadedWebRTCPageReceivesLiveMessages(t *testing.T) {
-	testReloadedPage(t)
-}
-
-// On a busy node the new page has subscribed before GossipSub learns that the
-// old connection is gone.
-func TestReloadedPageKeepsASubscriptionThatOvertakesTheOldConnection(t *testing.T) {
-	restore := closeStaleConn
-	closeStaleConn = func(conn network.Conn) error {
-		time.Sleep(500 * time.Millisecond)
-		return restore(conn)
-	}
-	t.Cleanup(func() { closeStaleConn = restore })
-	testReloadedPage(t)
-}
-
-func testReloadedPage(t *testing.T) {
-	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	nodeIdentity, pageIdentity := mustIdentity(t), mustIdentity(t)
@@ -106,4 +92,62 @@ func testReloadedPage(t *testing.T) {
 		}
 	}
 	t.Fatal("the reloaded page received no live message in 10 seconds")
+}
+
+// On a busy node the new page has subscribed before GossipSub learns that the
+// old connection is gone. The old page here only reads what the node sends, as
+// a dead one's buffers do: a second live GossipSub under the same key would
+// fight the new one over the node's streams.
+func TestReloadedPageKeepsASubscriptionThatOvertakesTheOldConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	nodeIdentity, pageIdentity := mustIdentity(t), mustIdentity(t)
+	groupID, group := mustOpenGroup(t, nodeIdentity, pageIdentity)
+	node, _, err := NewConfiguredHost(ctx, nodeIdentity, HostConfig{ListenAddrs: []string{"/ip4/127.0.0.1/udp/0/webrtc-direct"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	nodeGroup, err := NewLiveGroup(ctx, LiveConfig{Host: node, GroupID: groupID, Group: group, Store: storetest.New(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeGroup.Close()
+	nodeGroup.router.staleConns.closeConn = func(conn network.Conn) error {
+		time.Sleep(time.Second)
+		return conn.Close()
+	}
+	remote := peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()}
+
+	oldPage, _, err := NewHost(ctx, pageIdentity, libp2p.NoListenAddrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldPage.Close()
+	oldPage.SetStreamHandler(pubsub.GossipSubID_v12, func(s network.Stream) { _, _ = io.Copy(io.Discard, s) })
+	if err := oldPage.Connect(ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the node writes to the old page", func() bool {
+		return slices.ContainsFunc(node.Network().ConnsToPeer(oldPage.ID()), hasPubsubWriter)
+	})
+
+	newPage, _, err := NewHost(ctx, pageIdentity, libp2p.NoListenAddrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newPage.Close()
+	newGroup, err := NewLiveGroup(ctx, LiveConfig{Host: newPage, GroupID: groupID, Group: group, Store: storetest.New(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newGroup.Close()
+	if err := newPage.Connect(ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	// past the old connection's end, and GossipSub's retry after it
+	time.Sleep(3 * time.Second)
+	if got := nodeGroup.router.TopicStats()[groupID].Subscribers; got != 1 {
+		t.Fatalf("the node holds %d subscriptions of the reloaded page, want 1", got)
+	}
 }

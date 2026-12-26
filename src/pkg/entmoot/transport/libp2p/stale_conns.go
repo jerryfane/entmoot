@@ -20,13 +20,12 @@ type staleConns struct {
 	// clearing holds the peers whose GossipSub stream died with a connection
 	// closed here, until GossipSub has cleared what it knew of the peer.
 	clearing map[peer.ID]chan struct{}
+	// closeConn is network.Conn.Close, slowed down by a test.
+	closeConn func(network.Conn) error
 }
 
 // staleClearTimeout bounds how long a new page's GossipSub stream is held.
 const staleClearTimeout = 2 * time.Second
-
-// closeStaleConn is replaced by a test.
-var closeStaleConn = network.Conn.Close
 
 // closeStaleWebRTCConns closes an older inbound webrtc-direct connection from
 // a peer as soon as that peer dials in again over webrtc-direct.
@@ -44,7 +43,7 @@ var closeStaleConn = network.Conn.Close
 // page holds one connection, while native peers may keep TCP and WebSocket
 // connections side by side on purpose.
 func closeStaleWebRTCConns(h host.Host) *staleConns {
-	c := &staleConns{clearing: make(map[peer.ID]chan struct{})}
+	c := &staleConns{clearing: make(map[peer.ID]chan struct{}), closeConn: network.Conn.Close}
 	c.notifiee = &network.NotifyBundle{ConnectedF: func(n network.Network, fresh network.Conn) {
 		if fresh.Stat().Direction != network.DirInbound || !isWebRTCDirect(fresh) {
 			return
@@ -61,7 +60,7 @@ func closeStaleWebRTCConns(h host.Host) *staleConns {
 				c.noteClearing(old.RemotePeer())
 			}
 			// Close blocks on the transport; notifications must not.
-			go func(conn network.Conn) { _ = closeStaleConn(conn) }(old)
+			go func(conn network.Conn) { _ = c.closeConn(conn) }(old)
 		}
 	}}
 	h.Network().Notify(c.notifiee)
@@ -105,6 +104,17 @@ func (c *staleConns) waitCleared(p peer.ID) {
 	case <-time.After(staleClearTimeout):
 		c.cleared(p)
 	}
+}
+
+// clearedTracer adds to the statistics that a peer's state is cleared.
+type clearedTracer struct {
+	*gossipStats
+	stale *staleConns
+}
+
+func (t clearedTracer) OnClosedOutboundStream(p peer.ID) {
+	t.gossipStats.OnClosedOutboundStream(p)
+	t.stale.cleared(p)
 }
 
 // pubsubHost is the host as GossipSub sees it: an inbound GossipSub stream
