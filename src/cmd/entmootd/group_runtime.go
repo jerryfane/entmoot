@@ -807,20 +807,19 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 	// A round that is to seal an authority change pulls from every member it
 	// can address, not the usual handful: the seal makes everything dated
 	// before the change stale, so it may only vouch for what all the members
-	// it can reach hold.
+	// it can reach hold. A round that is to sign a due checkpoint pulls from
+	// every member known to serve membership, for the same reason.
 	limit := maxMembershipSyncPeers
 	if session.seal.isArmed() {
 		limit = math.MaxInt
 	}
+	recent := r.recentServers(session, time.Now())
+	if !r.checkpointDue(session) {
+		recent = nil
+	}
 	// Counted from the start: a slow round must not outlast the wait.
 	closedSince := time.Now().Add(-r.closedMemberWait)
-	// So does a checkpoint that is due, for the members known to serve
-	// membership: it is not signed before all of them have answered.
-	var first []entmoot.NodeInfo
-	if r.checkpointDue(session) {
-		first = r.recentServers(session, time.Now())
-	}
-	peers, turn := r.membershipPeersUpTo(session, limit, first)
+	peers, turn := r.membershipPeersUpTo(session, limit, recent)
 	session.peerTurn.Store(int64(turn))
 	if len(peers) == 0 {
 		// Nobody to pull from, which is not a reason to skip the cadence: a
@@ -1488,17 +1487,18 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 	}
 	if len(missing) > 0 || now.Sub(cadence.opened) < checkpointSettle {
 		if cadence.dueSince.IsZero() {
+			// This round started before the checkpoint was due, so it may
+			// not have asked them.
 			cadence.dueSince = now
+			return
 		}
-		overdue := now.Sub(cadence.dueSince) >= checkpointPeerWait
-		if len(missing) > 0 && (overdue || !cadence.logged) {
+		if len(missing) > 0 && !cadence.logged {
 			cadence.logged = true
-			r.logger.Warn("membership checkpoint is due and members that may hold joins cannot be asked",
+			r.logger.Warn("membership checkpoint waits for members that may hold joins and did not answer",
 				slog.String("group_id", session.groupID.String()),
-				slog.Any("missing_peers", missing),
-				slog.Bool("signed_without_them", overdue))
+				slog.Any("missing_peers", missing))
 		}
-		if !overdue {
+		if now.Sub(cadence.dueSince) < checkpointPeerWait {
 			return
 		}
 	}
@@ -1515,7 +1515,8 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 			slog.String("group_id", session.groupID.String()),
 			slog.Uint64("sequence", checkpoint.Sequence),
 			slog.Uint64("covered", checkpoint.Covered),
-			slog.Int("members", len(checkpoint.Members)))
+			slog.Int("members", len(checkpoint.Members)),
+			slog.Any("without_peers", missing))
 	}
 }
 
@@ -1528,7 +1529,7 @@ func (r *groupRuntime) checkpointDue(session *groupSession) bool {
 }
 
 // recentServers lists the members this node pulled everything from in the last
-// checkpointPeerWait, and forgets the others. Members a rewind dropped count,
+// checkpointPeerWait, and forgets the others; every round calls it. Members a rewind dropped count,
 // for the reason membershipPeersUpTo asks them.
 func (r *groupRuntime) recentServers(session *groupSession, now time.Time) []entmoot.NodeInfo {
 	cadence := &session.cadence
