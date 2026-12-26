@@ -15,7 +15,6 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/host"
-	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"entmoot/pkg/entmoot"
@@ -85,7 +84,7 @@ type LiveRouter struct {
 	filter *memberSubscriptionFilter
 	// staleConns closes a reloaded browser's dead connection; see
 	// closeStaleWebRTCConns.
-	staleConns network.Notifiee
+	staleConns *staleConns
 	stats      *gossipStats
 	cancel     context.CancelFunc
 	closeOnce  sync.Once
@@ -144,8 +143,9 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 	params.Dhi = 6
 	params.Dout = 1
 	params.HeartbeatInterval = time.Second
-	stats := &gossipStats{}
-	ps, err := pubsub.NewGossipSub(routerCtx, h,
+	stale := closeStaleWebRTCConns(h)
+	stats := &gossipStats{writerClosed: stale.cleared}
+	ps, err := pubsub.NewGossipSub(routerCtx, pubsubHost{Host: h, stale: stale},
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictSign),
 		pubsub.WithMessageIdFn(envelopeMessageID),
 		pubsub.WithGossipSubParams(params),
@@ -157,11 +157,11 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 		pubsub.WithRawTracer(stats),
 	)
 	if err != nil {
+		h.Network().StopNotify(stale.notifiee)
 		cancel()
 		return nil, fmt.Errorf("libp2p: create GossipSub: %w", err)
 	}
-	staleConns := closeStaleWebRTCConns(h)
-	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: staleConns, stats: stats, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
+	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: stale, stats: stats, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
 	h.SetStreamHandler(FeedProtocol, router.handleFeed)
 	go router.resyncLoop(routerCtx, resyncInterval)
 	return router, nil
@@ -279,7 +279,7 @@ func (r *LiveRouter) Close() error {
 	}
 	r.closeOnce.Do(func() {
 		r.host.RemoveStreamHandler(FeedProtocol)
-		r.host.Network().StopNotify(r.staleConns)
+		r.host.Network().StopNotify(r.staleConns.notifiee)
 		r.cancel()
 	})
 	return nil

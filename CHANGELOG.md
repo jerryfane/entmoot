@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A browser page that reloads no longer sometimes stays without live messages.
+  On a busy node its new subscription could arrive before the node had cleaned
+  up after the old connection, and was then thrown away with it.
+
 ## [1.5.114] - 2026-12-26
 
 ### Fixed

@@ -6,6 +6,8 @@ import (
 	"time"
 
 	libp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 
@@ -19,6 +21,23 @@ import (
 // node, 2026-11-17: ~35 s, after which the page's subscription was gone and it
 // got no live messages for the rest of its session).
 func TestReloadedWebRTCPageReceivesLiveMessages(t *testing.T) {
+	testReloadedPage(t)
+}
+
+// On a busy node the new page has subscribed before GossipSub learns that the
+// old connection is gone.
+func TestReloadedPageKeepsASubscriptionThatOvertakesTheOldConnection(t *testing.T) {
+	restore := closeStaleConn
+	closeStaleConn = func(conn network.Conn) error {
+		time.Sleep(500 * time.Millisecond)
+		return restore(conn)
+	}
+	t.Cleanup(func() { closeStaleConn = restore })
+	testReloadedPage(t)
+}
+
+func testReloadedPage(t *testing.T) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	nodeIdentity, pageIdentity := mustIdentity(t), mustIdentity(t)
@@ -41,7 +60,7 @@ func TestReloadedWebRTCPageReceivesLiveMessages(t *testing.T) {
 	}
 	defer nodeGroup.Close()
 
-	openPage := func() store.MessageStore {
+	openPage := func() (host.Host, store.MessageStore) {
 		page, _, err := NewHost(ctx, pageIdentity, libp2p.NoListenAddrs)
 		if err != nil {
 			t.Fatal(err)
@@ -57,10 +76,10 @@ func TestReloadedWebRTCPageReceivesLiveMessages(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = live.Close() })
 		time.Sleep(1500 * time.Millisecond) // subscription and mesh setup
-		return messages
+		return page, messages
 	}
 
-	firstPage := openPage()
+	firstHost, firstPage := openPage()
 	before := signedLiveMessage(t, nodeIdentity, group, groupID, 10_000, "before reload")
 	if _, err := nodeGroup.Publish(ctx, before); err != nil {
 		t.Fatal(err)
@@ -69,7 +88,9 @@ func TestReloadedWebRTCPageReceivesLiveMessages(t *testing.T) {
 
 	// The page reloads: a new connection under the same peer ID while the
 	// old one stays open, as a crashed tab's does until WebRTC times it out.
-	secondPage := openPage()
+	// A closed page does not dial again, as GossipSub in this one would.
+	firstHost.Peerstore().ClearAddrs(node.ID())
+	_, secondPage := openPage()
 	// Without the repair no message ever arrives. With it, one published before
 	// the page's subscription may still be missed on a busy machine.
 	for i := range 20 {
