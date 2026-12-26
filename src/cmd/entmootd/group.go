@@ -19,7 +19,6 @@ import (
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
 	"entmoot/pkg/entmoot/policy"
-	"entmoot/pkg/entmoot/signing"
 	"entmoot/pkg/entmoot/store"
 )
 
@@ -370,7 +369,7 @@ func createGroupLocalState(ctx context.Context, in groupCreateLocalStateInput) (
 	if err != nil {
 		return groupCreateState{}, nil, err
 	}
-	previousPolicy, hadPreviousPolicy, err := policyStore.Get(ctx, in.GroupID)
+	undoPolicy, err := policyUndo(ctx, policyStore, in.GroupID)
 	if err != nil {
 		return groupCreateState{}, nil, err
 	}
@@ -379,11 +378,7 @@ func createGroupLocalState(ctx context.Context, in groupCreateLocalStateInput) (
 		return groupCreateState{}, nil, err
 	}
 	rollback := func() {
-		if hadPreviousPolicy {
-			_ = policyStore.Put(context.Background(), in.GroupID, previousPolicy)
-		} else {
-			_ = policyStore.Delete(context.Background(), in.GroupID)
-		}
+		_ = undoPolicy()
 		if store, err := esphttp.OpenSQLiteStateStore(in.DataDir); err == nil {
 			defer store.Close()
 			if hadPreviousMetadata {
@@ -411,14 +406,12 @@ func createGroupLocalState(ctx context.Context, in groupCreateLocalStateInput) (
 	if err := metadataStore.SetGroupMetadata(ctx, in.GroupID, metadata); err != nil {
 		return groupCreateState{}, rollback, err
 	}
-	if in.Policy != nil {
-		if err := policyStore.Put(ctx, in.GroupID, *in.Policy); err != nil {
-			return groupCreateState{}, rollback, err
-		}
-		if err := storeCreatePolicy(ctx, in, founder, group.Canonical().ID, now); err != nil {
-			return groupCreateState{}, rollback, err
-		}
-	} else if err := policyStore.Delete(ctx, in.GroupID); err != nil {
+	messages, err := store.OpenSQLite(in.DataDir)
+	if err != nil {
+		return groupCreateState{}, rollback, err
+	}
+	err = storeCreatePolicy(ctx, &policyMessageStore{MessageStore: messages, group: group, policies: policyStore}, in.Identity, in.Policy, now)
+	if err := errors.Join(err, messages.Close()); err != nil {
 		return groupCreateState{}, rollback, err
 	}
 	state := groupCreateState{
@@ -432,38 +425,6 @@ func createGroupLocalState(ctx context.Context, in groupCreateLocalStateInput) (
 		state.PolicySummary = policy.Summary(*in.Policy)
 	}
 	return state, rollback, nil
-}
-
-// storeCreatePolicy writes the policy a group is created with into the group's
-// history as the founder's first policy update. The policy store is this node's
-// own; members get a policy only from the history.
-func storeCreatePolicy(ctx context.Context, in groupCreateLocalStateInput, founder entmoot.NodeInfo, head entmoot.RosterEntryID, now int64) error {
-	body, err := json.Marshal(policy.NewUpdate(in.GroupID, in.Policy, now, uint64(now)))
-	if err != nil {
-		return err
-	}
-	signer, err := signing.NewLocalSigner(founder, in.Identity)
-	if err != nil {
-		return err
-	}
-	message, err := signing.SignMessage(ctx, signer, entmoot.Message{
-		Version:    2,
-		GroupID:    in.GroupID,
-		Author:     founder,
-		Timestamp:  now,
-		Topics:     []string{policy.UpdateTopic},
-		Content:    body,
-		RosterHead: &head,
-	})
-	if err != nil {
-		return err
-	}
-	messages, err := store.OpenSQLite(in.DataDir)
-	if err != nil {
-		return err
-	}
-	_, err = messages.Put(ctx, in.GroupID, message)
-	return errors.Join(err, messages.Close())
 }
 
 func maybeCreateGroupOpenInvite(ctx context.Context, gf *globalFlags, state groupCreateState, activation string) (*groupCreateOpenInviteOutput, error) {

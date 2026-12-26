@@ -9,10 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Members get the policy a group was created with (`group create -policy`).
-  Only the founder's node applied it until somebody ran `group policy set`. For
-  a group created with an older version, run `group policy set` once on the
-  founder's node.
+- Members get the policy a group was created with, by `group create -policy` or
+  by an app. Only the founder's node applied it until somebody ran `group
+  policy set`. For a group created with an older version, run `group policy
+  set` once on the founder's node.
 - The log line "membership checkpoint signed" names every node the checkpoint
   waited for in vain. A node given up on early in the wait was left out when
   another one was lost later.

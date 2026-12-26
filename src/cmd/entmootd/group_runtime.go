@@ -181,6 +181,8 @@ type cadenceState struct {
 	// from after that.
 	dueSince time.Time
 	waitsFor []peer.ID
+	// warned is whether the log says already that this checkpoint waits.
+	warned bool
 }
 
 func (s *sealState) isArmed() bool {
@@ -1487,25 +1489,26 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 	cadence.mu.Lock()
 	defer cadence.mu.Unlock()
 	if !due {
-		cadence.dueSince, cadence.waitsFor = time.Time{}, nil
+		cadence.dueSince, cadence.waitsFor, cadence.warned = time.Time{}, nil, false
 		return
 	}
 	if len(missing) > 0 || now.Sub(cadence.opened) < checkpointSettle {
+		for _, id := range missing {
+			if !slices.Contains(cadence.waitsFor, id) {
+				cadence.waitsFor = append(cadence.waitsFor, id)
+			}
+		}
 		if cadence.dueSince.IsZero() {
 			// This round started before the checkpoint was due, so it may
 			// not have asked them.
 			cadence.dueSince = now
 			return
 		}
-		if len(missing) > 0 && len(cadence.waitsFor) == 0 {
+		if len(missing) > 0 && !cadence.warned {
+			cadence.warned = true
 			r.logger.Warn("membership checkpoint waits for members that may hold joins and did not answer",
 				slog.String("group_id", session.groupID.String()),
 				slog.Any("missing_peers", missing))
-		}
-		for _, id := range missing {
-			if !slices.Contains(cadence.waitsFor, id) {
-				cadence.waitsFor = append(cadence.waitsFor, id)
-			}
 		}
 		if now.Sub(cadence.dueSince) < checkpointPeerWait {
 			return
@@ -1514,7 +1517,7 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 	// A node that never came back is forgotten just before the wait ends, but
 	// its joins are what this checkpoint leaves out.
 	without := cadence.waitsFor
-	cadence.dueSince, cadence.waitsFor = time.Time{}, nil
+	cadence.dueSince, cadence.waitsFor, cadence.warned = time.Time{}, nil, false
 	checkpoint, signed, err := session.group.SignCheckpoint(r.identity, false)
 	if err != nil {
 		r.logger.Warn("membership checkpoint",

@@ -634,9 +634,7 @@ func (e espOperationExecutor) createGroup(ctx context.Context, req esphttp.SignR
 	metadataWritten := false
 	var previousMetadata json.RawMessage
 	metadataHadPrevious := false
-	var previousPolicy entpolicy.Policy
-	policyHadPrevious := false
-	policyWritten := false
+	var undoPolicy func() error
 	var openInvite *groupCreateOpenInviteOutput
 	deviceGroupGranted := false
 	deviceAdminGroupGranted := false
@@ -663,16 +661,8 @@ func (e espOperationExecutor) createGroup(ctx context.Context, req esphttp.SignR
 				slog.Warn("esp group_create rollback: restore metadata failed", slog.String("group_id", gid.String()), slog.String("err", err.Error()))
 			}
 		}
-		if policyWritten {
-			policyStore, err := entpolicy.OpenFileStore(e.dataDir)
-			if err == nil {
-				if policyHadPrevious {
-					err = policyStore.Put(context.Background(), gid, previousPolicy)
-				} else {
-					err = policyStore.Delete(context.Background(), gid)
-				}
-			}
-			if err != nil {
+		if undoPolicy != nil {
+			if err := undoPolicy(); err != nil {
 				slog.Warn("esp group_create rollback: restore policy failed", slog.String("group_id", gid.String()), slog.String("err", err.Error()))
 			}
 		}
@@ -753,18 +743,13 @@ func (e espOperationExecutor) createGroup(ctx context.Context, req esphttp.SignR
 	if err != nil {
 		return nil, err
 	}
-	previousPolicy, policyHadPrevious, err = policyStore.Get(ctx, gid)
+	undoPolicy, err = policyUndo(ctx, policyStore, gid)
 	if err != nil {
 		return nil, err
 	}
-	if policyResolution.Policy != nil {
-		if err := policyStore.Put(ctx, gid, *policyResolution.Policy); err != nil {
-			return nil, err
-		}
-	} else if err := policyStore.Delete(ctx, gid); err != nil {
+	if err := storeCreatePolicy(ctx, &policyMessageStore{MessageStore: st, group: rlog, policies: policyStore}, e.identity, policyResolution.Policy, now); err != nil {
 		return nil, err
 	}
-	policyWritten = true
 	if err := rlog.Close(); err != nil {
 		return nil, err
 	}

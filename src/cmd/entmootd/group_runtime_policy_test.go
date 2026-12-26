@@ -175,35 +175,68 @@ func TestGroupRuntimeFounderPolicyOfflineHistory(t *testing.T) {
 // The policy a group is created with belongs to the group, so a member that
 // joins later must get it, although nobody ran `group policy set`.
 func TestMemberGetsThePolicyTheGroupWasCreatedWith(t *testing.T) {
-	ctx := withTestContext(t)
-	founderIdentity, founderInfo := mustDaemonIdentity(t)
-	gid := daemonTestGroupID(0xb9)
-	root := t.TempDir()
 	p := restrictiveRuntimePolicy()
-	if _, _, err := createGroupLocalState(ctx, groupCreateLocalStateInput{
-		DataDir: root, Identity: founderIdentity, FounderMember: founderInfo.MemberID, FounderPeerID: founderInfo.PeerID,
-		GroupID: gid, Name: "policy", Visibility: groupVisibilityPrivate, JoinMode: groupJoinModeInviteOnly, Policy: &p,
-	}); err != nil {
-		t.Fatal(err)
+	for name, create := range map[string]func(*testing.T, context.Context, string, *keystore.Identity, entmoot.NodeInfo) entmoot.GroupID{
+		"command line": func(t *testing.T, ctx context.Context, root string, founder *keystore.Identity, info entmoot.NodeInfo) entmoot.GroupID {
+			gid := daemonTestGroupID(0xb9)
+			if _, _, err := createGroupLocalState(ctx, groupCreateLocalStateInput{
+				DataDir: root, Identity: founder, FounderMember: info.MemberID, FounderPeerID: info.PeerID,
+				GroupID: gid, Name: "policy", Visibility: groupVisibilityPrivate, JoinMode: groupJoinModeInviteOnly, Policy: &p,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return gid
+		},
+		// The first try fails after the policy was written and is undone.
+		"ESP, second try": func(t *testing.T, ctx context.Context, root string, founder *keystore.Identity, _ entmoot.NodeInfo) entmoot.GroupID {
+			payload, err := json.Marshal(map[string]any{"name": "policy", "policy": p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := testGroupCreateRequest("req-policy")
+			req.Payload, req.CreatedAtMS = payload, time.Now().UnixMilli()
+			for _, joinOK := range []bool{false, true} {
+				sock := testUnixSocketPath(t)
+				stop := serveESPGroupCreateIPC(t, sock, founder.PublicKey, joinOK)
+				exec := espOperationExecutor{dataDir: root, identity: founder, socketPath: sock, timeout: time.Second}
+				_, err := exec.ExecuteSignRequest(ctx, req, nil)
+				stop()
+				if (err == nil) != joinOK {
+					t.Fatalf("group_create with joinOK=%v: %v", joinOK, err)
+				}
+			}
+			gid, err := groupIDForCreateRequest(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return gid
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := withTestContext(t)
+			founderIdentity, founderInfo := mustDaemonIdentity(t)
+			root := t.TempDir()
+			gid := create(t, ctx, root, founderIdentity, founderInfo)
+			founder, member := startPolicyRuntimePair(t, ctx, root, founderIdentity, gid)
+			assertRuntimeContentPolicy(t, ctx, founder, true, "founder")
+			assertRuntimeContentPolicy(t, ctx, member, false, "before-history")
+			connectBothWays(t, ctx, founder.host, member.host)
+			for {
+				member.runtime.catchUp(ctx, member.session)
+				if _, configured, err := member.runtime.policyStore.Get(ctx, gid); err != nil {
+					t.Fatal(err)
+				} else if configured {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("the member never got the policy the group was created with")
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+			assertRuntimeContentPolicy(t, ctx, member, true, "from-create")
+		})
 	}
-	founder, member := startPolicyRuntimePair(t, ctx, root, founderIdentity, gid)
-	assertRuntimeContentPolicy(t, ctx, founder, true, "founder")
-	assertRuntimeContentPolicy(t, ctx, member, false, "before-history")
-	connectBothWays(t, ctx, founder.host, member.host)
-	for {
-		member.runtime.catchUp(ctx, member.session)
-		if _, configured, err := member.runtime.policyStore.Get(ctx, gid); err != nil {
-			t.Fatal(err)
-		} else if configured {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("the member never got the policy the group was created with")
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-	assertRuntimeContentPolicy(t, ctx, member, true, "from-create")
 }
 
 func TestGroupRuntimePolicyHistorySkipsInvalidUpdates(t *testing.T) {
