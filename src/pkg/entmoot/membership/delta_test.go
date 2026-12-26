@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/keystore"
 )
 
@@ -116,7 +117,7 @@ func TestForgedCheckpointDeltasAreRefused(t *testing.T) {
 		"member hidden": func(d *CheckpointDelta) { d.Checkpoint.Members = nil },
 		"leave hidden":  func(d *CheckpointDelta) { d.Removed.Members = nil },
 		"founder gone": func(d *CheckpointDelta) {
-			d.Removed.Members = append([][32]byte{f.memberID(f.founder)}, d.Removed.Members...)
+			d.Removed.Members = append([]entmoot.MemberID{f.memberID(f.founder)}, d.Removed.Members...)
 		},
 	} {
 		other := mustAdoptedCopy(t, first, nil)

@@ -37,6 +37,19 @@ func TestOpenVerifiesAChangedRowAgain(t *testing.T) {
 		}
 		return n
 	}
+	// While another process holds the writer lease, opening writes nothing.
+	if err := f.group.ClaimWriter(); err != nil {
+		t.Fatal(err)
+	}
+	before := remembered()
+	reader, err := Open(f.root, f.groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reader.Close()
+	if n := remembered(); n != before {
+		t.Fatalf("a reader changed the live node's store: %d rows remembered, before %d", n, before)
+	}
 	if err := reopen(); err != nil {
 		t.Fatal(err)
 	}

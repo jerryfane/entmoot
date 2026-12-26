@@ -339,7 +339,7 @@ func newGroup(dir string, groupID entmoot.GroupID, db *sql.DB) (*Group, error) {
 		}
 	}
 	// Without it the next open verifies the same rows again.
-	if err := stored.verified.save(context.Background(), db); err != nil {
+	if err := stored.verified.save(context.Background(), db, g.lease); err != nil {
 		g.logger.Warn("membership: verified rows not remembered",
 			slog.String("group_id", groupID.String()), slog.String("err", err.Error()))
 	}

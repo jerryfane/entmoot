@@ -24,16 +24,16 @@ type CheckpointDelta struct {
 // RemovedEntries names entries of a checkpoint's lists by what they are sorted
 // by.
 type RemovedEntries struct {
-	Members        [][32]byte `json:"members,omitempty"`
-	Banned         [][32]byte `json:"banned,omitempty"`
-	RevokedInvites [][32]byte `json:"revoked_invites,omitempty"`
-	InviteUses     [][32]byte `json:"invite_uses,omitempty"`
+	Members        []entmoot.MemberID `json:"members,omitempty"`
+	Banned         []entmoot.MemberID `json:"banned,omitempty"`
+	RevokedInvites [][32]byte         `json:"revoked_invites,omitempty"`
+	InviteUses     [][32]byte         `json:"invite_uses,omitempty"`
 }
 
 func diffCheckpoint(previous, next Checkpoint) CheckpointDelta {
 	delta := CheckpointDelta{Checkpoint: next}
 	cp, gone := &delta.Checkpoint, &delta.Removed
-	cp.Members, gone.Members = diffSorted(previous.Members, next.Members, memberKey)
+	cp.Members, gone.Members = diffSorted(previous.Members, next.Members, memberIDOf)
 	cp.Banned, gone.Banned = diffSorted(previous.Banned, next.Banned, bannedKey)
 	cp.RevokedInvites, gone.RevokedInvites = diffSorted(previous.RevokedInvites, next.RevokedInvites, inviteKey)
 	cp.InviteUses, gone.InviteUses = diffSorted(previous.InviteUses, next.InviteUses, inviteUseKey)
@@ -44,27 +44,26 @@ func diffCheckpoint(previous, next Checkpoint) CheckpointDelta {
 // with both.
 func (d CheckpointDelta) onto(previous Checkpoint) Checkpoint {
 	cp := d.Checkpoint
-	cp.Members = mergeSorted(previous.Members, cp.Members, d.Removed.Members, memberKey)
+	cp.Members = mergeSorted(previous.Members, cp.Members, d.Removed.Members, memberIDOf)
 	cp.Banned = mergeSorted(previous.Banned, cp.Banned, d.Removed.Banned, bannedKey)
 	cp.RevokedInvites = mergeSorted(previous.RevokedInvites, cp.RevokedInvites, d.Removed.RevokedInvites, inviteKey)
 	cp.InviteUses = mergeSorted(previous.InviteUses, cp.InviteUses, d.Removed.InviteUses, inviteUseKey)
 	return cp
 }
 
-func memberKey(member entmoot.NodeInfo) [32]byte { return memberIDOf(member) }
-func bannedKey(id entmoot.MemberID) [32]byte     { return id }
-func inviteKey(nonce [32]byte) [32]byte          { return nonce }
-func inviteUseKey(use InviteUse) [32]byte        { return use.Nonce }
+func bannedKey(id entmoot.MemberID) entmoot.MemberID { return id }
+func inviteKey(nonce [32]byte) [32]byte              { return nonce }
+func inviteUseKey(use InviteUse) [32]byte            { return use.Nonce }
 
 // diffSorted compares two lists sorted by key: what after has new or changed,
 // and the keys only before has.
-func diffSorted[T any](before, after []T, key func(T) [32]byte) (changed []T, removed [][32]byte) {
+func diffSorted[T any, K ~[32]byte](before, after []T, key func(T) K) (changed []T, removed []K) {
 	for _, entry := range after {
 		at := key(entry)
 		unchanged := false
 		for len(before) > 0 {
 			beforeKey := key(before[0])
-			order := bytes.Compare(beforeKey[:], at[:])
+			order := compareKeys(beforeKey, at)
 			if order > 0 {
 				break
 			}
@@ -85,12 +84,17 @@ func diffSorted[T any](before, after []T, key func(T) [32]byte) (changed []T, re
 	return changed, removed
 }
 
+func compareKeys[K ~[32]byte](a, b K) int {
+	left, right := [32]byte(a), [32]byte(b)
+	return bytes.Compare(left[:], right[:])
+}
+
 // mergeSorted undoes diffSorted.
-func mergeSorted[T any](before, changed []T, removed [][32]byte, key func(T) [32]byte) []T {
+func mergeSorted[T any, K ~[32]byte](before, changed []T, removed []K, key func(T) K) []T {
 	if len(changed) == 0 && len(removed) == 0 {
 		return before
 	}
-	gone := make(map[[32]byte]struct{}, len(removed))
+	gone := make(map[K]struct{}, len(removed))
 	for _, k := range removed {
 		gone[k] = struct{}{}
 	}
@@ -99,8 +103,7 @@ func mergeSorted[T any](before, changed []T, removed [][32]byte, key func(T) [32
 		at := key(entry)
 		replaced := false
 		for len(changed) > 0 && !replaced {
-			changedKey := key(changed[0])
-			order := bytes.Compare(changedKey[:], at[:])
+			order := compareKeys(key(changed[0]), at)
 			if order > 0 {
 				break
 			}
