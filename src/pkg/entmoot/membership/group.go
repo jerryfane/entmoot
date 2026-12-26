@@ -68,7 +68,10 @@ type Group struct {
 	// member's old messages needs.
 	history map[entmoot.RosterEntryID]Record
 	// windows holds the signed windows, by the checkpoint that ends each.
-	windows   map[entmoot.RosterEntryID]SignedWindow
+	windows map[entmoot.RosterEntryID]SignedWindow
+	// verified is what Open found, until ClaimWriter saves it: a command that
+	// only reads leaves the store alone.
+	verified  *verifiedRows
 	state     State
 	effective int
 	// rewoundMembers is the membership of the canonical checkpoint this node
@@ -338,11 +341,7 @@ func newGroup(dir string, groupID entmoot.GroupID, db *sql.DB) (*Group, error) {
 			g.windows[window.closing] = window.window
 		}
 	}
-	// Without it the next open verifies the same rows again.
-	if err := stored.verified.save(context.Background(), db, g.lease); err != nil {
-		g.logger.Warn("membership: verified rows not remembered",
-			slog.String("group_id", groupID.String()), slog.String("err", err.Error()))
-	}
+	g.verified = stored.verified
 	// A legacy chain may still be present for verifying messages that cite it.
 	if legacy, err := LoadLegacyChain(filepath.Dir(filepath.Dir(dir)), groupID); err == nil {
 		g.legacy = legacy
@@ -1275,7 +1274,21 @@ func (g *Group) Legacy() *LegacyChain {
 
 // ClaimWriter takes the single-writer lease.
 func (g *Group) ClaimWriter() error {
-	return g.lease.claim()
+	if err := g.lease.claim(); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.verified == nil {
+		return nil
+	}
+	// If this fails, the next open verifies the same rows again.
+	if err := g.verified.save(context.Background(), g.db); err != nil {
+		g.logger.Warn("membership: verified rows not remembered",
+			slog.String("group_id", g.groupID.String()), slog.String("err", err.Error()))
+	}
+	g.verified = nil
+	return nil
 }
 
 // Close releases the store and the lease.

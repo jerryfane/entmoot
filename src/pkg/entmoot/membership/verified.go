@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"errors"
 )
 
 // verifiedRows remembers which stored rows passed verification in an earlier
@@ -77,9 +76,8 @@ func (v *verifiedRows) check(kind string, raw []byte, verify func() error) error
 }
 
 // save stores the digests of the rows that passed, and drops those no row has
-// any more. Open also serves commands that only read, so it writes under the
-// writer lease, and leaves the work to the process that holds it.
-func (v *verifiedRows) save(ctx context.Context, db *sql.DB, lease *writerLease) error {
+// any more. Only a process that holds the writer lease may call it.
+func (v *verifiedRows) save(ctx context.Context, db *sql.DB) error {
 	if v.err != nil {
 		return v.err
 	}
@@ -92,12 +90,6 @@ func (v *verifiedRows) save(ctx context.Context, db *sql.DB, lease *writerLease)
 	if len(v.added) == 0 && len(gone) == 0 {
 		return nil
 	}
-	if err := lease.claim(); errors.Is(err, ErrWriterActive) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	defer lease.close()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

@@ -25,10 +25,11 @@ func TestOpenVerifiesAChangedRowAgain(t *testing.T) {
 			t.Fatal(err)
 		}
 		group, err := Open(f.root, f.groupID)
-		if err == nil {
-			f.group = group
+		if err != nil {
+			return err
 		}
-		return err
+		f.group = group
+		return group.ClaimWriter()
 	}
 	remembered := func() (n int) {
 		t.Helper()
@@ -37,10 +38,7 @@ func TestOpenVerifiesAChangedRowAgain(t *testing.T) {
 		}
 		return n
 	}
-	// While another process holds the writer lease, opening writes nothing.
-	if err := f.group.ClaimWriter(); err != nil {
-		t.Fatal(err)
-	}
+	// Opening to read writes nothing; becoming the writer does.
 	before := remembered()
 	reader, err := Open(f.root, f.groupID)
 	if err != nil {
@@ -48,7 +46,7 @@ func TestOpenVerifiesAChangedRowAgain(t *testing.T) {
 	}
 	_ = reader.Close()
 	if n := remembered(); n != before {
-		t.Fatalf("a reader changed the live node's store: %d rows remembered, before %d", n, before)
+		t.Fatalf("a reader changed the store: %d rows remembered, before %d", n, before)
 	}
 	if err := reopen(); err != nil {
 		t.Fatal(err)
