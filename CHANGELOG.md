@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The log line "membership checkpoint signed" names every node the checkpoint
+  waited for in vain. A node given up on early in the wait was left out when
+  another one was lost later.
+
 ## [1.5.117] - 2026-12-26
 
 ### Fixed

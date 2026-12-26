@@ -1082,7 +1082,7 @@ func TestCadenceCheckpointWaitsForANodeItLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(5 * time.Millisecond)
-	other, _ := mustDaemonIdentity(t)
+	other, otherInfo := mustDaemonIdentity(t)
 	if _, err := founderSession.group.SignRecord(other, membership.Record{Kind: membership.KindJoin}); err != nil {
 		t.Fatal(err)
 	}
@@ -1115,7 +1115,8 @@ func TestCadenceCheckpointWaitsForANodeItLost(t *testing.T) {
 		t.Fatalf("after the node came back: checkpoint %d, visitor is a member: %t", got, founderSession.group.IsMemberID(*visitorInfo.MemberID))
 	}
 
-	// Gone for good, it holds up the next checkpoint for checkpointPeerWait.
+	// Gone for good, it holds up the next checkpoint for checkpointPeerWait, and
+	// so does a node last pulled from later. The checkpoint names both.
 	founderSession.cancel()
 	if err := memberHost.Close(); err != nil {
 		t.Fatal(err)
@@ -1127,19 +1128,30 @@ func TestCadenceCheckpointWaitsForANodeItLost(t *testing.T) {
 		}
 	}
 	now = time.Now()
-	for _, left := range []time.Duration{time.Minute, 45 * time.Second} {
-		founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait-left))
+	const later = 10 * time.Minute
+	otherBinding, err := libp2ptransport.BindingFromPublicKey(otherInfo.EntmootPubKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	founderSession.cadence.mu.Lock()
+	founderSession.cadence.served[otherBinding.MemberID] = now.Add(later)
+	founderSession.cadence.mu.Unlock()
+	for _, after := range []time.Duration{-time.Minute, -45 * time.Second, time.Second} {
+		founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait+after))
 	}
 	if got := founderSession.group.Canonical().Sequence; got != 1 {
 		t.Fatalf("signed checkpoint %d before the wait was over", got)
 	}
 	var log bytes.Buffer
 	founderRuntime.logger = slog.New(slog.NewTextHandler(&log, nil))
-	founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait+time.Second))
+	founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait+later+time.Second))
 	if got := founderSession.group.Canonical().Sequence; got != 2 {
 		t.Fatalf("checkpoint %d after the wait, want 2", got)
 	}
-	if want := "without_peers=[" + memberHost.ID().String() + "]"; !strings.Contains(log.String(), want) {
-		t.Fatalf("the signed checkpoint does not name the lost node (%s): %s", want, log.String())
+	_, without, _ := strings.Cut(log.String(), "without_peers=")
+	for _, want := range []peer.ID{memberHost.ID(), otherBinding.PeerID} {
+		if !strings.Contains(without, want.String()) {
+			t.Fatalf("the signed checkpoint does not name the lost node %s: %s", want, log.String())
+		}
 	}
 }
