@@ -141,6 +141,11 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 	canonical := group.Canonical()
 	response.Canonical = canonical.ID
 	response.CanonicalSequence = canonical.Sequence
+	// Start from the caller's record cursor and only move it forward when this
+	// answer carries records, so a checkpoint-only page never resets a caller
+	// that continues from the last answer alone.
+	response.NextTimestamp = request.AfterTimestamp
+	response.NextID = request.AfterID
 
 	response.Complete = true
 
@@ -334,8 +339,19 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		return 0, 0, false, errors.New("libp2p: membership pull requires a local group")
 	}
 	var firstErr error
+	var unknownPreviousErr error
+	var peerCanonical entmoot.RosterEntryID
 	var cursorTimestamp int64
 	var cursorID entmoot.RosterEntryID
+	finishErr := func() error {
+		if firstErr != nil {
+			return firstErr
+		}
+		if unknownPreviousErr != nil && !group.HasCheckpoint(peerCanonical) {
+			return unknownPreviousErr
+		}
+		return nil
+	}
 	for round := 0; round < rounds; round++ {
 		canonical := group.Canonical()
 		request := MembershipSyncRequest{
@@ -372,10 +388,21 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			}
 			return checkpoints, records, false, firstErr
 		}
+		peerCanonical = response.Canonical
 		progressed := false
 		for _, checkpoint := range response.Checkpoints {
 			applied, applyErr := group.ApplyCheckpoint(checkpoint)
 			if applyErr != nil {
+				// A page cut between siblings at an earlier sequence leaves
+				// later checkpoints on the losing branch without their
+				// predecessor. Skip them while paging and fail only if we
+				// never reach the canonical checkpoint the peer named.
+				if errors.Is(applyErr, membership.ErrUnknownPrevious) {
+					if unknownPreviousErr == nil {
+						unknownPreviousErr = applyErr
+					}
+					continue
+				}
 				if firstErr == nil {
 					firstErr = applyErr
 				}
@@ -404,7 +431,7 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			}
 		}
 		if response.Complete {
-			return checkpoints, records, true, firstErr
+			return checkpoints, records, true, finishErr()
 		}
 		// The page was cut short, so continue from where it stopped. A page
 		// that neither advanced the cursor nor applied anything would repeat
@@ -412,14 +439,14 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		advanced := (response.NextTimestamp != 0 || response.NextID != (entmoot.RosterEntryID{})) &&
 			(response.NextTimestamp != cursorTimestamp || response.NextID != cursorID)
 		if !advanced && !progressed {
-			return checkpoints, records, false, firstErr
+			return checkpoints, records, false, finishErr()
 		}
 		if advanced {
 			cursorTimestamp = response.NextTimestamp
 			cursorID = response.NextID
 		}
 	}
-	return checkpoints, records, false, firstErr
+	return checkpoints, records, false, finishErr()
 }
 
 // joinRoundInterval paces repeat rounds over the join candidates that timed
@@ -617,8 +644,15 @@ func JoinGroup(ctx context.Context, h host.Host, remote peer.AddrInfo, root stri
 // completeJoin brings a freshly adopted group up to what the peer served,
 // signs the join against it and hands the join to the peer.
 func completeJoin(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, identity *keystore.Identity, capability entmoot.BootstrapCapability, applicant entmoot.NodeInfo, response MembershipSyncResponse) error {
+	var unknownPreviousErr error
 	for _, checkpoint := range response.Checkpoints[1:] {
 		if _, err := group.ApplyCheckpoint(checkpoint); err != nil {
+			if errors.Is(err, membership.ErrUnknownPrevious) {
+				if unknownPreviousErr == nil {
+					unknownPreviousErr = err
+				}
+				continue
+			}
 			return err
 		}
 	}
@@ -643,6 +677,9 @@ func completeJoin(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 		if !complete {
 			return errors.New("libp2p: peer stopped serving membership before it was complete")
 		}
+	}
+	if unknownPreviousErr != nil && !group.HasCheckpoint(response.Canonical) {
+		return unknownPreviousErr
 	}
 	record := membership.Record{Kind: membership.KindJoin, Subject: applicant, Invite: &capability}
 	signed, err := group.SignRecord(identity, record)
