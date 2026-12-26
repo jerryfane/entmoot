@@ -72,7 +72,7 @@ type MembershipSyncRequest struct {
 	AfterTimestamp int64                 `json:"after_timestamp,omitempty"`
 	AfterID        entmoot.RosterEntryID `json:"after_id,omitempty"`
 	Limit          int                   `json:"limit,omitempty"`
-	// Window asks for a founder-signed window instead, named by the checkpoint
+	// Window asks for a signed window instead, named by the checkpoint
 	// that ends it (see membership.SignedWindow). A pointer,
 	// so other requests do not carry the field: nodes before v1.5.116 refuse a
 	// request with a field they do not know.
@@ -98,8 +98,7 @@ type MembershipSyncResponse struct {
 	// walking the same prefix again.
 	NextTimestamp int64                 `json:"next_timestamp,omitempty"`
 	NextID        entmoot.RosterEntryID `json:"next_id,omitempty"`
-	// WindowSignature is the founder's, over all records of the window asked
-	// for. Set only in answers to such a request.
+	// WindowSignature covers all records of the window asked for. Set only in answers to such a request.
 	WindowSignature []byte `json:"window_signature,omitempty"`
 	// Complete is false when checkpoints or records were cut by a page limit.
 	Complete bool          `json:"complete"`
@@ -234,10 +233,7 @@ func afterCursor(record membership.Record, afterTimestamp int64, afterID entmoot
 	if afterTimestamp == 0 && afterID == (entmoot.RosterEntryID{}) {
 		return true
 	}
-	if record.Timestamp != afterTimestamp {
-		return record.Timestamp > afterTimestamp
-	}
-	return bytes.Compare(record.ID[:], afterID[:]) > 0
+	return membership.RecordFollows(record, afterTimestamp, afterID)
 }
 
 // removalRecordFor finds the signed record by which this group removed the
@@ -486,7 +482,7 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 	return checkpoints, records, false, finishErr()
 }
 
-// FetchWindow asks a peer for the founder-signed window that closing ends and
+// FetchWindow asks a peer for the signed window that closing ends and
 // keeps it once it verifies (see membership.Group.FillWindow). It reports false
 // without an error when the peer does not have it either.
 func FetchWindow(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, closing membership.Checkpoint) (bool, error) {

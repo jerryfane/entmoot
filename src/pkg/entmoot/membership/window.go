@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/canonical"
@@ -20,24 +21,25 @@ import (
 // member for everybody who moved in that window, and the messages they sent
 // before its end stay refused.
 //
-// So the founder's node signs the list of each window's records, and a node
-// that lacks them can take them from any peer that has the list. Without that
-// signature the records prove nothing: a checkpoint commits to the membership
-// they lead to and to their number, not to which they are, and anybody can sign
-// a join or a leave of its own with an old date. Apply refuses such a record as
-// stale; only a node that was there can say which ones came in time.
+// So the node that signs a checkpoint also signs the list of the records it
+// folded in, and every node takes that list from any peer that has it. Without
+// the signature the records prove nothing: a checkpoint commits to the
+// membership they lead to and to their number, not to which they are, and
+// anybody can sign a join or a leave of its own with an old date. Not even the
+// founder can vouch for a checkpoint an admin signed: the record it holds may
+// not be the one the admin folded in, even if both have the same effect.
 
 const windowDomain = "entmoot/membership-window/v1\x00"
 
 // SignedWindow is the records that changed the group in one window, in the
-// order of their timestamps and ids, with the founder's signature over the
-// list.
+// order of their timestamps and ids, with the signature of the checkpoint's
+// signer over the list.
 type SignedWindow struct {
 	Records   []Record `json:"records"`
 	Signature []byte   `json:"signature"`
 }
 
-// windowSigningBytes is what the founder signs: the group, the checkpoint that
+// windowSigningBytes is what is signed: the group, the checkpoint that
 // closes the window, and the ids of its records.
 func windowSigningBytes(groupID entmoot.GroupID, closing entmoot.RosterEntryID, records []Record) ([]byte, error) {
 	ids := make([]entmoot.RosterEntryID, len(records))
@@ -76,26 +78,7 @@ func (g *Group) ClosedWindows() []Checkpoint {
 	return out
 }
 
-// HoldsWindow reports whether this node can place members in the window that
-// closing ends: it has the founder's list, or its own records reproduce the
-// checkpoint. The latter takes tens of milliseconds in a group of thousands, so
-// it is asked about one window at a time, and the answer is worth keeping: a
-// window that is complete stays so.
-func (g *Group) HoldsWindow(closing entmoot.RosterEntryID) bool {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	if _, ok := g.windows[closing]; ok {
-		return true
-	}
-	base, next, ok := g.windowBoundsLocked(closing)
-	if !ok {
-		return false
-	}
-	_, complete := windowReproduces(base, next, g.windowLocked(base, next.Timestamp))
-	return complete
-}
-
-// SignedWindow returns the founder's list for the window that closing ends.
+// SignedWindow returns the signed list for the window that closing ends.
 func (g *Group) SignedWindow(closing entmoot.RosterEntryID) (SignedWindow, bool) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -104,8 +87,9 @@ func (g *Group) SignedWindow(closing entmoot.RosterEntryID) (SignedWindow, bool)
 }
 
 // SignWindow signs the list for the window that closing ends, from the records
-// this node holds. Only the founder's node may, and only for a window it holds
-// completely; it reports false for one it does not.
+// this node holds. Only the signer of that checkpoint may: it holds the records
+// it folded in, and has refused every other one for that window since. It
+// reports false when they are no longer all there.
 func (g *Group) SignWindow(identity *keystore.Identity, closing entmoot.RosterEntryID) (bool, error) {
 	g.mu.RLock()
 	base, next, ok := g.windowBoundsLocked(closing)
@@ -114,8 +98,8 @@ func (g *Group) SignWindow(identity *keystore.Identity, closing entmoot.RosterEn
 		held = g.windowLocked(base, next.Timestamp)
 	}
 	g.mu.RUnlock()
-	if !ok || !bytes.Equal(identity.PublicKey, next.Founder.EntmootPubKey) {
-		return false, fmt.Errorf("%w: only the founder signs a window of its group", ErrNotAuthorised)
+	if !ok || !bytes.Equal(identity.PublicKey, next.Signer.EntmootPubKey) {
+		return false, fmt.Errorf("%w: only the signer of a checkpoint signs its window", ErrNotAuthorised)
 	}
 	effective, complete := windowReproduces(base, next, held)
 	if !complete {
@@ -125,7 +109,7 @@ func (g *Group) SignWindow(identity *keystore.Identity, closing entmoot.RosterEn
 	for _, rec := range effective {
 		records = append(records, cloneRecord(rec))
 	}
-	slices.SortFunc(records, compareRecords)
+	sortRecords(records)
 	payload, err := windowSigningBytes(g.groupID, closing, records)
 	if err != nil {
 		return false, err
@@ -134,7 +118,7 @@ func (g *Group) SignWindow(identity *keystore.Identity, closing entmoot.RosterEn
 }
 
 // FillWindow keeps a list and its records that a peer served for the window
-// that closing ends, once the founder's signature on it verifies.
+// that closing ends, once the signature of the checkpoint's signer verifies.
 //
 // They are kept apart from the records this node holds itself. Those may
 // include some the group's chain left out, such as a join accepted while this
@@ -158,8 +142,8 @@ func (g *Group) verifyWindowLocked(closing entmoot.RosterEntryID, window SignedW
 	if err != nil {
 		return err
 	}
-	if !keystore.Verify(next.Founder.EntmootPubKey, payload, window.Signature) {
-		return fmt.Errorf("%w: the founder did not sign this window", entmoot.ErrSigInvalid)
+	if !keystore.Verify(next.Signer.EntmootPubKey, payload, window.Signature) {
+		return fmt.Errorf("%w: the signer of the checkpoint did not sign this window", entmoot.ErrSigInvalid)
 	}
 	for _, rec := range window.Records {
 		if err := VerifyRecord(rec); err != nil {
@@ -211,14 +195,19 @@ func windowReproduces(base, next Checkpoint, records []Record) ([]Record, bool) 
 	return effective, uint64(len(effective)) == next.Covered && sameMembership(state, stateFrom(next))
 }
 
-func compareRecords(a, b Record) int {
-	if a.Timestamp != b.Timestamp {
-		if a.Timestamp < b.Timestamp {
-			return -1
-		}
-		return 1
+// RecordFollows reports whether a record sorts after a position in the order
+// records are paged and windows are signed in: by timestamp, then id.
+func RecordFollows(rec Record, timestampMS int64, id entmoot.RosterEntryID) bool {
+	if rec.Timestamp != timestampMS {
+		return rec.Timestamp > timestampMS
 	}
-	return bytes.Compare(a.ID[:], b.ID[:])
+	return bytes.Compare(rec.ID[:], id[:]) > 0
+}
+
+func sortRecords(records []Record) {
+	sort.Slice(records, func(i, j int) bool {
+		return RecordFollows(records[j], records[i].Timestamp, records[i].ID)
+	})
 }
 
 func loadWindows(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (map[entmoot.RosterEntryID]SignedWindow, error) {

@@ -14,10 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hour for a node it was in touch with and lost, and for two minutes after a
   start.
 - A node that joins a group later now also gets the messages people sent
-  between joining and the next checkpoint. The founder's node now signs the
-  list of membership records behind each checkpoint, and a node that lacks them
-  fetches the list from any node with this version. The founder's node must run
-  this version too.
+  between joining and the next checkpoint. The node that signs a checkpoint now
+  also signs the list of membership records behind it, and every node with this
+  version fetches and serves these lists. The node that signed the checkpoints,
+  usually the founder's, must run this version too.
 
 ## [1.5.115] - 2026-12-26
 

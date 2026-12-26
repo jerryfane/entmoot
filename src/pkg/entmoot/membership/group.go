@@ -67,8 +67,7 @@ type Group struct {
 	// a window a checkpoint closed, which is what verifying a departed
 	// member's old messages needs.
 	history map[entmoot.RosterEntryID]Record
-	// windows holds the founder-signed windows, by the checkpoint that ends
-	// each.
+	// windows holds the signed windows, by the checkpoint that ends each.
 	windows   map[entmoot.RosterEntryID]SignedWindow
 	state     State
 	effective int
@@ -829,12 +828,7 @@ func (g *Group) Pending() []Record {
 		}
 		out = append(out, cloneRecord(rec))
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Timestamp != out[j].Timestamp {
-			return out[i].Timestamp < out[j].Timestamp
-		}
-		return bytes.Compare(out[i].ID[:], out[j].ID[:]) < 0
-	})
+	sortRecords(out)
 	return out
 }
 
@@ -860,12 +854,7 @@ func (g *Group) PendingFor(base Checkpoint) []Record {
 		}
 		out = append(out, cloneRecord(rec))
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Timestamp != out[j].Timestamp {
-			return out[i].Timestamp < out[j].Timestamp
-		}
-		return bytes.Compare(out[i].ID[:], out[j].ID[:]) < 0
-	})
+	sortRecords(out)
 	return out
 }
 
@@ -1166,8 +1155,9 @@ func (g *Group) RewoundMemberInfos() []entmoot.NodeInfo {
 // window before it. So when a later checkpoint closes the window and the
 // member's standing moves inside it, the records this node holds must
 // reproduce that checkpoint before they can place the member; a node missing
-// some of them answers not a member rather than guess. The founder's signed list
-// for the window decides instead when this node has it (see SignedWindow).
+// some of them answers not a member rather than guess. The list the
+// checkpoint's signer signed for the window decides instead when this node has
+// it (see SignedWindow).
 //
 // known is false when the id means nothing to this node, so the caller can
 // hold the message rather than reject it.

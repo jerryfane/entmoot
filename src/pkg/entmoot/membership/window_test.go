@@ -11,9 +11,9 @@ import (
 
 // The records of a window decide who may be the author of an old message. The
 // checkpoint does not say which they are, and members can sign a join or a
-// leave with an old date, so a node must take only the list the founder signed,
+// leave with an old date, so a node must take only the list signed with the checkpoint,
 // from whichever peer it comes.
-func TestFillWindowTakesOnlyTheListTheFounderSigned(t *testing.T) {
+func TestFillWindowTakesOnlyTheListSignedWithTheCheckpoint(t *testing.T) {
 	f := newFixture(t, Policy{JoinRule: JoinRuleOpen, CheckpointEvery: DefaultCheckpointEvery})
 	base := f.group.Canonical()
 	visitor, impostor, stayer := mustIdentity(t), mustIdentity(t), mustIdentity(t)
@@ -37,7 +37,7 @@ func TestFillWindowTakesOnlyTheListTheFounderSigned(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok := f.group.SignedWindow(closing.ID); ok {
-		t.Fatal("the window is served before the founder signed it")
+		t.Fatal("the window is served before it was signed")
 	}
 	if _, err := f.group.SignWindow(stayer, closing.ID); !errors.Is(err, ErrNotAuthorised) {
 		t.Fatalf("a member signed the window: %v", err)
@@ -59,8 +59,8 @@ func TestFillWindowTakesOnlyTheListTheFounderSigned(t *testing.T) {
 	if _, err := late.ApplyCheckpoint(closing); err != nil {
 		t.Fatal(err)
 	}
-	if windows := late.ClosedWindows(); len(windows) != 1 || windows[0].ID != closing.ID || late.HoldsWindow(closing.ID) {
-		t.Fatalf("the late node lists %d windows; holds it: %t", len(windows), late.HoldsWindow(closing.ID))
+	if windows := late.ClosedWindows(); len(windows) != 1 || windows[0].ID != closing.ID {
+		t.Fatalf("the late node lists %d windows", len(windows))
 	}
 	if ok, err := late.SignWindow(f.founder, closing.ID); ok || err != nil {
 		t.Fatalf("the founder signed a window from a node that lacks its records: %t, %v", ok, err)
@@ -89,8 +89,9 @@ func TestFillWindowTakesOnlyTheListTheFounderSigned(t *testing.T) {
 		"signed by the founder, not in it":   signedBy(f.founder, joined, left, record(stayer, KindJoin, closing.Timestamp+1)),
 		"signed by the founder, one changed": signedBy(f.founder, joined, left, func() Record { rec := stayed; rec.Timestamp--; return rec }()),
 	} {
-		if err := late.FillWindow(closing.ID, window); err == nil || late.HoldsWindow(closing.ID) {
-			t.Fatalf("%s: err=%v, holds the window: %t; want it refused", name, err, late.HoldsWindow(closing.ID))
+		err := late.FillWindow(closing.ID, window)
+		if _, held := late.SignedWindow(closing.ID); err == nil || held {
+			t.Fatalf("%s: err=%v, kept: %t; want it refused", name, err, held)
 		}
 	}
 
@@ -114,7 +115,7 @@ func TestFillWindowTakesOnlyTheListTheFounderSigned(t *testing.T) {
 			}
 			defer late.Close()
 		}
-		if window, ok := late.SignedWindow(closing.ID); !ok || len(window.Records) != 3 || !late.HoldsWindow(closing.ID) {
+		if window, ok := late.SignedWindow(closing.ID); !ok || len(window.Records) != 3 {
 			t.Fatalf("%s: the window is gone or not served on", phase)
 		}
 		if member(visitor, joined.Timestamp-1) || !member(visitor, joined.Timestamp) || !member(visitor, left.Timestamp-1) || member(visitor, left.Timestamp) {
@@ -123,5 +124,76 @@ func TestFillWindowTakesOnlyTheListTheFounderSigned(t *testing.T) {
 	}
 	if _, active, _ := late.MemberAt(entmoot.MemberID(f.memberID(impostor)), base.ID, 1_015); active {
 		t.Fatal("the impostor is a member")
+	}
+}
+
+// The founder can hold another record than the one an admin folded into its
+// checkpoint, with the same effect on the membership. Only the admin knows, so
+// only its list counts, and it corrects the founder's own view too.
+func TestTheAdminThatSignedACheckpointSignsItsWindow(t *testing.T) {
+	f := newFixture(t, Policy{JoinRule: JoinRuleOpen, CheckpointEvery: DefaultCheckpointEvery})
+	admin, alice, carol := mustIdentity(t), mustIdentity(t), mustIdentity(t)
+	for _, identity := range []*keystore.Identity{admin, alice} {
+		f.tick(10)
+		if _, err := f.group.SignRecord(identity, Record{Kind: KindJoin}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.tick(10)
+	policy := f.group.Policy()
+	policy.Admins = append(policy.Admins, f.memberID(admin))
+	if _, err := f.group.SignRecord(f.founder, Record{Kind: KindPolicy, Policy: &policy}); err != nil {
+		t.Fatal(err)
+	}
+	f.tick(10)
+	base, _, err := f.group.SignCheckpoint(f.founder, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealing := mustAdoptedCopy(t, base, nil)
+	sealing.SetNow(f.group.now)
+	record := func(actor, subject *keystore.Identity, kind Kind, atMS int64) Record {
+		t.Helper()
+		rec, err := SignRecord(actor, Record{GroupID: f.groupID, Kind: kind, Actor: f.info(actor), Subject: f.info(subject), Timestamp: atMS})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	start := base.Timestamp
+	removal := record(admin, alice, KindRemove, start+10)
+	carolJoins := record(carol, carol, KindJoin, start+30)
+	f.tick(100)
+	for group, records := range map[*Group][]Record{
+		sealing: {removal, carolJoins},
+		f.group: {record(alice, alice, KindLeave, start+20), carolJoins},
+	} {
+		for _, rec := range records {
+			if _, err := group.Apply(rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	closing, _, err := sealing.SignCheckpoint(admin, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.group.ApplyCheckpoint(closing); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.group.SignWindow(f.founder, closing.ID); ok || !errors.Is(err, ErrNotAuthorised) {
+		t.Fatalf("the founder signed the admin's window: %t, %v", ok, err)
+	}
+	if ok, err := sealing.SignWindow(admin, closing.ID); !ok || err != nil {
+		t.Fatalf("the admin could not sign its window: %t, %v", ok, err)
+	}
+	window, _ := sealing.SignedWindow(closing.ID)
+	if err := f.group.FillWindow(closing.ID, window); err != nil {
+		t.Fatal(err)
+	}
+	for atMS, want := range map[int64]bool{start + 9: true, start + 15: false} {
+		if _, active, _ := f.group.MemberAt(f.memberID(alice), base.ID, atMS); active != want {
+			t.Fatalf("on the founder's node Alice is a member %d ms in: %t, want %t", atMS-start, active, want)
+		}
 	}
 }

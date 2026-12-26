@@ -124,14 +124,14 @@ type groupSession struct {
 
 // windowState is what fillWindows and signWindows remember.
 type windowState struct {
-	// asked is when each window was last asked for, held the windows this node
-	// need not ask for, and failed when a peer last gave no proper answer.
-	// groupSession.catchup guards them.
+	// asked is when each window was last asked for, failed when a peer last
+	// gave no proper answer, and turn where the next pass starts among the
+	// peers. groupSession.catchup guards them.
 	asked  map[entmoot.RosterEntryID]time.Time
-	held   map[entmoot.RosterEntryID]struct{}
 	failed map[peer.ID]time.Time
-	// lacking is the windows the founder's node cannot sign because it does not
-	// hold them completely. signing guards it.
+	turn   int
+	// lacking is the windows this node signed the checkpoint of and no longer
+	// has all records of. signing guards it.
 	signing sync.Mutex
 	lacking map[entmoot.RosterEntryID]struct{}
 }
@@ -760,7 +760,7 @@ const (
 	maxWindowPeers          = 3
 	windowRetryInterval     = time.Hour
 	windowPeerRetryInterval = 10 * time.Minute
-	// maxWindowsSignedPerRound bounds how many the founder's node signs in one
+	// maxWindowsSignedPerRound bounds how many windows a node signs in one
 	// membership round: each takes tens of milliseconds in a large group.
 	maxWindowsSignedPerRound = 8
 	// closedMemberWait is how long before a round's start this node may have
@@ -1785,15 +1785,15 @@ retry:
 	if summary.Inserted > 0 {
 		r.reconcileProfilesFromHistory(ctx, session)
 	}
-	if summary.UnauthorizedAuthors > 0 {
-		r.fillWindows(ctx, session, r.servingProtocol(keepers, libp2ptransport.MembershipProtocol))
-	}
+	r.fillWindows(ctx, session, r.servingProtocol(keepers, libp2ptransport.MembershipProtocol))
 }
 
-// fillWindows asks for the founder-signed membership records this node lacks,
-// which it needs to accept messages from before an author's first checkpoint
-// (see membership.SignedWindow). The next catch-up then fetches those messages
-// again. The caller holds session.catchup.
+// fillWindows asks for the signed windows this node has not got (see
+// membership.SignedWindow). It needs them to accept messages from before an
+// author's first checkpoint; a node that was there at the time takes them too,
+// so that a late one finds them without the node that signed. The next catch-up
+// fetches the messages that were refused again. The caller holds
+// session.catchup.
 func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, keepers []peer.AddrInfo) {
 	now := time.Now()
 	windows := &session.windows
@@ -1804,35 +1804,35 @@ func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, k
 		return ok && now.Sub(failed) < windowPeerRetryInterval ||
 			r.host.Network().Connectedness(keeper.ID) != network.Connected
 	})
-	// The founder has them if anybody does.
-	if founder, err := libp2ptransport.BindingFromPublicKey(session.group.Founder().EntmootPubKey); err == nil {
-		if i := slices.IndexFunc(keepers, func(keeper peer.AddrInfo) bool { return keeper.ID == founder.PeerID }); i > 0 {
-			keepers[0], keepers[i] = keepers[i], keepers[0]
-		}
+	if len(keepers) == 0 {
+		return
 	}
-	keepers = keepers[:min(len(keepers), maxWindowPeers)]
 	if windows.asked == nil {
 		windows.asked = make(map[entmoot.RosterEntryID]time.Time)
-		windows.held = make(map[entmoot.RosterEntryID]struct{})
 		windows.failed = make(map[peer.ID]time.Time)
 	}
+	// Other members each pass, so a list only few have is found.
+	turn := windows.turn % len(keepers)
+	keepers = append(append(make([]peer.AddrInfo, 0, len(keepers)), keepers[turn:]...), keepers[:turn]...)
 	asked, filled := 0, 0
 	for _, closing := range session.group.ClosedWindows() {
 		if asked == maxWindowsPerPass || len(keepers) == 0 || ctx.Err() != nil {
 			break
 		}
+		if _, ok := session.group.SignedWindow(closing.ID); ok {
+			continue
+		}
 		if at, ok := windows.asked[closing.ID]; ok && now.Sub(at) < windowRetryInterval {
 			continue
 		}
-		if _, ok := windows.held[closing.ID]; ok {
-			continue
-		}
-		if session.group.HoldsWindow(closing.ID) {
-			windows.held[closing.ID] = struct{}{}
-			continue
-		}
 		asked++
-		for i := 0; i < len(keepers); {
+		// The node that signed the checkpoint has it if anybody does.
+		if signer, err := libp2ptransport.BindingFromPublicKey(closing.Signer.EntmootPubKey); err == nil {
+			if i := slices.IndexFunc(keepers, func(keeper peer.AddrInfo) bool { return keeper.ID == signer.PeerID }); i > 0 {
+				keepers[0], keepers[i] = keepers[i], keepers[0]
+			}
+		}
+		for i := 0; i < min(len(keepers), maxWindowPeers); {
 			requestCtx, cancel := context.WithTimeout(ctx, r.pullTimeout)
 			ok, err := libp2ptransport.FetchWindow(requestCtx, r.host, keepers[i], session.group, closing)
 			cancel()
@@ -1856,27 +1856,28 @@ func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, k
 		}
 	}
 	if asked > 0 {
-		r.logger.Info("libp2p membership history requested",
+		windows.turn += maxWindowPeers
+		r.logger.Info("libp2p membership windows requested",
 			slog.String("group_id", session.groupID.String()),
 			slog.Int("windows", asked),
 			slog.Int("filled", filled))
 	}
 }
 
-// signWindows signs, on the founder's node, the lists of the windows it holds,
-// a few per round: a group can have a hundred when this first runs.
+// signWindows signs the windows of the checkpoints this node signed, a few per
+// round: a group can have a hundred when this first runs.
 func (r *groupRuntime) signWindows(session *groupSession) {
-	if !bytes.Equal(session.group.Founder().EntmootPubKey, r.identity.PublicKey) || !session.windows.signing.TryLock() {
+	if !session.windows.signing.TryLock() {
 		return
 	}
 	defer session.windows.signing.Unlock()
-	if session.windows.lacking == nil {
-		session.windows.lacking = make(map[entmoot.RosterEntryID]struct{})
-	}
 	signed := 0
 	for _, closing := range session.group.ClosedWindows() {
 		if signed == maxWindowsSignedPerRound {
 			break
+		}
+		if !bytes.Equal(closing.Signer.EntmootPubKey, r.identity.PublicKey) {
+			continue
 		}
 		if _, ok := session.group.SignedWindow(closing.ID); ok {
 			continue
@@ -1894,6 +1895,9 @@ func (r *groupRuntime) signWindows(session *groupSession) {
 			return
 		}
 		if !ok {
+			if session.windows.lacking == nil {
+				session.windows.lacking = make(map[entmoot.RosterEntryID]struct{})
+			}
 			session.windows.lacking[closing.ID] = struct{}{}
 		}
 	}
