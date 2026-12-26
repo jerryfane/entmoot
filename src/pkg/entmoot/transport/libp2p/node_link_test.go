@@ -63,10 +63,11 @@ func TestUsedUpConnectionThatCannotBeRedialledIsRemembered(t *testing.T) {
 	local, remote := pair.hosts[0], pair.hosts[1].ID()
 	useUpStreamIDs(t, local.Network().ConnsToPeer(remote))
 	local.Peerstore().ClearAddrs(remote)
+	before := time.Now()
 	if _, err := openStream(ctx, local, peer.AddrInfo{ID: remote}, HistoryProtocol); err == nil {
 		t.Fatal("a peer without an address was dialled again")
 	}
-	if got := RecentlyClosed(local); !slices.Equal(got, []peer.ID{remote}) {
+	if got := ClosedSince(local, before); !slices.Equal(got, []peer.ID{remote}) {
 		t.Fatalf("recently closed peers = %v, want %s", got, remote)
 	}
 }

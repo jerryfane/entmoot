@@ -86,6 +86,8 @@ type groupRuntime struct {
 	// membershipRoundTimeout; shortened by tests).
 	pullTimeout  time.Duration
 	roundTimeout time.Duration
+	// closedMemberWait is the constant of that name, shortened by tests.
+	closedMemberWait time.Duration
 
 	mu       sync.RWMutex
 	sessions map[entmoot.GroupID]*groupSession
@@ -222,6 +224,7 @@ func newGroupRuntime(cfg groupRuntimeConfig) (*groupRuntime, error) {
 		sessions:         make(map[entmoot.GroupID]*groupSession),
 		pullTimeout:      membershipPullTimeout,
 		roundTimeout:     membershipRoundTimeout,
+		closedMemberWait: closedMemberWait,
 		joining:          make(map[entmoot.GroupID]chan struct{}),
 		policyEnforcers:  make(map[entmoot.GroupID]*groupPolicyEnforcer),
 	}
@@ -716,6 +719,10 @@ const (
 	// out of time before asking a member is not a synchronized round.
 	membershipPullTimeout  = 10 * time.Second
 	membershipRoundTimeout = 30 * time.Second
+	// closedMemberWait is how long before a round's start this node may have
+	// closed a member's connection for the round still to wait for it (see
+	// awaitedMembers): a few of the rounds in which the member dials back.
+	closedMemberWait = 4 * membershipSyncInterval
 	// minSealInterval bounds how often the sealer signs a checkpoint for
 	// authority changes alone. Every one is founder-signed and so retained for
 	// good (it is what a joiner holding no group state can anchor on), so an
@@ -753,6 +760,8 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 	if session.seal.isArmed() {
 		limit = math.MaxInt
 	}
+	// Counted from the start: a slow round must not outlast the wait.
+	closedSince := time.Now().Add(-r.closedMemberWait)
 	peers, turn := r.membershipPeersUpTo(session, limit)
 	session.peerTurn.Store(int64(turn))
 	if len(peers) == 0 {
@@ -852,16 +861,7 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 				slog.String("peer_id", remote.ID.String()))
 		}
 	}
-	// A member whose connection this node closed to replace it, for a request
-	// of any kind, is not an offline one: until it has dialled back and been
-	// pulled in full, it may hold records nobody else has.
-	for _, id := range libp2ptransport.RecentlyClosed(r.host) {
-		if _, ok := complete[id]; ok {
-			continue
-		}
-		if binding, err := libp2ptransport.PeerBinding(r.host, id); err != nil || !session.group.IsMemberID(binding.MemberID) {
-			continue
-		}
+	for _, id := range r.awaitedMembers(session, closedSince, complete) {
 		short = true
 		if !slices.Contains(addressable, id) {
 			lagging = append(lagging, id.String())
@@ -879,6 +879,29 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 	// node signed itself count towards the cadence too, so a founder admitting
 	// members while nothing arrives from anybody else must still checkpoint.
 	r.signCheckpointIfDue(session)
+}
+
+// awaitedMembers lists the members that this node was connected to until it
+// closed the connection itself to replace it, for a request of any kind, and
+// that are not among pulled. Such a member is not an offline one: until it has
+// dialled back and been pulled in full, it may hold records nobody else has.
+// Members a rewind dropped count too, for the reason membershipPeersUpTo asks
+// them.
+func (r *groupRuntime) awaitedMembers(session *groupSession, closedSince time.Time, pulled map[peer.ID]struct{}) []peer.ID {
+	closed := slices.DeleteFunc(libp2ptransport.ClosedSince(r.host, closedSince), func(id peer.ID) bool {
+		_, ok := pulled[id]
+		return ok
+	})
+	if len(closed) == 0 {
+		return nil
+	}
+	var out []peer.ID
+	for _, info := range session.group.ReachableMemberInfos() {
+		if binding, err := libp2ptransport.BindingFromPublicKey(info.EntmootPubKey); err == nil && slices.Contains(closed, binding.PeerID) {
+			out = append(out, binding.PeerID)
+		}
+	}
+	return out
 }
 
 // inviteReconciler wakes a session's invite worker, reconcileInvites,

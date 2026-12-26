@@ -70,11 +70,19 @@ func TestReloadedWebRTCPageReceivesLiveMessages(t *testing.T) {
 	// The page reloads: a new connection under the same peer ID while the
 	// old one stays open, as a crashed tab's does until WebRTC times it out.
 	secondPage := openPage()
-	after := signedLiveMessage(t, nodeIdentity, group, groupID, 11_000, "after reload")
-	if _, err := nodeGroup.Publish(ctx, after); err != nil {
-		t.Fatal(err)
+	// Without the repair no message ever arrives. With it, one published before
+	// the page's subscription may still be missed on a busy machine.
+	for i := range 20 {
+		after := signedLiveMessage(t, nodeIdentity, group, groupID, int64(11_000+i), "after reload")
+		if _, err := nodeGroup.Publish(ctx, after); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		if has, err := secondPage.Has(ctx, groupID, after.ID); err != nil {
+			t.Fatal(err)
+		} else if has {
+			return
+		}
 	}
-	wait, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	waitForStoredMessage(t, wait, secondPage, groupID, after.ID)
+	t.Fatal("the reloaded page received no live message in 10 seconds")
 }

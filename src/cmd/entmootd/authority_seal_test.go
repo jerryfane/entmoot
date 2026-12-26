@@ -19,6 +19,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
+	multiaddr "github.com/multiformats/go-multiaddr"
 
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/ipc"
@@ -236,6 +237,23 @@ func TestSealWaitsForAMemberWhoseConnectionThisNodeClosed(t *testing.T) {
 	connectBothWays(t, ctx, founderHost, otherHost)
 	connectBothWays(t, ctx, founderHost, memberHost)
 
+	// The daemon's own first round finds the change; the next one may seal it.
+	for deadline := time.Now().Add(20 * time.Second); !founderSession.seal.isArmed(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the daemon's first round did not find the revoke")
+		}
+	}
+	// That round lasts longer than the wait, which counts from its start.
+	founderRuntime.closedMemberWait = time.Second
+	slow := libp2ptransport.SyncServer{Host: otherHost, Store: otherRuntime.notify, Group: func(want entmoot.GroupID) (*membership.Group, bool) {
+		time.Sleep(1500 * time.Millisecond)
+		return otherRuntime.groupFor(want)
+	}}
+	if err := slow.Install(); err != nil {
+		t.Fatal(err)
+	}
+	// Behind NAT: the member keeps its connection and accepts no new one.
+	memberHost.Network().(interface{ ListenClose(...multiaddr.Multiaddr) }).ListenClose(memberHost.Network().ListenAddresses()...)
 	founderHost.Peerstore().ClearAddrs(memberHost.ID())
 	if err := libp2ptransport.Redial(ctx, founderHost, peer.AddrInfo{ID: memberHost.ID()}); err == nil {
 		t.Fatal("the fixture let the founder dial the member again")
@@ -243,9 +261,7 @@ func TestSealWaitsForAMemberWhoseConnectionThisNodeClosed(t *testing.T) {
 	if _, err := memberSession.group.Apply(honestJoin); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		founderRuntime.syncMembership(ctx, founderSession)
-	}
+	founderRuntime.syncMembership(ctx, founderSession)
 	if founderSession.group.Canonical().ID != base.ID {
 		t.Fatal("the founder sealed while a member it had disconnected was still to come back")
 	}

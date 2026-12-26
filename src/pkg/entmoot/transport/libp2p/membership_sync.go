@@ -329,28 +329,50 @@ var ErrRemoved = errors.New("libp2p: this node was removed from the group")
 // and authority, and each record's signature, before it changes any state. A
 // peer serving junk therefore costs bandwidth, not correctness.
 func FetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, self entmoot.MemberID) (checkpoints int, records int, complete bool, err error) {
-	return fetchMembership(ctx, h, remote, group, self, nil, maxMembershipRounds)
+	return fetchMembership(ctx, h, remote, group, self, nil, maxMembershipRounds, new(unplacedCheckpoints))
+}
+
+// unplacedCheckpoints remembers, over all pages of one exchange, a checkpoint
+// whose predecessor was not served. A page cut between siblings leaves the
+// rest of the losing branch like that, which is no fault as long as the caller
+// reaches the canonical checkpoint the peer named last.
+type unplacedCheckpoints struct {
+	err       error
+	canonical entmoot.RosterEntryID
+}
+
+func (u *unplacedCheckpoints) skip(err error) bool {
+	if !errors.Is(err, membership.ErrUnknownPrevious) {
+		return false
+	}
+	if u.err == nil {
+		u.err = err
+	}
+	return true
+}
+
+func (u *unplacedCheckpoints) failure(group *membership.Group) error {
+	if u.err == nil || group.HasCheckpoint(u.canonical) {
+		return nil
+	}
+	return u.err
 }
 
 // fetchMembership is FetchMembership with the invite a caller that is not a
-// member yet needs on every page, not only on the first, and its own page limit.
-func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, self entmoot.MemberID, capability *entmoot.BootstrapCapability, rounds int) (checkpoints int, records int, complete bool, err error) {
+// member yet needs on every page, not only on the first, its own page limit, and
+// what the pages before these left unplaced.
+func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, self entmoot.MemberID, capability *entmoot.BootstrapCapability, rounds int, unplaced *unplacedCheckpoints) (checkpoints int, records int, complete bool, err error) {
 	if group == nil {
 		return 0, 0, false, errors.New("libp2p: membership pull requires a local group")
 	}
 	var firstErr error
-	var unknownPreviousErr error
-	var peerCanonical entmoot.RosterEntryID
 	var cursorTimestamp int64
 	var cursorID entmoot.RosterEntryID
 	finishErr := func() error {
 		if firstErr != nil {
 			return firstErr
 		}
-		if unknownPreviousErr != nil && !group.HasCheckpoint(peerCanonical) {
-			return unknownPreviousErr
-		}
-		return nil
+		return unplaced.failure(group)
 	}
 	for round := 0; round < rounds; round++ {
 		canonical := group.Canonical()
@@ -388,19 +410,12 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			}
 			return checkpoints, records, false, firstErr
 		}
-		peerCanonical = response.Canonical
+		unplaced.canonical = response.Canonical
 		progressed := false
 		for _, checkpoint := range response.Checkpoints {
 			applied, applyErr := group.ApplyCheckpoint(checkpoint)
 			if applyErr != nil {
-				// A page cut between siblings at an earlier sequence leaves
-				// later checkpoints on the losing branch without their
-				// predecessor. Skip them while paging and fail only if we
-				// never reach the canonical checkpoint the peer named.
-				if errors.Is(applyErr, membership.ErrUnknownPrevious) {
-					if unknownPreviousErr == nil {
-						unknownPreviousErr = applyErr
-					}
+				if unplaced.skip(applyErr) {
 					continue
 				}
 				if firstErr == nil {
@@ -644,13 +659,10 @@ func JoinGroup(ctx context.Context, h host.Host, remote peer.AddrInfo, root stri
 // completeJoin brings a freshly adopted group up to what the peer served,
 // signs the join against it and hands the join to the peer.
 func completeJoin(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, identity *keystore.Identity, capability entmoot.BootstrapCapability, applicant entmoot.NodeInfo, response MembershipSyncResponse) error {
-	var unknownPreviousErr error
+	unplaced := &unplacedCheckpoints{canonical: response.Canonical}
 	for _, checkpoint := range response.Checkpoints[1:] {
 		if _, err := group.ApplyCheckpoint(checkpoint); err != nil {
-			if errors.Is(err, membership.ErrUnknownPrevious) {
-				if unknownPreviousErr == nil {
-					unknownPreviousErr = err
-				}
+			if unplaced.skip(err) {
 				continue
 			}
 			return err
@@ -670,7 +682,7 @@ func completeJoin(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 	// has to be signed against the newest membership this node can reach, or a
 	// record it has not seen yet could make the join ineffective.
 	if !response.Complete && applicant.MemberID != nil {
-		_, _, complete, err := fetchMembership(ctx, h, remote, group, *applicant.MemberID, &capability, maxJoinRounds)
+		_, _, complete, err := fetchMembership(ctx, h, remote, group, *applicant.MemberID, &capability, maxJoinRounds, unplaced)
 		if err != nil && !errors.Is(err, ErrRemoved) {
 			return err
 		}
@@ -678,8 +690,8 @@ func completeJoin(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 			return errors.New("libp2p: peer stopped serving membership before it was complete")
 		}
 	}
-	if unknownPreviousErr != nil && !group.HasCheckpoint(response.Canonical) {
-		return unknownPreviousErr
+	if err := unplaced.failure(group); err != nil {
+		return err
 	}
 	record := membership.Record{Kind: membership.KindJoin, Subject: applicant, Invite: &capability}
 	signed, err := group.SignRecord(identity, record)
