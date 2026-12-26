@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.116] - 2026-12-26
+
 ### Fixed
 
 - A checkpoint no longer drops members who joined through a node that was cut

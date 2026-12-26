@@ -2209,6 +2209,17 @@ func (g *Group) signCheckpoint(identity *keystore.Identity, through int64, due f
 	if _, err := g.ApplyCheckpoint(signed); err != nil {
 		return Checkpoint{}, false, err
 	}
+	// Signed from what was folded in, not from what the node holds by now: a
+	// record can have arrived since, dated inside the window.
+	if len(effective) > 0 {
+		if err := g.signWindow(identity, signed.ID, effective); err != nil {
+			g.mu.RLock()
+			logger := g.logger
+			g.mu.RUnlock()
+			logger.Warn("membership window not signed with its checkpoint",
+				slog.Uint64("sequence", signed.Sequence), slog.String("err", err.Error()))
+		}
+	}
 	return signed, true, nil
 }
 

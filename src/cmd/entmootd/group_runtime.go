@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"sync"
@@ -124,12 +125,10 @@ type groupSession struct {
 
 // windowState is what fillWindows and signWindows remember.
 type windowState struct {
-	// asked is when each window was last asked for, failed when a peer last
-	// gave no proper answer, and turn where the next pass starts among the
-	// peers. groupSession.catchup guards them.
+	// asked is when each window was last asked for, and failed when a peer
+	// last gave no proper answer. groupSession.catchup guards them.
 	asked  map[entmoot.RosterEntryID]time.Time
 	failed map[peer.ID]time.Time
-	turn   int
 	// lacking is the windows this node signed the checkpoint of and no longer
 	// has all records of. signing guards it.
 	signing sync.Mutex
@@ -1814,9 +1813,8 @@ func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, k
 		windows.asked = make(map[entmoot.RosterEntryID]time.Time)
 		windows.failed = make(map[peer.ID]time.Time)
 	}
-	// Other members each pass, so a list only few have is found.
-	turn := windows.turn % len(keepers)
-	keepers = append(append(make([]peer.AddrInfo, 0, len(keepers)), keepers[turn:]...), keepers[:turn]...)
+	// Other members each time, so a list only few have is found.
+	rand.Shuffle(len(keepers), func(i, j int) { keepers[i], keepers[j] = keepers[j], keepers[i] })
 	asked, filled := 0, 0
 	for _, closing := range session.group.ClosedWindows() {
 		if asked == maxWindowsPerPass || len(keepers) == 0 || ctx.Err() != nil {
@@ -1859,7 +1857,6 @@ func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, k
 		}
 	}
 	if asked > 0 {
-		windows.turn += maxWindowPeers
 		r.logger.Info("libp2p membership windows requested",
 			slog.String("group_id", session.groupID.String()),
 			slog.Int("windows", asked),
@@ -1867,8 +1864,8 @@ func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, k
 	}
 }
 
-// signWindows signs the windows of the checkpoints this node signed, a few per
-// round: a group can have a hundred when this first runs.
+// signWindows signs the windows of the checkpoints this node signed before it
+// signed windows, a few per round: a group can have a hundred of them.
 func (r *groupRuntime) signWindows(session *groupSession) {
 	if !session.windows.signing.TryLock() {
 		return
@@ -1902,6 +1899,9 @@ func (r *groupRuntime) signWindows(session *groupSession) {
 				session.windows.lacking = make(map[entmoot.RosterEntryID]struct{})
 			}
 			session.windows.lacking[closing.ID] = struct{}{}
+			r.logger.Warn("libp2p membership window cannot be signed: records missing or added since",
+				slog.String("group_id", session.groupID.String()),
+				slog.Uint64("sequence", closing.Sequence))
 		}
 	}
 }
