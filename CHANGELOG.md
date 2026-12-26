@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A founder's node no longer finalizes a revoked invite or a removed admin
+  while a member whose used-up connection it has just closed is still to dial
+  back. Joins only that member held were lost.
+
 ## [1.5.113] - 2026-12-24
 
 ### Fixed

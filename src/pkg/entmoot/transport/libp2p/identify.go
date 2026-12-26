@@ -3,8 +3,10 @@ package libp2ptransport
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/host"
@@ -25,6 +27,37 @@ type identifiedHost struct {
 
 	mu         sync.Mutex
 	advertised map[network.Conn][]protocol.ID
+	closed     map[peer.ID]time.Time
+}
+
+// recentlyClosedFor is how long RecentlyClosed names a peer. A node dials back
+// at its next membership round, so this leaves it a few of them.
+const recentlyClosedFor = time.Minute
+
+func (h *identifiedHost) noteClosed(id peer.ID, now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	maps.DeleteFunc(h.closed, func(_ peer.ID, at time.Time) bool { return now.Sub(at) >= recentlyClosedFor })
+	h.closed[id] = now
+}
+
+// RecentlyClosed lists the peers whose connection this node itself closed in
+// the last minute to replace it, connected again or not. Such a peer was
+// reachable, so its absence does not mean that it is offline.
+func RecentlyClosed(h host.Host) []peer.ID {
+	tracked, ok := h.(*identifiedHost)
+	if !ok {
+		return nil
+	}
+	tracked.mu.Lock()
+	defer tracked.mu.Unlock()
+	var out []peer.ID
+	for id, at := range tracked.closed {
+		if time.Since(at) < recentlyClosedFor {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // trackIdentify wraps the host a constructor returns, after every other
@@ -35,7 +68,7 @@ func trackIdentify(ctx context.Context, h host.Host) (host.Host, error) {
 		_ = h.Close()
 		return nil, fmt.Errorf("libp2p: track identify: %w", err)
 	}
-	tracked := &identifiedHost{Host: h, events: events, advertised: make(map[network.Conn][]protocol.ID)}
+	tracked := &identifiedHost{Host: h, events: events, advertised: make(map[network.Conn][]protocol.ID), closed: make(map[peer.ID]time.Time)}
 	tracked.notifiee = &network.NotifyBundle{DisconnectedF: func(_ network.Network, conn network.Conn) {
 		tracked.mu.Lock()
 		delete(tracked.advertised, conn)

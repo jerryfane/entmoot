@@ -2,9 +2,9 @@ package libp2ptransport
 
 import (
 	"context"
-	"errors"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,17 +54,20 @@ func TestUsedUpWebRTCConnectionIsReplaced(t *testing.T) {
 }
 
 // A member behind NAT whose connection is used up cannot be dialled again. The
-// pull must say it was reached, or a seal takes the round for one that asked
-// everybody.
-func TestUsedUpConnectionThatCannotBeRedialledSaysSo(t *testing.T) {
+// node must remember that it closed the connection itself, or a seal takes the
+// member for an offline one.
+func TestUsedUpConnectionThatCannotBeRedialledIsRemembered(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pair := mustLivePair(t, ctx, "/ip4/127.0.0.1/udp/0/webrtc-direct")
 	local, remote := pair.hosts[0], pair.hosts[1].ID()
 	useUpStreamIDs(t, local.Network().ConnsToPeer(remote))
 	local.Peerstore().ClearAddrs(remote)
-	if _, err := openStream(ctx, local, peer.AddrInfo{ID: remote}, MembershipProtocol); !errors.Is(err, ErrReconnect) {
-		t.Fatalf("request on a used-up connection to a peer that cannot be dialled: %v, want ErrReconnect", err)
+	if _, err := openStream(ctx, local, peer.AddrInfo{ID: remote}, HistoryProtocol); err == nil {
+		t.Fatal("a peer without an address was dialled again")
+	}
+	if got := RecentlyClosed(local); !slices.Equal(got, []peer.ID{remote}) {
+		t.Fatalf("recently closed peers = %v, want %s", got, remote)
 	}
 }
 

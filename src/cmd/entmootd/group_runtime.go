@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -464,8 +465,7 @@ func (r *groupRuntime) AddCapability(ctx context.Context, capability entmoot.Boo
 	// The join happens before the joining host owns its GossipSub topic.
 	// Reconnect after topic setup so both peers exchange subscriptions
 	// against the membership each now holds.
-	_ = r.host.Network().ClosePeer(info.ID)
-	if err := r.host.Connect(ctx, info); err != nil {
+	if err := libp2ptransport.Redial(ctx, r.host, info); err != nil {
 		return nil, false, fmt.Errorf("reconnect joined group peer: %w", err)
 	}
 	return session, added, nil
@@ -802,6 +802,7 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 	var lagging []string
 	addressable := make([]peer.ID, 0, len(pulls))
 	pulled := make([]peer.ID, 0, len(pulls))
+	complete := make(map[peer.ID]struct{}, len(pulls))
 	for _, pull := range pulls {
 		addressable = append(addressable, pull.remote.ID)
 		if !pull.skipped {
@@ -818,6 +819,7 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 		case pull.err == nil && pull.complete:
 			full++
 			reached = true
+			complete[remote.ID] = struct{}{}
 		case pull.err == nil || pull.connected:
 			reached, short = true, true
 			lagging = append(lagging, remote.ID.String())
@@ -848,6 +850,21 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 			r.logger.Info("libp2p membership pull incomplete",
 				slog.String("group_id", session.groupID.String()),
 				slog.String("peer_id", remote.ID.String()))
+		}
+	}
+	// A member whose connection this node closed to replace it, for a request
+	// of any kind, is not an offline one: until it has dialled back and been
+	// pulled in full, it may hold records nobody else has.
+	for _, id := range libp2ptransport.RecentlyClosed(r.host) {
+		if _, ok := complete[id]; ok {
+			continue
+		}
+		if binding, err := libp2ptransport.PeerBinding(r.host, id); err != nil || !session.group.IsMemberID(binding.MemberID) {
+			continue
+		}
+		short = true
+		if !slices.Contains(addressable, id) {
+			lagging = append(lagging, id.String())
 		}
 	}
 	if progressed {
@@ -1193,8 +1210,7 @@ func (r *groupRuntime) pullMembers(ctx context.Context, session *groupSession, p
 				return
 			}
 			if pull.err != nil {
-				pull.connected = r.host.Network().Connectedness(pull.remote.ID) == network.Connected ||
-					errors.Is(pull.err, libp2ptransport.ErrReconnect)
+				pull.connected = r.host.Network().Connectedness(pull.remote.ID) == network.Connected
 			}
 		}(&pulls[i])
 	}

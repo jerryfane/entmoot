@@ -232,5 +232,5 @@ func (r *LiveRouter) resyncNewGroup(ctx context.Context, topic string, group *me
 func (r *LiveRouter) restartSession(ctx context.Context, p peer.ID) {
 	dialCtx, cancel := context.WithTimeout(ctx, sessionRedialTimeout)
 	defer cancel()
-	_ = redial(dialCtx, r.host, peer.AddrInfo{ID: p, Addrs: r.host.Peerstore().Addrs(p)})
+	_ = Redial(dialCtx, r.host, peer.AddrInfo{ID: p, Addrs: r.host.Peerstore().Addrs(p)})
 }
