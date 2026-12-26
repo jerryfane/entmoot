@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
 	multiaddr "github.com/multiformats/go-multiaddr"
 
+	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
 	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
@@ -143,4 +148,57 @@ func addGoneMember(t *testing.T, runtime *groupRuntime, session *groupSession) {
 		t.Fatal(err)
 	}
 	runtime.host.Peerstore().AddAddr(binding.PeerID, multiaddr.StringCast("/ip4/127.0.0.1/tcp/1"), time.Hour)
+}
+
+// A due checkpoint waits until one round has pulled from every node this one
+// recently pulled from, so such a round must ask all of them, not the usual
+// handful, or a group with more nodes than that would never sign in time.
+func TestARoundForADueCheckpointAsksEveryRecentServer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	founder, _ := mustDaemonIdentity(t)
+	gid := daemonTestGroupID(0x73)
+	root := t.TempDir()
+	const servers = maxMembershipSyncPeers + 4
+	policy := membership.DefaultPolicy()
+	policy.JoinRule = membership.JoinRuleOpen
+	policy.CheckpointEvery = servers
+	mustCreateGroup(t, root, gid, founder, policy)
+	runtime, session, h := startTestRuntime(t, ctx, root, founder, gid)
+	defer h.Close()
+	defer runtime.Close()
+	session.cancel() // the test drives the rounds
+
+	var mu sync.Mutex
+	asked := make(map[peer.ID]struct{})
+	served := make(map[entmoot.MemberID]time.Time)
+	for range servers {
+		identity, info := mustDaemonIdentity(t)
+		if _, err := session.group.SignRecord(identity, membership.Record{Kind: membership.KindJoin}); err != nil {
+			t.Fatal(err)
+		}
+		member, _, err := libp2ptransport.NewHost(ctx, identity, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer member.Close()
+		member.SetStreamHandler(libp2ptransport.MembershipProtocol, func(stream network.Stream) {
+			mu.Lock()
+			asked[member.ID()] = struct{}{}
+			mu.Unlock()
+			_ = stream.Reset()
+		})
+		h.Peerstore().AddAddrs(member.ID(), member.Addrs(), peerstore.PermanentAddrTTL)
+		served[*info.MemberID] = time.Now()
+	}
+	session.cadence.mu.Lock()
+	session.cadence.served = served
+	session.cadence.mu.Unlock()
+
+	runtime.syncMembership(ctx, session)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(asked) != servers {
+		t.Fatalf("the round asked %d of %d recent servers", len(asked), servers)
+	}
 }
