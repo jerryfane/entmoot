@@ -179,4 +179,14 @@ func TestMembershipPeersReachesTheMembersARewindDropped(t *testing.T) {
 	if got := runtime.awaitedMembers(session, since, nil); !slices.Equal(got, []peer.ID{lost.PeerID}) {
 		t.Fatalf("a round waits for %v, want the dropped member %s", got, lost.PeerID)
 	}
+
+	// And so does a checkpoint that is due, once this node pulled from it.
+	now := time.Now()
+	stranger, _ := mustDaemonIdentity(t)
+	session.cadence.served = map[entmoot.MemberID]time.Time{
+		*lostInfos[0].MemberID: now, *lostInfos[1].MemberID: now.Add(-checkpointPeerWait), *mustDaemonNodeInfo(t, stranger).MemberID: now,
+	}
+	if got := runtime.recentServers(session, now); len(got) != 1 || *got[0].MemberID != *lostInfos[0].MemberID {
+		t.Fatalf("a checkpoint waits for %d members, want the dropped one pulled from recently", len(got))
+	}
 }
