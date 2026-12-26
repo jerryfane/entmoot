@@ -315,31 +315,33 @@ func newGroup(dir string, groupID entmoot.GroupID, db *sql.DB) (*Group, error) {
 		noticeAll:   true,
 	}
 	for _, cp := range stored.checkpoints {
-		if err := VerifyCheckpoint(cp); err != nil {
-			return nil, fmt.Errorf("membership: stored checkpoint %s: %w", cp.ID, err)
-		}
 		g.retainLocked(cp)
 	}
 	if _, ok := g.checkpoints[g.canonicalID]; !ok {
 		return nil, errors.New("membership: stored canonical checkpoint is missing")
 	}
 	for _, rec := range stored.records {
-		if err := VerifyRecord(rec); err != nil {
-			return nil, fmt.Errorf("membership: stored record %s: %w", rec.ID, err)
-		}
 		g.records[rec.ID] = rec
 	}
 	for _, rec := range stored.history {
-		if err := VerifyRecord(rec); err != nil {
-			return nil, fmt.Errorf("membership: stored history record %s: %w", rec.ID, err)
-		}
 		g.history[rec.ID] = rec
 	}
-	for closing, window := range stored.windows {
-		// Dropped when it no longer verifies; it can be asked for again.
-		if err := g.verifyWindowLocked(closing, window); err == nil {
-			g.windows[closing] = window
+	for _, window := range stored.windows {
+		// Dropped when it does not verify, or when the checkpoints it lies
+		// between are gone; it can be asked for again.
+		if _, _, ok := g.windowBoundsLocked(window.closing); !ok {
+			continue
 		}
+		if err := stored.verified.check("window "+string(window.closing[:]), window.raw, func() error {
+			return g.verifyWindowLocked(window.closing, window.window)
+		}); err == nil {
+			g.windows[window.closing] = window.window
+		}
+	}
+	// Without it the next open verifies the same rows again.
+	if err := stored.verified.save(context.Background(), db); err != nil {
+		g.logger.Warn("membership: verified rows not remembered",
+			slog.String("group_id", groupID.String()), slog.String("err", err.Error()))
 	}
 	// A legacy chain may still be present for verifying messages that cite it.
 	if legacy, err := LoadLegacyChain(filepath.Dir(filepath.Dir(dir)), groupID); err == nil {
@@ -2254,9 +2256,7 @@ func (g *Group) retainLocked(cp Checkpoint) {
 	g.checkpoints[stored.ID] = stored
 	index := make(map[entmoot.MemberID]entmoot.NodeInfo, len(stored.Members))
 	for _, member := range stored.Members {
-		if id, err := entmoot.ResolvedMemberID(member); err == nil {
-			index[id] = member
-		}
+		index[memberIDOf(member)] = member
 	}
 	g.membersAt[stored.ID] = index
 }

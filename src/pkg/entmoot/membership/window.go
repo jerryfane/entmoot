@@ -215,25 +215,30 @@ func sortRecords(records []Record) {
 	})
 }
 
-func loadWindows(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (map[entmoot.RosterEntryID]SignedWindow, error) {
+type storedWindow struct {
+	closing entmoot.RosterEntryID
+	window  SignedWindow
+	raw     []byte
+}
+
+func loadWindows(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) ([]storedWindow, error) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT checkpoint_id, window FROM membership_windows WHERE group_id = ?;`, groupID[:])
 	if err != nil {
 		return nil, fmt.Errorf("membership: read windows: %w", err)
 	}
 	defer rows.Close()
-	out := make(map[entmoot.RosterEntryID]SignedWindow)
+	var out []storedWindow
 	for rows.Next() {
-		var id, raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
+		var id []byte
+		var stored storedWindow
+		if err := rows.Scan(&id, &stored.raw); err != nil {
 			return nil, fmt.Errorf("membership: scan window: %w", err)
 		}
-		var closing entmoot.RosterEntryID
-		var window SignedWindow
-		if err := json.Unmarshal(raw, &window); err != nil || copy(closing[:], id) != len(id) {
+		if err := json.Unmarshal(stored.raw, &stored.window); err != nil || copy(stored.closing[:], id) != len(id) {
 			return nil, fmt.Errorf("membership: stored window %x is malformed: %v", id, err)
 		}
-		out[closing] = window
+		out = append(out, stored)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("membership: iterate windows: %w", err)
