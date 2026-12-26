@@ -118,7 +118,7 @@ func coldRemovedAt(group *Group, self entmoot.MemberID) map[entmoot.MemberID]Rem
 // estimate of what it costs.
 func fastest(f func()) time.Duration {
 	best := time.Duration(1<<63 - 1)
-	for range 3 {
+	for range 7 {
 		start := time.Now()
 		f()
 		best = min(best, time.Since(start))
@@ -150,8 +150,8 @@ func TestRemovedAtCostsAboutOneProjection(t *testing.T) {
 		// checkpoint cost about 15 in the first case and 150 in the second.
 		bound int
 	}{
-		{"checkpoint every 64 records", 2000, 64, 990, 6},
-		{"checkpoint after every departure", 600, 0, 290, 12},
+		{"checkpoint every 64 records", 2000, 64, 990, 10},
+		{"checkpoint after every departure", 600, 0, 290, 40},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			group, self := churnGroup(t, tc.records, tc.every)

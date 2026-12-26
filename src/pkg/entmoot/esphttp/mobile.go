@@ -18,9 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"entmoot/internal/sqlitewal"
 	"entmoot/pkg/entmoot"
-
-	_ "modernc.org/sqlite"
 )
 
 // GroupSummary is the mobile/API projection for one locally served group.
@@ -790,13 +789,9 @@ func OpenSQLiteStateStore(dataDir string) (*SQLiteStateStore, error) {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?"+q.Encode())
+	db, err := sqlitewal.Open("file:" + dbPath + "?" + q.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("esphttp: open state sqlite: %w", err)
-	}
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("esphttp: ping state sqlite: %w", err)
 	}
 	if _, err := db.Exec(sqliteStateSchema); err != nil {
 		_ = db.Close()
