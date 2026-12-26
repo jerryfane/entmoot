@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.117] - 2026-12-26
+
 ### Fixed
 
 - A group can grow past about 22,000 members. A membership checkpoint names
