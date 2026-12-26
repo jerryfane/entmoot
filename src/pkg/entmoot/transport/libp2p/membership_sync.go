@@ -177,23 +177,11 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 	// Otherwise send the ones from its sequence forward, OLDEST FIRST: each
 	// one is checked against its predecessor, so a caller far behind has to
 	// walk them in order rather than being handed the newest few.
-	if request.HaveCheckpoint != canonical.ID && request.Deltas {
+	if request.HaveCheckpoint != canonical.ID {
 		var more bool
-		response.Checkpoints, response.Deltas, more = group.CheckpointDeltasSince(
-			request.HaveSequence, request.HaveCheckpoint, maxMembershipCheckpoints)
+		response.Checkpoints, response.Deltas, more = group.CheckpointPage(
+			request.HaveSequence, request.HaveCheckpoint, maxMembershipCheckpoints, request.Deltas)
 		response.Complete = !more
-	} else if request.HaveCheckpoint != canonical.ID {
-		checkpoints := group.CheckpointsSince(request.HaveSequence)
-		// Sequence 0 also means "nothing yet", so a caller holding only the first
-		// checkpoint would be sent it again.
-		if len(checkpoints) > 0 && checkpoints[0].ID == request.HaveCheckpoint {
-			checkpoints = checkpoints[1:]
-		}
-		if len(checkpoints) > maxMembershipCheckpoints {
-			checkpoints = checkpoints[:maxMembershipCheckpoints]
-			response.Complete = false
-		}
-		response.Checkpoints = checkpoints
 	}
 
 	// Against the CALLER's bound where we can read it, because a caller whose
@@ -353,6 +341,11 @@ func RequestMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, r
 	if response.Error != "" {
 		return response, fmt.Errorf("libp2p: membership sync: %s", response.Error)
 	}
+	// Rebuilding and verifying a checkpoint costs in proportion to the group,
+	// not to the delta, so a small answer must not ask for much of it.
+	if count := len(response.Checkpoints) + len(response.Deltas); count > maxMembershipCheckpoints {
+		return MembershipSyncResponse{}, fmt.Errorf("libp2p: peer answered with %d checkpoints, more than %d", count, maxMembershipCheckpoints)
+	}
 	return response, nil
 }
 
@@ -469,9 +462,15 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			}
 		}
 		for _, checkpoint := range response.Checkpoints {
+			if ctx.Err() != nil {
+				return checkpoints, records, false, ctx.Err()
+			}
 			took(group.ApplyCheckpoint(checkpoint))
 		}
 		for _, delta := range response.Deltas {
+			if ctx.Err() != nil {
+				return checkpoints, records, false, ctx.Err()
+			}
 			took(group.ApplyCheckpointDelta(delta))
 		}
 		for _, record := range response.Records {

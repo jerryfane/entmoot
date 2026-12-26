@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"testing"
 
-	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/keystore"
 )
 
@@ -18,6 +17,7 @@ func TestCheckpointDeltasRebuildTheChain(t *testing.T) {
 	for i := range members {
 		members[i] = mustIdentity(t)
 	}
+	twice := f.invite(f.founder, nil, 3) // its use count changes in place
 	steps := []func(){
 		func() {
 			for _, member := range members[:20] {
@@ -35,6 +35,13 @@ func TestCheckpointDeltasRebuildTheChain(t *testing.T) {
 			f.join(members[3])
 			f.join(mustIdentity(t))
 		},
+		func() {
+			f.apply(f.sign(f.founder, Record{Kind: KindUnban, Subject: f.info(members[7])}))
+			f.apply(f.sign(f.founder, Record{Kind: KindRevokeInvite, InviteNonce: [32]byte{9}}))
+			f.joinWith(members[7], twice)
+			f.joinWith(mustIdentity(t), twice)
+		},
+		func() { f.joinWith(mustIdentity(t), twice) },
 		func() {}, // nobody moved
 	}
 	for _, step := range steps {
@@ -52,7 +59,7 @@ func TestCheckpointDeltasRebuildTheChain(t *testing.T) {
 		var whole []Checkpoint
 		var deltas []CheckpointDelta
 		at := other.Canonical()
-		whole, deltas, more = f.group.CheckpointDeltasSince(at.Sequence, at.ID, 2)
+		whole, deltas, more = f.group.CheckpointPage(at.Sequence, at.ID, 2, true)
 		if len(whole) != 0 || len(deltas) == 0 {
 			t.Fatalf("after checkpoint %d: %d whole, %d deltas", at.Sequence, len(whole), len(deltas))
 		}
@@ -66,13 +73,18 @@ func TestCheckpointDeltasRebuildTheChain(t *testing.T) {
 			if applied, err := other.ApplyCheckpointDelta(received); !applied || err != nil {
 				t.Fatalf("delta %d: %t, %v", delta.Checkpoint.Sequence, applied, err)
 			}
-			if moved := len(delta.Checkpoint.Members) + len(delta.Removed); uint64(moved) > delta.Checkpoint.Covered {
-				t.Fatalf("delta %d names %d members, only %d records moved any", delta.Checkpoint.Sequence, moved, delta.Checkpoint.Covered)
+			// Every record moves one member and one invite at most.
+			cp, gone := delta.Checkpoint, delta.Removed
+			if moved := len(cp.Members) + len(gone.Members); uint64(moved) > cp.Covered {
+				t.Fatalf("delta %d names %d members for %d records", cp.Sequence, moved, cp.Covered)
+			}
+			if listed := len(cp.Banned) + len(cp.RevokedInvites) + len(cp.InviteUses) + len(gone.Banned); uint64(listed) > cp.Covered {
+				t.Fatalf("delta %d names %d bans and invites for %d records", cp.Sequence, listed, cp.Covered)
 			}
 		}
 	}
-	if pages != 3 {
-		t.Fatalf("5 checkpoints took %d pages of 2", pages)
+	if pages != 4 {
+		t.Fatalf("7 checkpoints took %d pages of 2", pages)
 	}
 	want, got := f.group.CheckpointsSince(0), other.CheckpointsSince(0)
 	if !reflect.DeepEqual(want, got) {
@@ -95,16 +107,16 @@ func TestForgedCheckpointDeltasAreRefused(t *testing.T) {
 	if _, _, err := f.group.SignCheckpoint(f.founder, true); err != nil {
 		t.Fatal(err)
 	}
-	_, deltas, _ := f.group.CheckpointDeltasSince(first.Sequence, first.ID, 1)
-	if len(deltas) != 1 || len(deltas[0].Removed) != 1 || len(deltas[0].Checkpoint.Members) != 1 {
+	_, deltas, _ := f.group.CheckpointPage(first.Sequence, first.ID, 1, true)
+	if len(deltas) != 1 || len(deltas[0].Removed.Members) != 1 || len(deltas[0].Checkpoint.Members) != 1 {
 		t.Fatalf("fixture: %+v", deltas)
 	}
 	for name, forge := range map[string]func(*CheckpointDelta){
 		"member added":  func(d *CheckpointDelta) { d.Checkpoint.Members = append(d.Checkpoint.Members, f.info(mustIdentity(t))) },
 		"member hidden": func(d *CheckpointDelta) { d.Checkpoint.Members = nil },
-		"leave hidden":  func(d *CheckpointDelta) { d.Removed = nil },
+		"leave hidden":  func(d *CheckpointDelta) { d.Removed.Members = nil },
 		"founder gone": func(d *CheckpointDelta) {
-			d.Removed = append([]entmoot.MemberID{f.memberID(f.founder)}, d.Removed...)
+			d.Removed.Members = append([][32]byte{f.memberID(f.founder)}, d.Removed.Members...)
 		},
 	} {
 		other := mustAdoptedCopy(t, first, nil)

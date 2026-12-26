@@ -7,77 +7,112 @@ import (
 	"entmoot/pkg/entmoot"
 )
 
-// CheckpointDelta is a checkpoint without the members it shares with the one
-// before it. A checkpoint names every member, so in a large group it outgrows
-// any answer a peer can give; its delta grows only with how many moved. It
-// needs no trust: the checkpoint rebuilt from it carries the signature over the
-// complete membership, and is verified like one that was sent whole.
+// CheckpointDelta is a checkpoint without what its lists share with those of
+// the one before it. A checkpoint names every member, so in a large group it
+// outgrows any answer a peer can give; its delta grows only with how much
+// changed. It needs no trust: the checkpoint rebuilt from it carries the
+// signature over the complete lists, and is verified like one that was sent
+// whole.
 type CheckpointDelta struct {
-	// Checkpoint is complete except for Members, which holds those that are
-	// new or changed since the previous checkpoint.
+	// Checkpoint is complete except for Members, Banned, RevokedInvites and
+	// InviteUses, which hold what is new or changed since the previous one.
 	Checkpoint Checkpoint `json:"checkpoint"`
-	// Removed are the members of the previous checkpoint that are gone.
-	Removed []entmoot.MemberID `json:"removed,omitempty"`
+	// Removed is what the previous checkpoint lists and this one does not.
+	Removed RemovedEntries `json:"removed"`
+}
+
+// RemovedEntries names entries of a checkpoint's lists by what they are sorted
+// by.
+type RemovedEntries struct {
+	Members        [][32]byte `json:"members,omitempty"`
+	Banned         [][32]byte `json:"banned,omitempty"`
+	RevokedInvites [][32]byte `json:"revoked_invites,omitempty"`
+	InviteUses     [][32]byte `json:"invite_uses,omitempty"`
 }
 
 func diffCheckpoint(previous, next Checkpoint) CheckpointDelta {
 	delta := CheckpointDelta{Checkpoint: next}
-	delta.Checkpoint.Members = nil
-	before := previous.Members
-	for _, member := range next.Members {
-		id := memberIDOf(member)
-		unchanged := false
-		for len(before) > 0 {
-			beforeID := memberIDOf(before[0])
-			order := bytes.Compare(beforeID[:], id[:])
-			if order > 0 {
-				break
-			}
-			if order < 0 {
-				delta.Removed = append(delta.Removed, beforeID)
-			} else {
-				unchanged = reflect.DeepEqual(before[0], member)
-			}
-			before = before[1:]
-		}
-		if !unchanged {
-			delta.Checkpoint.Members = append(delta.Checkpoint.Members, member)
-		}
-	}
-	for _, member := range before {
-		delta.Removed = append(delta.Removed, memberIDOf(member))
-	}
+	cp, gone := &delta.Checkpoint, &delta.Removed
+	cp.Members, gone.Members = diffSorted(previous.Members, next.Members, memberKey)
+	cp.Banned, gone.Banned = diffSorted(previous.Banned, next.Banned, bannedKey)
+	cp.RevokedInvites, gone.RevokedInvites = diffSorted(previous.RevokedInvites, next.RevokedInvites, inviteKey)
+	cp.InviteUses, gone.InviteUses = diffSorted(previous.InviteUses, next.InviteUses, inviteUseKey)
 	return delta
 }
 
 // onto rebuilds the checkpoint. The result is unverified, and shares memory
 // with both.
 func (d CheckpointDelta) onto(previous Checkpoint) Checkpoint {
-	removed := make(map[entmoot.MemberID]struct{}, len(d.Removed))
-	for _, id := range d.Removed {
-		removed[id] = struct{}{}
+	cp := d.Checkpoint
+	cp.Members = mergeSorted(previous.Members, cp.Members, d.Removed.Members, memberKey)
+	cp.Banned = mergeSorted(previous.Banned, cp.Banned, d.Removed.Banned, bannedKey)
+	cp.RevokedInvites = mergeSorted(previous.RevokedInvites, cp.RevokedInvites, d.Removed.RevokedInvites, inviteKey)
+	cp.InviteUses = mergeSorted(previous.InviteUses, cp.InviteUses, d.Removed.InviteUses, inviteUseKey)
+	return cp
+}
+
+func memberKey(member entmoot.NodeInfo) [32]byte { return memberIDOf(member) }
+func bannedKey(id entmoot.MemberID) [32]byte     { return id }
+func inviteKey(nonce [32]byte) [32]byte          { return nonce }
+func inviteUseKey(use InviteUse) [32]byte        { return use.Nonce }
+
+// diffSorted compares two lists sorted by key: what after has new or changed,
+// and the keys only before has.
+func diffSorted[T any](before, after []T, key func(T) [32]byte) (changed []T, removed [][32]byte) {
+	for _, entry := range after {
+		at := key(entry)
+		unchanged := false
+		for len(before) > 0 {
+			beforeKey := key(before[0])
+			order := bytes.Compare(beforeKey[:], at[:])
+			if order > 0 {
+				break
+			}
+			if order < 0 {
+				removed = append(removed, beforeKey)
+			} else {
+				unchanged = reflect.DeepEqual(before[0], entry)
+			}
+			before = before[1:]
+		}
+		if !unchanged {
+			changed = append(changed, entry)
+		}
 	}
-	moved := d.Checkpoint.Members
-	members := make([]entmoot.NodeInfo, 0, len(previous.Members)+len(moved))
-	for _, member := range previous.Members {
-		id := memberIDOf(member)
+	for _, entry := range before {
+		removed = append(removed, key(entry))
+	}
+	return changed, removed
+}
+
+// mergeSorted undoes diffSorted.
+func mergeSorted[T any](before, changed []T, removed [][32]byte, key func(T) [32]byte) []T {
+	if len(changed) == 0 && len(removed) == 0 {
+		return before
+	}
+	gone := make(map[[32]byte]struct{}, len(removed))
+	for _, k := range removed {
+		gone[k] = struct{}{}
+	}
+	out := make([]T, 0, len(before)+len(changed))
+	for _, entry := range before {
+		at := key(entry)
 		replaced := false
-		for len(moved) > 0 && !replaced {
-			movedID := memberIDOf(moved[0])
-			order := bytes.Compare(movedID[:], id[:])
+		for len(changed) > 0 && !replaced {
+			changedKey := key(changed[0])
+			order := bytes.Compare(changedKey[:], at[:])
 			if order > 0 {
 				break
 			}
 			replaced = order == 0
-			members = append(members, moved[0])
-			moved = moved[1:]
+			out = append(out, changed[0])
+			changed = changed[1:]
 		}
-		if _, gone := removed[id]; !gone && !replaced {
-			members = append(members, member)
+		if _, dropped := gone[at]; !dropped && !replaced {
+			out = append(out, entry)
 		}
 	}
-	d.Checkpoint.Members = append(members, moved...)
-	return d.Checkpoint
+	return append(out, changed...)
 }
 
 // memberIDOf is entmoot.ResolvedMemberID without checking that the id belongs
@@ -91,11 +126,11 @@ func memberIDOf(member entmoot.NodeInfo) entmoot.MemberID {
 	return id
 }
 
-// CheckpointDeltasSince returns the first limit of CheckpointsSince without the
-// one the caller has, and whether there are more. They come as deltas, except
-// those whose previous checkpoint this node does not hold; these are the oldest,
-// so a caller applies them first.
-func (g *Group) CheckpointDeltasSince(sequence uint64, have entmoot.RosterEntryID, limit int) (whole []Checkpoint, deltas []CheckpointDelta, more bool) {
+// CheckpointPage returns the first limit of CheckpointsSince without the one
+// the caller has, and whether there are more. With asDeltas they come as deltas,
+// except those whose previous checkpoint this node does not hold; these are the
+// oldest, so a caller applies them first.
+func (g *Group) CheckpointPage(sequence uint64, have entmoot.RosterEntryID, limit int, asDeltas bool) (whole []Checkpoint, deltas []CheckpointDelta, more bool) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	for _, cp := range g.checkpointsSinceLocked(sequence) {
@@ -105,10 +140,10 @@ func (g *Group) CheckpointDeltasSince(sequence uint64, have entmoot.RosterEntryI
 		if len(whole)+len(deltas) == limit {
 			return whole, deltas, true
 		}
-		if previous, ok := g.checkpoints[cp.Previous]; ok {
+		if previous, ok := g.checkpoints[cp.Previous]; ok && asDeltas {
 			deltas = append(deltas, diffCheckpoint(previous, cp))
 		} else {
-			whole = append(whole, cp)
+			whole = append(whole, cloneCheckpoint(cp))
 		}
 	}
 	return whole, deltas, false

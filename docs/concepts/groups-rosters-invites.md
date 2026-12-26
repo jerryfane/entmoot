@@ -358,10 +358,11 @@ valid while anything it dates at or after its leave or removal does not.
 
 ## Limits
 
-- One membership response is capped at 4 MiB. A checkpoint carries the whole
-  member set, so this bounds group size over the wire at roughly 20k members. A
-  group larger than that cannot sync its membership in one answer, and says so
-  rather than syncing half a group.
+- One membership response is cut into pages of 4 MiB. A checkpoint carries the
+  whole member set, so nodes send only what changed since the one before; what
+  cannot be cut may take 16 MiB. Nodes before v1.5.117 need whole checkpoints: in
+  a group above roughly 20k members they cannot sync any more, and say so rather
+  than syncing half a group.
 - One answer carries at most 512 records. Records are a set, so a truncated
   answer is still progress: the caller applies what it got and asks again.
 - A group that has no checkpoint cannot be served. Pre-checkpoint groups need

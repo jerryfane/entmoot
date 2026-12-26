@@ -114,7 +114,8 @@ clients cannot crowd out the daemon's own group peers. Each webrtc-direct
 connection reserves about 2.6 MiB of buffer memory, so a node at `-max-conns
 1024` should budget roughly 2.7 GiB for connections alone; the daemon sizes
 its libp2p memory limit to the cap instead of to host RAM. Frame caps remain 8 KiB
-for sync requests, 4 MiB for a membership answer, 128 KiB for history lists,
+for sync requests, 4 MiB for a membership answer (16 MiB for one that cannot be
+cut into pages, to nodes from v1.5.117 on), 128 KiB for history lists,
 and 384 KiB for history bodies. Relay circuit duration, byte budgets, and
 admission policy remain operator-controlled; restrictive relay policies can
 interrupt transfers or reject frames. These failures are reported rather than

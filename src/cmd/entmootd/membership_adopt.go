@@ -66,6 +66,7 @@ func (r *groupRuntime) adoptCheckpointZero(ctx context.Context, groupID entmoot.
 			RequestID: fmt.Sprintf("adopt-%d", time.Now().UnixNano()),
 			GroupID:   groupID,
 			Limit:     1,
+			Deltas:    true,
 		})
 		cancel()
 		if err != nil {
