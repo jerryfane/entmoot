@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"slices"
 	"sort"
 	"testing"
+	"time"
 
 	entmoot "entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/keystore"
@@ -14,6 +16,7 @@ import (
 	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
 
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/peer"
 	multiaddr "github.com/multiformats/go-multiaddr"
 )
 
@@ -161,5 +164,19 @@ func TestMembershipPeersReachesTheMembersARewindDropped(t *testing.T) {
 	}
 	if len(peers)-dropped != 5 {
 		t.Fatalf("%d of %d peers are current members, want the remaining 5", len(peers)-dropped, len(peers))
+	}
+
+	// A round waits for one of them too, once this node closed its connection.
+	lost, err := libp2ptransport.BindingFromPublicKey(lostInfos[0].EntmootPubKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	since := time.Now()
+	host.Peerstore().ClearAddrs(lost.PeerID)
+	if err := libp2ptransport.Redial(ctx, host, peer.AddrInfo{ID: lost.PeerID}); err == nil {
+		t.Fatal("dialled a member without an address")
+	}
+	if got := runtime.awaitedMembers(session, since, nil); !slices.Equal(got, []peer.ID{lost.PeerID}) {
+		t.Fatalf("a round waits for %v, want the dropped member %s", got, lost.PeerID)
 	}
 }

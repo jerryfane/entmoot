@@ -7,11 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.114] - 2026-12-26
+
 ### Fixed
 
 - A founder's node no longer finalizes a revoked invite or a removed admin
   while a member whose used-up connection it has just closed is still to dial
   back. Joins only that member held were lost.
+- Joining a group no longer fails when it once had two competing histories and
+  the answer that lists them is cut between the two.
+- Catching up on a long membership history no longer reads the same records
+  again after an answer that holds only checkpoints.
 
 ## [1.5.113] - 2026-12-24
 

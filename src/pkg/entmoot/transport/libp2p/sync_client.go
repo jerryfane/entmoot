@@ -92,7 +92,7 @@ func openStream(ctx context.Context, h host.Host, remote peer.AddrInfo, protocol
 
 // Redial closes every connection to remote and dials it again, so that both
 // sides open new pubsub streams and announce their subscriptions afresh. A
-// remote it cannot dial has to come back by itself: see RecentlyClosed.
+// remote it cannot dial has to come back by itself: see ClosedSince.
 func Redial(ctx context.Context, h host.Host, remote peer.AddrInfo) error {
 	if tracked, ok := h.(*identifiedHost); ok {
 		tracked.noteClosed(remote.ID, time.Now())

@@ -407,8 +407,7 @@ func TestJoinGroupFailsWhenPeerCanonicalIsUnreachable(t *testing.T) {
 
 	cp0 := group.Canonical()
 	clock = clock.Add(100 * time.Millisecond)
-	cp1, _, err := group.SignCheckpoint(founder, true)
-	if err != nil {
+	if _, _, err := group.SignCheckpoint(founder, true); err != nil {
 		t.Fatal(err)
 	}
 	clock = clock.Add(100 * time.Millisecond)
@@ -443,7 +442,6 @@ func TestJoinGroupFailsWhenPeerCanonicalIsUnreachable(t *testing.T) {
 		page++
 		_ = encodeJSONLimit(stream, resp, maxMembershipResponse)
 	})
-	_ = cp1
 
 	invite := mustInvite(t, group, founder, joiner.PublicKey, 0, []string{serverHost.ID().String()})
 	_, err = JoinGroup(ctx, joinerHost, peer.AddrInfo{ID: serverHost.ID(), Addrs: serverHost.Addrs()},
@@ -625,5 +623,80 @@ func addLosingBranch(t *testing.T, group *membership.Group, founder *keystore.Id
 			t.Fatalf("losing branch %d step %d replaced canonical checkpoint", branchID, k)
 		}
 		prev = signed
+	}
+}
+
+// The peer may adopt another branch between two pages of a join. The orphan of
+// the first page then belongs to the branch it left, and the canonical
+// checkpoint that counts is the one it named last.
+func TestJoinSurvivesThePeerChangingBranchBetweenPages(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	founder, joiner := mustIdentity(t), mustIdentity(t)
+	serverHost, _, err := NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverHost.Close()
+	joinerHost, joinerBinding, err := NewHost(ctx, joiner, libp2p.NoListenAddrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer joinerHost.Close()
+
+	clock := time.Now().Add(-30 * time.Second)
+	groupID := mustGroupID(t)
+	group, err := membership.Create(t.TempDir(), founder, mustNode(t, founder), groupID, membership.DefaultPolicy(), clock.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer group.Close()
+	group.SetNow(func() time.Time { return clock })
+	base := group.Canonical()
+	clock = clock.Add(100 * time.Millisecond)
+	adopted, _, err := group.SignCheckpoint(founder, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := base
+	for range 2 {
+		next := adopted
+		next.Sequence, next.Previous, next.Timestamp = left.Sequence+1, left.ID, left.Timestamp+1
+		if left, err = membership.SignCheckpoint(founder, mustNode(t, founder), next); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	messages := storetest.New(t)
+	defer messages.Close()
+	server := SyncServer{Host: serverHost, Store: messages, Group: func(want entmoot.GroupID) (*membership.Group, bool) { return group, want == groupID }}
+	if err := server.Install(); err != nil {
+		t.Fatal(err)
+	}
+	pages := []MembershipSyncResponse{
+		{Checkpoints: []membership.Checkpoint{base, left}, Canonical: left.ID, CanonicalSequence: left.Sequence},
+		{Checkpoints: []membership.Checkpoint{adopted}, Canonical: adopted.ID, CanonicalSequence: adopted.Sequence, Complete: true},
+	}
+	serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+		defer stream.Close()
+		var request MembershipSyncRequest
+		if err := decodeJSONLimit(stream, maxSyncRequestBytes, &request); err != nil || len(pages) == 0 {
+			return
+		}
+		response := pages[0]
+		pages = pages[1:]
+		response.Version, response.RequestID, response.GroupID = 1, request.RequestID, request.GroupID
+		_ = encodeJSONLimit(stream, response, maxMembershipResponse)
+	})
+
+	invite := mustInvite(t, group, founder, joiner.PublicKey, 0, []string{serverHost.ID().String()})
+	local, err := JoinGroup(ctx, joinerHost, peer.AddrInfo{ID: serverHost.ID(), Addrs: serverHost.Addrs()},
+		t.TempDir(), joiner, invite, mustNode(t, joiner))
+	if err != nil {
+		t.Fatalf("join after the peer changed branch: %v", err)
+	}
+	defer local.Close()
+	if !group.IsMemberID(joinerBinding.MemberID) {
+		t.Fatal("the served group did not accept the join")
 	}
 }

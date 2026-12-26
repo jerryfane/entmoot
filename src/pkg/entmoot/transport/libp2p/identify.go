@@ -30,21 +30,21 @@ type identifiedHost struct {
 	closed     map[peer.ID]time.Time
 }
 
-// recentlyClosedFor is how long RecentlyClosed names a peer. A node dials back
-// at its next membership round, so this leaves it a few of them.
-const recentlyClosedFor = time.Minute
+// closedNotesKept bounds the memory of closed peers. It only has to be longer
+// than any ClosedSince caller looks back.
+const closedNotesKept = time.Hour
 
 func (h *identifiedHost) noteClosed(id peer.ID, now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	maps.DeleteFunc(h.closed, func(_ peer.ID, at time.Time) bool { return now.Sub(at) >= recentlyClosedFor })
+	maps.DeleteFunc(h.closed, func(_ peer.ID, at time.Time) bool { return now.Sub(at) >= closedNotesKept })
 	h.closed[id] = now
 }
 
-// RecentlyClosed lists the peers whose connection this node itself closed in
-// the last minute to replace it, connected again or not. Such a peer was
+// ClosedSince lists the peers whose connection this node itself closed after
+// since to replace it (see Redial), connected again or not. Such a peer was
 // reachable, so its absence does not mean that it is offline.
-func RecentlyClosed(h host.Host) []peer.ID {
+func ClosedSince(h host.Host, since time.Time) []peer.ID {
 	tracked, ok := h.(*identifiedHost)
 	if !ok {
 		return nil
@@ -53,7 +53,7 @@ func RecentlyClosed(h host.Host) []peer.ID {
 	defer tracked.mu.Unlock()
 	var out []peer.ID
 	for id, at := range tracked.closed {
-		if time.Since(at) < recentlyClosedFor {
+		if at.After(since) {
 			out = append(out, id)
 		}
 	}
