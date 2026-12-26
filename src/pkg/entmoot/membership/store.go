@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS membership_history (
 );
 CREATE INDEX IF NOT EXISTS idx_membership_history_ts
   ON membership_history(group_id, timestamp_ms);
+CREATE TABLE IF NOT EXISTS membership_windows (
+  checkpoint_id BLOB PRIMARY KEY,
+  group_id      BLOB NOT NULL,
+  window        BLOB NOT NULL
+);
 `
 
 // writerLease is the single-writer guard: one process at a time may mutate a
@@ -225,6 +230,7 @@ type storedState struct {
 	checkpoints []Checkpoint
 	records     []Record
 	history     []Record
+	windows     map[entmoot.RosterEntryID]SignedWindow
 	canonicalID entmoot.RosterEntryID
 	present     bool
 }
@@ -279,6 +285,9 @@ func loadStore(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (stored
 		return out, err
 	}
 	if out.history, err = loadRecords(ctx, db, groupID, "membership_history"); err != nil {
+		return out, err
+	}
+	if out.windows, err = loadWindows(ctx, db, groupID); err != nil {
 		return out, err
 	}
 	return out, nil

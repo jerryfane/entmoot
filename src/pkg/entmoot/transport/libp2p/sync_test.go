@@ -3,6 +3,7 @@ package libp2ptransport
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -841,5 +842,17 @@ func TestUnknownCheckpointBelowOurSequenceGetsTheOrdinaryAnswer(t *testing.T) {
 	}
 	if got := ask(canonical.Sequence); got == 0 {
 		t.Fatal("a caller at our sequence naming a branch we do not hold was served nothing, so a rewound node cannot recover")
+	}
+}
+
+// Older nodes refuse a request that carries a field they do not know, so an
+// ordinary pull must not carry the one that asks for a window.
+func TestOrdinaryMembershipRequestCarriesNoWindow(t *testing.T) {
+	raw, err := json.Marshal(MembershipSyncRequest{Version: 1, RequestID: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("window")) {
+		t.Fatalf("an ordinary request carries the window field: %s", raw)
 	}
 }

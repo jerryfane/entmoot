@@ -414,3 +414,77 @@ func TestFollowerRefusesACheckpointThatDisagreesWithItsChain(t *testing.T) {
 		})
 	}
 }
+
+// A node that joins later gets the checkpoints, but not the join records they
+// replaced, so it cannot tell by itself that an author was already a member
+// before the first checkpoint naming it. It must fetch the records and then
+// accept the author's older messages, also when it holds a join of its own
+// that the group's chain left out.
+func TestLateNodeGetsMessagesFromBeforeAnAuthorsFirstCheckpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	gid := daemonTestGroupID(0xab)
+	founder, _ := mustDaemonIdentity(t)
+	late, _ := mustDaemonIdentity(t)
+	visitor, visitorInfo := mustDaemonIdentity(t)
+	founderRoot, lateRoot := t.TempDir(), t.TempDir()
+	policy := membership.DefaultPolicy()
+	policy.JoinRule = membership.JoinRuleOpen
+	mustCreateGroup(t, founderRoot, gid, founder, policy)
+	founderGroup := mustOpenGroup(t, founderRoot, gid)
+	first := founderGroup.Canonical()
+	join := func(group *membership.Group, identity *keystore.Identity) {
+		t.Helper()
+		if _, err := group.SignRecord(identity, membership.Record{Kind: membership.KindJoin}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+	lateGroup, err := membership.Adopt(lateRoot, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost, _ := mustDaemonIdentity(t)
+	join(lateGroup, lost)
+	join(founderGroup, visitor)
+	message := mustSignedMessage(t, ctx, gid, visitorInfo, visitor, first.ID)
+	time.Sleep(3 * time.Millisecond)
+	join(founderGroup, late)
+	for range 3 {
+		checkpoint, _, err := founderGroup.SignCheckpoint(founder, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lateGroup.ApplyCheckpoint(checkpoint); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := libp2ptransport.VerifyHistoricalMessage(lateGroup, message, time.Now()); !errors.Is(err, entmoot.ErrNotMember) {
+		t.Fatalf("fixture: the late node judges the message %v, want not a member", err)
+	}
+	mustCloseGroup(t, founderGroup)
+	mustCloseGroup(t, lateGroup)
+
+	founderRuntime, _, founderHost := startTestRuntime(t, ctx, founderRoot, founder, gid)
+	defer founderHost.Close()
+	defer founderRuntime.Close()
+	if _, err := founderRuntime.store.Put(ctx, gid, message); err != nil {
+		t.Fatal(err)
+	}
+	lateRuntime, lateSession, lateHost := startTestRuntime(t, ctx, lateRoot, late, gid)
+	defer lateHost.Close()
+	defer lateRuntime.Close()
+	connectBothWays(t, ctx, lateHost, founderHost)
+	for {
+		lateRuntime.catchUp(ctx, lateSession)
+		if held, err := lateRuntime.store.Has(context.Background(), gid, message.ID); err != nil {
+			t.Fatal(err)
+		} else if held {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("the late node still lacks the message")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

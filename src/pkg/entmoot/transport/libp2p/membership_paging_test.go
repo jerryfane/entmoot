@@ -285,3 +285,33 @@ func TestRemovedMemberIsToldEvenAfterItsRemoverLosesAdmin(t *testing.T) {
 		t.Fatal("the member still counts itself in after learning of its removal")
 	}
 }
+
+// The signature covers the whole list in its order, so a window that takes
+// several pages must arrive complete and in that order.
+func TestFetchWindowPagesThroughALongWindow(t *testing.T) {
+	joiners := make([]*keystore.Identity, 0, maxMembershipRecords+8)
+	for range maxMembershipRecords + 8 {
+		joiners = append(joiners, mustIdentity(t))
+	}
+	p := newMembershipSyncPair(t, joiners...)
+	client := p.adoptClient(t)
+	closing, _, err := p.group.SignCheckpoint(p.founder, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ApplyCheckpoint(closing); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := FetchWindow(p.ctx, p.clientHost, p.remote, client, closing); ok || err != nil {
+		t.Fatalf("before it is signed: %t, %v", ok, err)
+	}
+	if ok, err := p.group.SignWindow(p.founder, closing.ID); !ok || err != nil {
+		t.Fatalf("SignWindow: %t, %v", ok, err)
+	}
+	if ok, err := FetchWindow(p.ctx, p.clientHost, p.remote, client, closing); !ok || err != nil {
+		t.Fatalf("FetchWindow: %t, %v", ok, err)
+	}
+	if window, _ := client.SignedWindow(closing.ID); uint64(len(window.Records)) != closing.Covered || closing.Covered <= maxMembershipRecords {
+		t.Fatalf("fetched %d records of %d", len(window.Records), closing.Covered)
+	}
+}
