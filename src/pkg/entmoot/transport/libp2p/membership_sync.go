@@ -72,6 +72,11 @@ type MembershipSyncRequest struct {
 	AfterTimestamp int64                 `json:"after_timestamp,omitempty"`
 	AfterID        entmoot.RosterEntryID `json:"after_id,omitempty"`
 	Limit          int                   `json:"limit,omitempty"`
+	// Window asks for the retired records of one window instead, named by the
+	// checkpoint that ends it (see membership.Group.WindowRecords). A pointer,
+	// so other requests do not carry the field: nodes before v1.5.116 refuse a
+	// request with a field they do not know.
+	Window *entmoot.RosterEntryID `json:"window,omitempty"`
 }
 
 // MembershipSyncResponse answers with verifiable objects only: every
@@ -148,6 +153,13 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 	response.NextID = request.AfterID
 
 	response.Complete = true
+	limit := boundedLimit(request.Limit, maxMembershipRecords, maxMembershipRecords)
+
+	if request.Window != nil {
+		appendRecordPage(request, &response, group.WindowRecords(*request.Window), limit)
+		s.writeMembershipPage(stream, request, response)
+		return
+	}
 
 	// A caller already on our canonical checkpoint needs no checkpoint at all.
 	// Otherwise send the ones from its sequence forward, OLDEST FIRST: each
@@ -189,8 +201,14 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 		// pulls the retained window nor the removal records inside it.
 		base = membership.Checkpoint{}
 	}
-	limit := boundedLimit(request.Limit, maxMembershipRecords, maxMembershipRecords)
-	for _, record := range group.PendingFor(base) {
+	appendRecordPage(request, &response, group.PendingFor(base), limit)
+	s.writeMembershipPage(stream, request, response)
+}
+
+// appendRecordPage adds the records after the caller's cursor, up to limit, and
+// moves the answer's cursor to the last one.
+func appendRecordPage(request MembershipSyncRequest, response *MembershipSyncResponse, records []membership.Record, limit int) {
+	for _, record := range records {
 		if !afterCursor(record, request.AfterTimestamp, request.AfterID) {
 			continue
 		}
@@ -202,7 +220,6 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 		response.NextTimestamp = record.Timestamp
 		response.NextID = record.ID
 	}
-	s.writeMembershipPage(stream, request, response)
 }
 
 // afterCursor reports whether a record sorts strictly after a cursor in the
@@ -462,6 +479,46 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		}
 	}
 	return checkpoints, records, false, finishErr()
+}
+
+// FetchWindow asks a peer for the retired records of the window that closing
+// ends and keeps them once the group has proven them (see
+// membership.Group.FillWindow). It reports false without an error when the peer
+// does not hold them all either.
+func FetchWindow(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, closing membership.Checkpoint) (bool, error) {
+	var records []membership.Record
+	var cursorTimestamp int64
+	var cursorID entmoot.RosterEntryID
+	for round := 0; ; round++ {
+		response, err := RequestMembership(ctx, h, remote, MembershipSyncRequest{
+			Version:        1,
+			RequestID:      fmt.Sprintf("window-%d-%d", time.Now().UnixNano(), round),
+			GroupID:        group.GroupID(),
+			AfterTimestamp: cursorTimestamp,
+			AfterID:        cursorID,
+			Limit:          maxMembershipRecords,
+			Window:         &closing.ID,
+		})
+		if err != nil {
+			return false, err
+		}
+		records = append(records, response.Records...)
+		if uint64(len(records)) > closing.Covered || !response.Complete && len(response.Records) == 0 {
+			return false, fmt.Errorf("libp2p: peer answered with %d records for a window of %d", len(records), closing.Covered)
+		}
+		if response.Complete {
+			break
+		}
+		last := response.Records[len(response.Records)-1]
+		cursorTimestamp, cursorID = last.Timestamp, last.ID
+	}
+	if len(records) == 0 {
+		return false, nil
+	}
+	if err := group.FillWindow(closing.ID, records); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // joinRoundInterval paces repeat rounds over the join candidates that timed

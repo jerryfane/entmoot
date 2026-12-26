@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   off from the one that signs it. The regular checkpoint now waits up to an
   hour for a node it was in touch with and lost, and for two minutes after a
   start.
+- A node that joins a group later now also gets the messages people sent
+  between joining and the next checkpoint. It fetches the old join records it
+  needs to check them, from a node with this version, and keeps them only if
+  they lead exactly to the signed checkpoint.
 
 ## [1.5.115] - 2026-12-26
 

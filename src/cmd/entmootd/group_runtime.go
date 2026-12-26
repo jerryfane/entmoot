@@ -102,7 +102,11 @@ type groupSession struct {
 	legacyHistory *merkle.Tree
 	cancel        context.CancelFunc
 	catchup       sync.Mutex
-	history       libp2ptransport.HistorySyncState
+	// windowsAsked is when fillWindows last asked for each window, and
+	// windowsHeld the windows it need not ask for. catchup guards both.
+	windowsAsked map[entmoot.RosterEntryID]time.Time
+	windowsHeld  map[entmoot.RosterEntryID]struct{}
+	history      libp2ptransport.HistorySyncState
 	// unknownHeads is the count the most recent history catch-up skipped for
 	// want of a roster checkpoint, kept so status output can show the gap.
 	unknownHeads atomic.Int64
@@ -735,6 +739,11 @@ const (
 	// out of time before asking a member is not a synchronized round.
 	membershipPullTimeout  = 10 * time.Second
 	membershipRoundTimeout = 30 * time.Second
+	// maxWindowsPerPass bounds how many windows of retired membership records
+	// one catch-up asks for, and windowRetryInterval how soon it asks again for
+	// one that nobody could serve (see fillWindows).
+	maxWindowsPerPass   = 32
+	windowRetryInterval = time.Hour
 	// closedMemberWait is how long before a round's start this node may have
 	// closed a member's connection for the round still to wait for it (see
 	// awaitedMembers): a few of the rounds in which the member dials back.
@@ -1708,6 +1717,70 @@ retry:
 	// is safe to repeat, because ordering is by the author's issue time.
 	if summary.Inserted > 0 {
 		r.reconcileProfilesFromHistory(ctx, session)
+	}
+	if summary.UnauthorizedAuthors > 0 {
+		r.fillWindows(ctx, session, r.servingProtocol(keepers, libp2ptransport.MembershipProtocol))
+	}
+}
+
+// fillWindows asks the keepers for the retired membership records this node
+// lacks, which it needs to accept messages from before an author's first
+// checkpoint. The next catch-up then fetches those messages again. The caller
+// holds session.catchup.
+func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, keepers []peer.AddrInfo) {
+	// The catch-up has just talked to those that are there; dialling the rest
+	// again would hold it up.
+	keepers = slices.DeleteFunc(keepers, func(keeper peer.AddrInfo) bool {
+		return r.host.Network().Connectedness(keeper.ID) != network.Connected
+	})
+	now := time.Now()
+	if session.windowsAsked == nil {
+		session.windowsAsked = make(map[entmoot.RosterEntryID]time.Time)
+		session.windowsHeld = make(map[entmoot.RosterEntryID]struct{})
+	}
+	asked, filled := 0, 0
+	for _, closing := range session.group.ClosedWindows() {
+		if asked == maxWindowsPerPass || len(keepers) == 0 || ctx.Err() != nil {
+			break
+		}
+		if at, ok := session.windowsAsked[closing.ID]; ok && now.Sub(at) < windowRetryInterval {
+			continue
+		}
+		if _, ok := session.windowsHeld[closing.ID]; ok {
+			continue
+		}
+		if session.group.HoldsWindow(closing.ID) {
+			session.windowsHeld[closing.ID] = struct{}{}
+			continue
+		}
+		asked++
+		for i := 0; i < len(keepers); {
+			requestCtx, cancel := context.WithTimeout(ctx, r.pullTimeout)
+			ok, err := libp2ptransport.FetchWindow(requestCtx, r.host, keepers[i], session.group, closing)
+			cancel()
+			if err != nil {
+				// Unreachable, older than this request, or serving junk: not
+				// worth asking for the other windows of this pass.
+				r.logger.Debug("libp2p membership window",
+					slog.String("group_id", session.groupID.String()),
+					slog.String("peer_id", keepers[i].ID.String()),
+					slog.String("err", err.Error()))
+				keepers = slices.Delete(keepers, i, i+1)
+				continue
+			}
+			session.windowsAsked[closing.ID] = now
+			if ok {
+				filled++
+				break
+			}
+			i++
+		}
+	}
+	if asked > 0 {
+		r.logger.Info("libp2p membership history requested",
+			slog.String("group_id", session.groupID.String()),
+			slog.Int("windows", asked),
+			slog.Int("filled", filled))
 	}
 }
 

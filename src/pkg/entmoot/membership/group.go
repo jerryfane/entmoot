@@ -66,7 +66,10 @@ type Group struct {
 	// or serves them: they exist so MemberAt can still place a member inside
 	// a window a checkpoint closed, which is what verifying a departed
 	// member's old messages needs.
-	history   map[entmoot.RosterEntryID]Record
+	history map[entmoot.RosterEntryID]Record
+	// windows holds, by the checkpoint that ends each window, the records a
+	// peer served for it and FillWindow proved.
+	windows   map[entmoot.RosterEntryID][]Record
 	state     State
 	effective int
 	// rewoundMembers is the membership of the canonical checkpoint this node
@@ -307,6 +310,7 @@ func newGroup(dir string, groupID entmoot.GroupID, db *sql.DB) (*Group, error) {
 		canonicalID: stored.canonicalID,
 		records:     make(map[entmoot.RosterEntryID]Record, len(stored.records)),
 		history:     make(map[entmoot.RosterEntryID]Record, len(stored.history)),
+		windows:     make(map[entmoot.RosterEntryID][]Record, len(stored.windows)),
 		now:         time.Now,
 		logger:      slog.Default(),
 		noticeAll:   true,
@@ -331,6 +335,17 @@ func newGroup(dir string, groupID entmoot.GroupID, db *sql.DB) (*Group, error) {
 			return nil, fmt.Errorf("membership: stored history record %s: %w", rec.ID, err)
 		}
 		g.history[rec.ID] = rec
+	}
+	for closing, records := range stored.windows {
+		for _, rec := range records {
+			if err := VerifyRecord(rec); err != nil {
+				return nil, fmt.Errorf("membership: stored window record %s: %w", rec.ID, err)
+			}
+		}
+		// A window whose checkpoints are gone proves nothing any more.
+		if g.verifyWindowLocked(closing, records) == nil {
+			g.windows[closing] = records
+		}
 	}
 	// A legacy chain may still be present for verifying messages that cite it.
 	if legacy, err := LoadLegacyChain(filepath.Dir(filepath.Dir(dir)), groupID); err == nil {
@@ -1176,13 +1191,27 @@ func (g *Group) MemberAt(id entmoot.MemberID, checkpoint entmoot.RosterEntryID, 
 	}
 	base := path[at]
 	window := g.windowLocked(base, atMS)
+	var next Checkpoint
+	closed := at+1 < len(path) && atMS >= base.Timestamp
+	if closed {
+		next = path[at+1]
+		if proven, ok := g.windows[next.ID]; ok {
+			window = nil
+			for _, rec := range proven {
+				if rec.Timestamp <= atMS {
+					window = append(window, rec)
+				}
+			}
+		}
+	}
 	moved := slices.ContainsFunc(window, func(rec Record) bool { return recordMoves(rec, id) })
-	if at+1 < len(path) && atMS >= base.Timestamp {
-		next := path[at+1]
+	if closed {
 		_, inBase := g.membersAt[base.ID][id]
 		_, inNext := g.membersAt[next.ID][id]
-		if (moved || inBase != inNext) && !g.windowCompleteLocked(base, next) {
-			return entmoot.NodeInfo{}, false, true
+		if moved || inBase != inNext {
+			if _, complete := g.closedWindowLocked(base, next); !complete {
+				return entmoot.NodeInfo{}, false, true
+			}
 		}
 	}
 	// Only a record that moves the member can change whether it is one, so
@@ -1225,16 +1254,6 @@ func (g *Group) windowLocked(base Checkpoint, throughMS int64) []Record {
 		}
 	}
 	return window
-}
-
-// windowCompleteLocked reports whether the records this node holds for the
-// window next closes reproduce next: the same membership from the same number
-// of effective records. Only then do they say where inside the window a member
-// joined or left; a node missing a leave would otherwise place the member in
-// the group past it.
-func (g *Group) windowCompleteLocked(base, next Checkpoint) bool {
-	state, effective := Project(base, g.windowLocked(base, next.Timestamp))
-	return uint64(len(effective)) == next.Covered && sameMembership(state, stateFrom(next))
 }
 
 // recordMoves reports whether a record can change id's own standing: as the
