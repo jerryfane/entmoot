@@ -172,6 +172,40 @@ func TestGroupRuntimeFounderPolicyOfflineHistory(t *testing.T) {
 	}
 }
 
+// The policy a group is created with belongs to the group, so a member that
+// joins later must get it, although nobody ran `group policy set`.
+func TestMemberGetsThePolicyTheGroupWasCreatedWith(t *testing.T) {
+	ctx := withTestContext(t)
+	founderIdentity, founderInfo := mustDaemonIdentity(t)
+	gid := daemonTestGroupID(0xb9)
+	root := t.TempDir()
+	p := restrictiveRuntimePolicy()
+	if _, _, err := createGroupLocalState(ctx, groupCreateLocalStateInput{
+		DataDir: root, Identity: founderIdentity, FounderMember: founderInfo.MemberID, FounderPeerID: founderInfo.PeerID,
+		GroupID: gid, Name: "policy", Visibility: groupVisibilityPrivate, JoinMode: groupJoinModeInviteOnly, Policy: &p,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	founder, member := startPolicyRuntimePair(t, ctx, root, founderIdentity, gid)
+	assertRuntimeContentPolicy(t, ctx, founder, true, "founder")
+	assertRuntimeContentPolicy(t, ctx, member, false, "before-history")
+	connectBothWays(t, ctx, founder.host, member.host)
+	for {
+		member.runtime.catchUp(ctx, member.session)
+		if _, configured, err := member.runtime.policyStore.Get(ctx, gid); err != nil {
+			t.Fatal(err)
+		} else if configured {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the member never got the policy the group was created with")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	assertRuntimeContentPolicy(t, ctx, member, true, "from-create")
+}
+
 func TestGroupRuntimePolicyHistorySkipsInvalidUpdates(t *testing.T) {
 	ctx := withTestContext(t)
 	founder, member := policyRuntimePair(t, ctx, daemonTestGroupID(0xb6))
@@ -388,9 +422,17 @@ func startPolicyRuntimeNode(t *testing.T, ctx context.Context, root string, iden
 func policyRuntimePair(t *testing.T, ctx context.Context, gid entmoot.GroupID) (*policyRuntimeNode, *policyRuntimeNode) {
 	t.Helper()
 	founder, _ := mustDaemonIdentity(t)
-	member, memberInfo := mustDaemonIdentity(t)
-	founderRoot, memberRoot := t.TempDir(), t.TempDir()
+	founderRoot := t.TempDir()
 	mustCreateGroup(t, founderRoot, gid, founder, membership.DefaultPolicy())
+	return startPolicyRuntimePair(t, ctx, founderRoot, founder, gid)
+}
+
+// startPolicyRuntimePair starts the founder of the group in founderRoot and a
+// member that has only just joined it. They are not connected.
+func startPolicyRuntimePair(t *testing.T, ctx context.Context, founderRoot string, founder *keystore.Identity, gid entmoot.GroupID) (*policyRuntimeNode, *policyRuntimeNode) {
+	t.Helper()
+	member, memberInfo := mustDaemonIdentity(t)
+	memberRoot := t.TempDir()
 	group := mustOpenGroup(t, founderRoot, gid)
 	join := mustJoinWithInvite(t, group, member, mustDaemonInvite(t, group, founder, memberInfo, 1))
 	checkpoint := group.Canonical()
