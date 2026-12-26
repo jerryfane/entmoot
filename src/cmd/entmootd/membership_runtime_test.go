@@ -308,7 +308,13 @@ func TestDaemonCheckpointsOnCadenceWithNoPeers(t *testing.T) {
 		t.Fatalf("the fixture has %d reachable peers, so it does not test the no-peer path", got)
 	}
 
+	// Just started, the node cannot know yet whether another one serves the
+	// group, so it waits.
 	runtime.syncMembership(ctx, session)
+	if got := session.group.Canonical().Sequence; got != 0 {
+		t.Fatalf("canonical sequence = %d right after the start, want 0", got)
+	}
+	runtime.signCheckpointIfDue(session, nil, time.Now().Add(checkpointSettle))
 
 	canonical := session.group.Canonical()
 	if canonical.Sequence != 1 {

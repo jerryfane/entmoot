@@ -1034,3 +1034,97 @@ func startLoggedTestRuntime(t *testing.T, ctx context.Context, root string, iden
 	}
 	return runtime, session, h
 }
+
+// A node that lost its link to another one must not sign the checkpoint the
+// cadence calls for over joins only the other one accepted, but it must not
+// wait for it for ever either.
+func TestCadenceCheckpointWaitsForANodeItLost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	gid := daemonTestGroupID(0xaa)
+	founder, _ := mustDaemonIdentity(t)
+	member, _ := mustDaemonIdentity(t)
+	visitor, visitorInfo := mustDaemonIdentity(t)
+	founderRoot, memberRoot := t.TempDir(), t.TempDir()
+	policy := membership.DefaultPolicy()
+	policy.JoinRule = membership.JoinRuleOpen
+	policy.CheckpointEvery = 2
+	mustCreateGroup(t, founderRoot, gid, founder, policy)
+	founderGroup := mustOpenGroup(t, founderRoot, gid)
+	memberGroup, err := membership.Adopt(memberRoot, founderGroup.Canonical())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustCloseGroup(t, founderGroup)
+	join, err := memberGroup.SignRecord(member, membership.Record{Kind: membership.KindJoin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustCloseGroup(t, memberGroup)
+
+	founderRuntime, founderSession, founderHost := startTestRuntime(t, ctx, founderRoot, founder, gid)
+	defer founderHost.Close()
+	defer founderRuntime.Close()
+	memberRuntime, memberSession, memberHost := startTestRuntime(t, ctx, memberRoot, member, gid)
+	defer memberHost.Close()
+	defer memberRuntime.Close()
+	if _, err := founderSession.group.Apply(join); err != nil {
+		t.Fatal(err)
+	}
+	connectBothWays(t, ctx, founderHost, memberHost)
+	founderRuntime.syncMembership(ctx, founderSession)
+
+	// The link breaks. A visitor joins at each side, the member's side first.
+	if err := founderHost.Network().ClosePeer(memberHost.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memberSession.group.SignRecord(visitor, membership.Record{Kind: membership.KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	other, _ := mustDaemonIdentity(t)
+	if _, err := founderSession.group.SignRecord(other, membership.Record{Kind: membership.KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	lost := []memberPull{{remote: peer.AddrInfo{ID: memberHost.ID()}, err: errors.New("unreachable")}}
+	now := time.Now().Add(checkpointSettle)
+	for name, pulls := range map[string][]memberPull{"asked in vain": lost, "not asked": nil} {
+		if name == "not asked" && founderHost.Network().Connectedness(memberHost.ID()) == network.Connected {
+			continue // the member dialled back by itself
+		}
+		founderRuntime.signCheckpointIfDue(founderSession, pulls, now)
+		if got := founderSession.group.Canonical().Sequence; got != 0 {
+			t.Fatalf("%s: signed checkpoint %d without the lost node", name, got)
+		}
+	}
+
+	// It is back: its visitor is in the checkpoint.
+	connectBothWays(t, ctx, founderHost, memberHost)
+	founderSession.cadence.mu.Lock()
+	founderSession.cadence.opened = time.Time{}
+	founderSession.cadence.mu.Unlock()
+	founderRuntime.syncMembership(ctx, founderSession)
+	if got := founderSession.group.Canonical().Sequence; got != 1 || !founderSession.group.IsMemberID(*visitorInfo.MemberID) {
+		t.Fatalf("after the node came back: checkpoint %d, visitor is a member: %t", got, founderSession.group.IsMemberID(*visitorInfo.MemberID))
+	}
+
+	// Gone for good, it holds up the next checkpoint for checkpointPeerWait.
+	if err := memberHost.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		joiner, _ := mustDaemonIdentity(t)
+		if _, err := founderSession.group.SignRecord(joiner, membership.Record{Kind: membership.KindJoin}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = time.Now()
+	founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait-time.Minute))
+	if got := founderSession.group.Canonical().Sequence; got != 1 {
+		t.Fatalf("signed checkpoint %d before the wait was over", got)
+	}
+	founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait+time.Second))
+	if got := founderSession.group.Canonical().Sequence; got != 2 {
+		t.Fatalf("checkpoint %d after the wait, want 2", got)
+	}
+}
