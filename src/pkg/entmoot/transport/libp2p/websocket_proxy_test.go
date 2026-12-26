@@ -260,13 +260,14 @@ func wssProxyTestCertificate(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-// stallingRelay forwards TCP to target. Its first connection delivers the
+// stallingRelay forwards TCP to target. Its first upgraded connection delivers the
 // founder's WebSocket upgrade response and then withholds every later founder
 // byte until the client gives up, which is what the actual cloud's failed
 // official join looked like: the client got its 101 and failed in "negotiate
 // security protocol" exactly at libp2p's 15s per-dial timeout, while the
 // ingress logged the founder's reply flight on an upgrade that never completed.
-// Later connections are relayed untouched.
+// Every other connection is relayed untouched, also one that never upgrades: a
+// host of another test can still be dialling the port this listener was given.
 func stallingRelay(t *testing.T, target string) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -274,14 +275,13 @@ func stallingRelay(t *testing.T, target string) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	var accepted atomic.Int32
+	var upgraded atomic.Int32
 	go func() {
 		for {
 			client, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			stall := accepted.Add(1) == 1
 			go func() {
 				defer client.Close()
 				server, err := net.Dial("tcp", target)
@@ -295,20 +295,20 @@ func stallingRelay(t *testing.T, target string) string {
 					_ = server.Close()
 					close(clientDone)
 				}()
-				if !stall {
-					_, _ = io.Copy(client, server)
-					return
-				}
 				reader := bufio.NewReader(server)
 				var header []byte
 				for !bytes.HasSuffix(header, []byte("\r\n\r\n")) {
 					b, err := reader.ReadByte()
 					if err != nil {
-						return
+						break
 					}
 					header = append(header, b)
 				}
 				if _, err := client.Write(header); err != nil {
+					return
+				}
+				if !bytes.HasPrefix(header, []byte("HTTP/1.1 101 ")) || upgraded.Add(1) != 1 {
+					_, _ = io.Copy(client, reader)
 					return
 				}
 				<-clientDone
