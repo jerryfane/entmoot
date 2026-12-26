@@ -162,9 +162,9 @@ type cadenceState struct {
 	// client serves no membership, so only nodes are in it.
 	served map[entmoot.MemberID]time.Time
 	// dueSince is when a round first found the checkpoint due and held it back,
-	// and logged whether the members it waits for have been named.
+	// and waitsFor the members that did not answer in the last round since.
 	dueSince time.Time
-	logged   bool
+	waitsFor []peer.ID
 }
 
 func (s *sealState) isArmed() bool {
@@ -786,9 +786,9 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 	if session.seal.isArmed() {
 		limit = math.MaxInt
 	}
-	recent := r.recentServers(session, time.Now())
-	if !r.checkpointDue(session) {
-		recent = nil
+	var recent []entmoot.NodeInfo
+	if r.checkpointDue(session) {
+		recent = r.recentServers(session, time.Now())
 	}
 	// Counted from the start: a slow round must not outlast the wait.
 	closedSince := time.Now().Add(-r.closedMemberWait)
@@ -1444,18 +1444,16 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 	}
 	cadence.mu.Unlock()
 	due := r.checkpointDue(session)
-	var missing []string
-	if due {
-		for _, info := range r.recentServers(session, now) {
-			if binding, err := libp2ptransport.BindingFromPublicKey(info.EntmootPubKey); err == nil && !full[binding.PeerID] {
-				missing = append(missing, binding.PeerID.String())
-			}
+	var missing []peer.ID
+	for _, info := range r.recentServers(session, now) {
+		if binding, err := libp2ptransport.BindingFromPublicKey(info.EntmootPubKey); err == nil && !full[binding.PeerID] {
+			missing = append(missing, binding.PeerID)
 		}
 	}
 	cadence.mu.Lock()
 	defer cadence.mu.Unlock()
 	if !due {
-		cadence.dueSince, cadence.logged = time.Time{}, false
+		cadence.dueSince, cadence.waitsFor = time.Time{}, nil
 		return
 	}
 	if len(missing) > 0 || now.Sub(cadence.opened) < checkpointSettle {
@@ -1465,17 +1463,22 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 			cadence.dueSince = now
 			return
 		}
-		if len(missing) > 0 && !cadence.logged {
-			cadence.logged = true
+		if len(missing) > 0 && len(cadence.waitsFor) == 0 {
 			r.logger.Warn("membership checkpoint waits for members that may hold joins and did not answer",
 				slog.String("group_id", session.groupID.String()),
 				slog.Any("missing_peers", missing))
+		}
+		if len(missing) > 0 {
+			cadence.waitsFor = missing
 		}
 		if now.Sub(cadence.dueSince) < checkpointPeerWait {
 			return
 		}
 	}
-	cadence.dueSince, cadence.logged = time.Time{}, false
+	// A node that never came back is forgotten just before the wait ends, but
+	// its joins are what this checkpoint leaves out.
+	without := slices.DeleteFunc(cadence.waitsFor, func(id peer.ID) bool { return full[id] })
+	cadence.dueSince, cadence.waitsFor = time.Time{}, nil
 	checkpoint, signed, err := session.group.SignCheckpoint(r.identity, false)
 	if err != nil {
 		r.logger.Warn("membership checkpoint",
@@ -1489,7 +1492,7 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 			slog.Uint64("sequence", checkpoint.Sequence),
 			slog.Uint64("covered", checkpoint.Covered),
 			slog.Int("members", len(checkpoint.Members)),
-			slog.Any("without_peers", missing))
+			slog.Any("without_peers", without))
 	}
 }
 
