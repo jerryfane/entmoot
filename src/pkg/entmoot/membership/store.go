@@ -68,11 +68,9 @@ CREATE TABLE IF NOT EXISTS membership_history (
 CREATE INDEX IF NOT EXISTS idx_membership_history_ts
   ON membership_history(group_id, timestamp_ms);
 CREATE TABLE IF NOT EXISTS membership_windows (
-  checkpoint_id   BLOB NOT NULL,
-  record_id       BLOB NOT NULL,
-  group_id        BLOB NOT NULL,
-  canonical_bytes BLOB NOT NULL,
-  PRIMARY KEY (checkpoint_id, record_id)
+  checkpoint_id BLOB PRIMARY KEY,
+  group_id      BLOB NOT NULL,
+  window        BLOB NOT NULL
 );
 `
 
@@ -232,7 +230,7 @@ type storedState struct {
 	checkpoints []Checkpoint
 	records     []Record
 	history     []Record
-	windows     map[entmoot.RosterEntryID][]Record
+	windows     map[entmoot.RosterEntryID]SignedWindow
 	canonicalID entmoot.RosterEntryID
 	present     bool
 }

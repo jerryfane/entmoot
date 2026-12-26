@@ -72,8 +72,8 @@ type MembershipSyncRequest struct {
 	AfterTimestamp int64                 `json:"after_timestamp,omitempty"`
 	AfterID        entmoot.RosterEntryID `json:"after_id,omitempty"`
 	Limit          int                   `json:"limit,omitempty"`
-	// Window asks for the retired records of one window instead, named by the
-	// checkpoint that ends it (see membership.Group.WindowRecords). A pointer,
+	// Window asks for a founder-signed window instead, named by the checkpoint
+	// that ends it (see membership.SignedWindow). A pointer,
 	// so other requests do not carry the field: nodes before v1.5.116 refuse a
 	// request with a field they do not know.
 	Window *entmoot.RosterEntryID `json:"window,omitempty"`
@@ -98,6 +98,9 @@ type MembershipSyncResponse struct {
 	// walking the same prefix again.
 	NextTimestamp int64                 `json:"next_timestamp,omitempty"`
 	NextID        entmoot.RosterEntryID `json:"next_id,omitempty"`
+	// WindowSignature is the founder's, over all records of the window asked
+	// for. Set only in answers to such a request.
+	WindowSignature []byte `json:"window_signature,omitempty"`
 	// Complete is false when checkpoints or records were cut by a page limit.
 	Complete bool          `json:"complete"`
 	Error    SyncErrorCode `json:"error,omitempty"`
@@ -156,7 +159,9 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 	limit := boundedLimit(request.Limit, maxMembershipRecords, maxMembershipRecords)
 
 	if request.Window != nil {
-		appendRecordPage(request, &response, group.WindowRecords(*request.Window), limit)
+		window, _ := group.SignedWindow(*request.Window)
+		response.WindowSignature = window.Signature
+		appendRecordPage(request, &response, window.Records, limit)
 		s.writeMembershipPage(stream, request, response)
 		return
 	}
@@ -481,12 +486,11 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 	return checkpoints, records, false, finishErr()
 }
 
-// FetchWindow asks a peer for the retired records of the window that closing
-// ends and keeps them once the group has proven them (see
-// membership.Group.FillWindow). It reports false without an error when the peer
-// does not hold them all either.
+// FetchWindow asks a peer for the founder-signed window that closing ends and
+// keeps it once it verifies (see membership.Group.FillWindow). It reports false
+// without an error when the peer does not have it either.
 func FetchWindow(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, closing membership.Checkpoint) (bool, error) {
-	var records []membership.Record
+	var window membership.SignedWindow
 	var cursorTimestamp int64
 	var cursorID entmoot.RosterEntryID
 	for round := 0; ; round++ {
@@ -502,9 +506,10 @@ func FetchWindow(ctx context.Context, h host.Host, remote peer.AddrInfo, group *
 		if err != nil {
 			return false, err
 		}
-		records = append(records, response.Records...)
-		if uint64(len(records)) > closing.Covered || !response.Complete && len(response.Records) == 0 {
-			return false, fmt.Errorf("libp2p: peer answered with %d records for a window of %d", len(records), closing.Covered)
+		window.Signature = response.WindowSignature
+		window.Records = append(window.Records, response.Records...)
+		if uint64(len(window.Records)) > closing.Covered || !response.Complete && len(response.Records) == 0 {
+			return false, fmt.Errorf("libp2p: peer answered with %d records for a window of %d", len(window.Records), closing.Covered)
 		}
 		if response.Complete {
 			break
@@ -512,10 +517,10 @@ func FetchWindow(ctx context.Context, h host.Host, remote peer.AddrInfo, group *
 		last := response.Records[len(response.Records)-1]
 		cursorTimestamp, cursorID = last.Timestamp, last.ID
 	}
-	if len(records) == 0 {
+	if len(window.Records) == 0 {
 		return false, nil
 	}
-	if err := group.FillWindow(closing.ID, records); err != nil {
+	if err := group.FillWindow(closing.ID, window); err != nil {
 		return false, err
 	}
 	return true, nil
