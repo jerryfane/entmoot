@@ -469,8 +469,17 @@ func TestServingProtocolChecksRelayedConnections(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer member.Close()
-			if _, err := relayclient.Reserve(ctx, member, relay); err != nil {
-				t.Fatal(err)
+			// The relay service starts in the background, after its host.
+			for {
+				_, err := relayclient.Reserve(ctx, member, relay)
+				if err == nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal(err)
+				case <-time.After(10 * time.Millisecond):
+				}
 			}
 			node, err := profile.newNode(ctx, nodeIdentity, relay)
 			if err != nil {
