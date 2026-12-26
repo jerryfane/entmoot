@@ -22,6 +22,8 @@ type staleConns struct {
 	clearing map[peer.ID]chan struct{}
 	// closeConn is network.Conn.Close, slowed down by a test.
 	closeConn func(network.Conn) error
+	// clearTimeout is staleClearTimeout, raised by a test.
+	clearTimeout time.Duration
 }
 
 // staleClearTimeout bounds how long a new page's GossipSub stream is held.
@@ -43,7 +45,7 @@ const staleClearTimeout = 2 * time.Second
 // page holds one connection, while native peers may keep TCP and WebSocket
 // connections side by side on purpose.
 func closeStaleWebRTCConns(h host.Host) *staleConns {
-	c := &staleConns{clearing: make(map[peer.ID]chan struct{}), closeConn: network.Conn.Close}
+	c := &staleConns{clearing: make(map[peer.ID]chan struct{}), closeConn: network.Conn.Close, clearTimeout: staleClearTimeout}
 	c.notifiee = &network.NotifyBundle{ConnectedF: func(n network.Network, fresh network.Conn) {
 		if fresh.Stat().Direction != network.DirInbound || !isWebRTCDirect(fresh) {
 			return
@@ -101,7 +103,7 @@ func (c *staleConns) waitCleared(p peer.ID) {
 	}
 	select {
 	case <-done:
-	case <-time.After(staleClearTimeout):
+	case <-time.After(c.clearTimeout):
 		c.cleared(p)
 	}
 }
