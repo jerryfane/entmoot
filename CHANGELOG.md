@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.118] - 2026-12-26
+
 ### Fixed
 
 - Members get the policy a group was created with, by `group create -policy` or
