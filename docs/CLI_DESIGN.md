@@ -255,7 +255,10 @@ Every `checkpoint_every` records an admin signs a checkpoint that replaces the
 records before it, so storage follows group size rather than group age. A
 checkpoint is only accepted when its signer had authority in the checkpoint
 before it, and a node that holds the covered records verifies the projection
-matches before adopting.
+matches before adopting. It waits up to an hour while a node it recently pulled
+from cannot be asked, because the checkpoint would drop joins only that node
+accepted, and for two minutes after a start. So the pending count can stay above
+`checkpoint_every` for a while.
 
 Join validates the complete capability before network use, fetches membership state
 only from an allowed serving peer, binds the fetched founder and its own

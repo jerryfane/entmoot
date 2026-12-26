@@ -175,9 +175,11 @@ type cadenceState struct {
 	opened time.Time
 	// served is when this node last pulled everything from a member. A browser
 	// client serves no membership, so only nodes are in it.
-	served map[peer.ID]time.Time
-	// dueSince is when a round first found the checkpoint due and held it back.
+	served map[entmoot.MemberID]time.Time
+	// dueSince is when a round first found the checkpoint due and held it back,
+	// and logged whether the members it waits for have been named.
 	dueSince time.Time
+	logged   bool
 }
 
 func (s *sealState) isArmed() bool {
@@ -812,7 +814,13 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 	}
 	// Counted from the start: a slow round must not outlast the wait.
 	closedSince := time.Now().Add(-r.closedMemberWait)
-	peers, turn := r.membershipPeersUpTo(session, limit)
+	// So does a checkpoint that is due, for the members known to serve
+	// membership: it is not signed before all of them have answered.
+	var first []entmoot.NodeInfo
+	if r.checkpointDue(session) {
+		first = r.recentServers(session, time.Now())
+	}
+	peers, turn := r.membershipPeersUpTo(session, limit, first)
 	session.peerTurn.Store(int64(turn))
 	if len(peers) == 0 {
 		// Nobody to pull from, which is not a reason to skip the cadence: a
@@ -875,7 +883,7 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 			short = true
 			lagging = append(lagging, remote.ID.String())
 			continue
-		case pull.err == nil && pull.complete:
+		case pull.full():
 			full++
 			reached = true
 			complete[remote.ID] = struct{}{}
@@ -1238,6 +1246,11 @@ type memberPull struct {
 	skipped bool
 }
 
+// full reports whether the round pulled everything the member holds.
+func (p memberPull) full() bool {
+	return p.err == nil && p.complete && !p.skipped
+}
+
 // pullMembers pulls from peers maxMembershipSyncPeers at a time, in the order
 // given. Each pull gets pullTimeout, so a member that hangs frees its slot for
 // the next; roundTimeout stops the round starting more pulls, and the members
@@ -1437,35 +1450,59 @@ func askedAll(pulled map[peer.ID]struct{}, addressable []peer.ID) bool {
 //
 // A checkpoint makes every record dated before it stale, so joins that another
 // node accepted while this one was cut off from it would be lost. It therefore
-// waits, for a bounded time, for the nodes this one has recently pulled from
-// and now cannot. pulls is what the round now ending brought.
+// waits, for a bounded time, until one round has pulled everything from every
+// node this one recently could pull from; being connected again is not enough.
+// syncMembership asks all of them once a checkpoint is due. pulls is what the
+// round now ending brought.
 func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []memberPull, now time.Time) {
+	full := make(map[peer.ID]bool, len(pulls))
 	cadence := &session.cadence
 	cadence.mu.Lock()
-	defer cadence.mu.Unlock()
-	missing := r.missingServers(session, pulls, now)
-	if !session.group.CanAdminister(r.binding.MemberID) {
-		return
+	for _, pull := range pulls {
+		if !pull.full() {
+			continue
+		}
+		full[pull.remote.ID] = true
+		if binding, err := libp2ptransport.PeerBinding(r.host, pull.remote.ID); err == nil {
+			if cadence.served == nil {
+				cadence.served = make(map[entmoot.MemberID]time.Time)
+			}
+			cadence.served[binding.MemberID] = now
+		}
 	}
-	if pending := session.group.EffectivePendingCount(); pending == 0 || pending < session.group.Policy().CheckpointEvery {
-		cadence.dueSince = time.Time{}
+	cadence.mu.Unlock()
+	due := r.checkpointDue(session)
+	var missing []string
+	if due {
+		for _, info := range r.recentServers(session, now) {
+			if binding, err := libp2ptransport.BindingFromPublicKey(info.EntmootPubKey); err == nil && !full[binding.PeerID] {
+				missing = append(missing, binding.PeerID.String())
+			}
+		}
+	}
+	cadence.mu.Lock()
+	defer cadence.mu.Unlock()
+	if !due {
+		cadence.dueSince, cadence.logged = time.Time{}, false
 		return
 	}
 	if len(missing) > 0 || now.Sub(cadence.opened) < checkpointSettle {
 		if cadence.dueSince.IsZero() {
 			cadence.dueSince = now
-			r.logger.Info("membership checkpoint waits for members",
-				slog.String("group_id", session.groupID.String()),
-				slog.Any("missing_peers", missing))
 		}
-		if now.Sub(cadence.dueSince) < checkpointPeerWait {
+		overdue := now.Sub(cadence.dueSince) >= checkpointPeerWait
+		if len(missing) > 0 && (overdue || !cadence.logged) {
+			cadence.logged = true
+			r.logger.Warn("membership checkpoint is due and members that may hold joins cannot be asked",
+				slog.String("group_id", session.groupID.String()),
+				slog.Any("missing_peers", missing),
+				slog.Bool("signed_without_them", overdue))
+		}
+		if !overdue {
 			return
 		}
-		r.logger.Warn("membership checkpoint no longer waits for members",
-			slog.String("group_id", session.groupID.String()),
-			slog.Any("missing_peers", missing))
 	}
-	cadence.dueSince = time.Time{}
+	cadence.dueSince, cadence.logged = time.Time{}, false
 	checkpoint, signed, err := session.group.SignCheckpoint(r.identity, false)
 	if err != nil {
 		r.logger.Warn("membership checkpoint",
@@ -1482,56 +1519,66 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 	}
 }
 
-// missingServers notes the members this round pulled everything from, and lists
-// those a round did so with in the last checkpointPeerWait but this one could
-// not: it asked and got no complete answer, or it is not connected to them. A
-// connected member the round had no room for is not missing. The caller holds
-// session.cadence.mu.
-func (r *groupRuntime) missingServers(session *groupSession, pulls []memberPull, now time.Time) []string {
+// checkpointDue reports whether the group's cadence calls for a checkpoint that
+// this node may sign.
+func (r *groupRuntime) checkpointDue(session *groupSession) bool {
+	pending := session.group.EffectivePendingCount()
+	return pending > 0 && pending >= session.group.Policy().CheckpointEvery &&
+		session.group.CanAdminister(r.binding.MemberID)
+}
+
+// recentServers lists the members this node pulled everything from in the last
+// checkpointPeerWait, and forgets the others. Members a rewind dropped count,
+// for the reason membershipPeersUpTo asks them.
+func (r *groupRuntime) recentServers(session *groupSession, now time.Time) []entmoot.NodeInfo {
 	cadence := &session.cadence
-	asked := make(map[peer.ID]bool, len(pulls))
-	for _, pull := range pulls {
-		full := pull.err == nil && pull.complete && !pull.skipped
-		asked[pull.remote.ID] = full
-		if full {
-			if cadence.served == nil {
-				cadence.served = make(map[peer.ID]time.Time)
-			}
-			cadence.served[pull.remote.ID] = now
-		}
+	cadence.mu.Lock()
+	defer cadence.mu.Unlock()
+	if len(cadence.served) == 0 {
+		return nil
 	}
-	var missing []string
+	rewound := session.group.RewoundMemberInfos()
+	servers := make([]entmoot.NodeInfo, 0, len(cadence.served))
 	for id, at := range cadence.served {
-		if now.Sub(at) >= checkpointPeerWait {
-			delete(cadence.served, id)
-			continue
+		if now.Sub(at) < checkpointPeerWait {
+			info, ok := session.group.MemberInfoByID(id)
+			if !ok {
+				if i := slices.IndexFunc(rewound, func(info entmoot.NodeInfo) bool { return info.MemberID != nil && *info.MemberID == id }); i >= 0 {
+					info, ok = rewound[i], true
+				}
+			}
+			if ok {
+				servers = append(servers, info)
+				continue
+			}
 		}
-		if full, ok := asked[id]; full || !ok && r.host.Network().Connectedness(id) == network.Connected {
-			continue
-		}
-		if binding, err := libp2ptransport.PeerBinding(r.host, id); err == nil && !session.group.IsMemberID(binding.MemberID) {
-			delete(cadence.served, id)
-			continue
-		}
-		missing = append(missing, id.String())
+		delete(cadence.served, id)
 	}
-	return missing
+	// One order from round to round: pullOffset is a place in it.
+	slices.SortFunc(servers, func(a, b entmoot.NodeInfo) int {
+		return bytes.Compare(a.EntmootPubKey, b.EntmootPubKey)
+	})
+	return servers
 }
 
 // membershipPeers lists dialable members to exchange membership with, never
 // this node: the founder first because it is the most likely to be reachable,
 // then members it is connected to, then the others in turn.
 func (r *groupRuntime) membershipPeers(session *groupSession) []peer.AddrInfo {
-	peers, _ := r.membershipPeersUpTo(session, maxMembershipSyncPeers)
+	peers, _ := r.membershipPeersUpTo(session, maxMembershipSyncPeers, nil)
 	return peers
 }
 
-// membershipPeersUpTo is membershipPeers with the fan-out given by limit. It
+// membershipPeersUpTo is membershipPeers with the fan-out given by limit, after
+// the members in first, which do not count towards it. It
 // also returns the peerTurn with which the next round goes on to the members
 // this one had no room for: an address outlives its member's visit, so a busy
 // group has more members with an address than places, most of them gone, and a
 // fixed order would never get past those.
-func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int) ([]peer.AddrInfo, int) {
+func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int, first []entmoot.NodeInfo) ([]peer.AddrInfo, int) {
+	if limit <= math.MaxInt-len(first) {
+		limit += len(first)
+	}
 	cached, _ := loadGroupPeers(r.dataDir, session.groupID)
 	addrsFor := func(id peer.ID) []multiaddr.Multiaddr {
 		if addrs := r.host.Peerstore().Addrs(id); len(addrs) > 0 {
@@ -1569,6 +1616,7 @@ func (r *groupRuntime) membershipPeersUpTo(session *groupSession, limit int) ([]
 		}
 		return len(infos)
 	}
+	take(first, len(first))
 	// The members a rewind dropped go first, and they are the reason this is
 	// not simply the current projection: they hold the records that restore
 	// what this node lost, and asking only the survivors can never get them
