@@ -36,9 +36,10 @@ func TestFillWindowTakesOnlyTheListSignedWithTheCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := f.group.SignedWindow(closing.ID); ok {
-		t.Fatal("the window is served before it was signed")
+	if _, ok := f.group.SignedWindow(closing.ID); !ok {
+		t.Fatal("the window was not signed with its checkpoint")
 	}
+	delete(f.group.windows, closing.ID) // as after signing with an older version
 	if _, err := f.group.SignWindow(stayer, closing.ID); !errors.Is(err, ErrNotAuthorised) {
 		t.Fatalf("a member signed the window: %v", err)
 	}
@@ -184,10 +185,10 @@ func TestTheAdminThatSignedACheckpointSignsItsWindow(t *testing.T) {
 	if ok, err := f.group.SignWindow(f.founder, closing.ID); ok || !errors.Is(err, ErrNotAuthorised) {
 		t.Fatalf("the founder signed the admin's window: %t, %v", ok, err)
 	}
-	if ok, err := sealing.SignWindow(admin, closing.ID); !ok || err != nil {
-		t.Fatalf("the admin could not sign its window: %t, %v", ok, err)
+	window, ok := sealing.SignedWindow(closing.ID)
+	if !ok {
+		t.Fatal("the admin did not sign its window")
 	}
-	window, _ := sealing.SignedWindow(closing.ID)
 	if err := f.group.FillWindow(closing.ID, window); err != nil {
 		t.Fatal(err)
 	}
@@ -195,5 +196,44 @@ func TestTheAdminThatSignedACheckpointSignsItsWindow(t *testing.T) {
 		if _, active, _ := f.group.MemberAt(f.memberID(alice), base.ID, atMS); active != want {
 			t.Fatalf("on the founder's node Alice is a member %d ms in: %t, want %t", atMS-start, active, want)
 		}
+	}
+}
+
+// A record can arrive between the moment a checkpoint is folded and the moment
+// it applies, dated before it. The list must hold what was folded in, or no
+// late node could ever use it.
+func TestARecordThatArrivesWhileSigningStaysOutOfTheWindow(t *testing.T) {
+	f := newFixture(t, Policy{JoinRule: JoinRuleOpen, CheckpointEvery: DefaultCheckpointEvery})
+	base := f.group.Canonical()
+	f.tick(10)
+	late := mustIdentity(t)
+	lateJoin, err := SignRecord(late, Record{GroupID: f.groupID, Kind: KindJoin, Actor: f.info(late), Subject: f.info(late), Timestamp: f.clockMS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.tick(10)
+	if _, err := f.group.SignRecord(mustIdentity(t), Record{Kind: KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	closing, signed, err := f.group.signCheckpoint(f.founder, 0, func([]Record, int64, int) bool {
+		if _, err := f.group.Apply(lateJoin); err != nil {
+			t.Fatal(err)
+		}
+		return true
+	})
+	if err != nil || !signed {
+		t.Fatalf("signCheckpoint: %t, %v", signed, err)
+	}
+	window, ok := f.group.SignedWindow(closing.ID)
+	if !ok || len(window.Records) != 1 {
+		t.Fatalf("the window is signed: %t, with %d records; want the one folded in", ok, len(window.Records))
+	}
+	other := mustAdoptedCopy(t, base, nil)
+	other.SetNow(f.group.now)
+	if _, err := other.ApplyCheckpoint(closing); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.FillWindow(closing.ID, window); err != nil {
+		t.Fatal(err)
 	}
 }

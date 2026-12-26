@@ -1116,6 +1116,7 @@ func TestCadenceCheckpointWaitsForANodeItLost(t *testing.T) {
 	}
 
 	// Gone for good, it holds up the next checkpoint for checkpointPeerWait.
+	founderSession.cancel()
 	if err := memberHost.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1126,12 +1127,19 @@ func TestCadenceCheckpointWaitsForANodeItLost(t *testing.T) {
 		}
 	}
 	now = time.Now()
-	founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait-time.Minute))
+	for _, left := range []time.Duration{time.Minute, 45 * time.Second} {
+		founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait-left))
+	}
 	if got := founderSession.group.Canonical().Sequence; got != 1 {
 		t.Fatalf("signed checkpoint %d before the wait was over", got)
 	}
+	var log bytes.Buffer
+	founderRuntime.logger = slog.New(slog.NewTextHandler(&log, nil))
 	founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait+time.Second))
 	if got := founderSession.group.Canonical().Sequence; got != 2 {
 		t.Fatalf("checkpoint %d after the wait, want 2", got)
+	}
+	if want := "without_peers=[" + memberHost.ID().String() + "]"; !strings.Contains(log.String(), want) {
+		t.Fatalf("the signed checkpoint does not name the lost node (%s): %s", want, log.String())
 	}
 }

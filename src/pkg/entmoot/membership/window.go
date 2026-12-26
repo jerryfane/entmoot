@@ -87,9 +87,10 @@ func (g *Group) SignedWindow(closing entmoot.RosterEntryID) (SignedWindow, bool)
 }
 
 // SignWindow signs the list for the window that closing ends, from the records
-// this node holds. Only the signer of that checkpoint may: it holds the records
-// it folded in, and has refused every other one for that window since. It
-// reports false when they are no longer all there.
+// this node holds. Signing a checkpoint signs its window too, so this is for
+// checkpoints signed by older versions. Only the signer of the checkpoint may:
+// it has the records it folded in. It reports false when what it holds does not
+// lead to the checkpoint.
 func (g *Group) SignWindow(identity *keystore.Identity, closing entmoot.RosterEntryID) (bool, error) {
 	g.mu.RLock()
 	base, next, ok := g.windowBoundsLocked(closing)
@@ -105,6 +106,10 @@ func (g *Group) SignWindow(identity *keystore.Identity, closing entmoot.RosterEn
 	if !complete {
 		return false, nil
 	}
+	return true, g.signWindow(identity, closing, effective)
+}
+
+func (g *Group) signWindow(identity *keystore.Identity, closing entmoot.RosterEntryID, effective []Record) error {
 	records := make([]Record, 0, len(effective))
 	for _, rec := range effective {
 		records = append(records, cloneRecord(rec))
@@ -112,9 +117,9 @@ func (g *Group) SignWindow(identity *keystore.Identity, closing entmoot.RosterEn
 	sortRecords(records)
 	payload, err := windowSigningBytes(g.groupID, closing, records)
 	if err != nil {
-		return false, err
+		return err
 	}
-	return true, g.keepWindow(closing, SignedWindow{Records: records, Signature: identity.Sign(payload)})
+	return g.keepWindow(closing, SignedWindow{Records: records, Signature: identity.Sign(payload)})
 }
 
 // FillWindow keeps a list and its records that a peer served for the window

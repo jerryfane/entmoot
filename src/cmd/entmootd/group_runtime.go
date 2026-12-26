@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"sync"
@@ -124,12 +125,10 @@ type groupSession struct {
 
 // windowState is what fillWindows and signWindows remember.
 type windowState struct {
-	// asked is when each window was last asked for, failed when a peer last
-	// gave no proper answer, and turn where the next pass starts among the
-	// peers. groupSession.catchup guards them.
+	// asked is when each window was last asked for, and failed when a peer
+	// last gave no proper answer. groupSession.catchup guards them.
 	asked  map[entmoot.RosterEntryID]time.Time
 	failed map[peer.ID]time.Time
-	turn   int
 	// lacking is the windows this node signed the checkpoint of and no longer
 	// has all records of. signing guards it.
 	signing sync.Mutex
@@ -177,9 +176,9 @@ type cadenceState struct {
 	// client serves no membership, so only nodes are in it.
 	served map[entmoot.MemberID]time.Time
 	// dueSince is when a round first found the checkpoint due and held it back,
-	// and logged whether the members it waits for have been named.
+	// and waitsFor the members that did not answer in the last round since.
 	dueSince time.Time
-	logged   bool
+	waitsFor []peer.ID
 }
 
 func (s *sealState) isArmed() bool {
@@ -813,9 +812,9 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 	if session.seal.isArmed() {
 		limit = math.MaxInt
 	}
-	recent := r.recentServers(session, time.Now())
-	if !r.checkpointDue(session) {
-		recent = nil
+	var recent []entmoot.NodeInfo
+	if r.checkpointDue(session) {
+		recent = r.recentServers(session, time.Now())
 	}
 	// Counted from the start: a slow round must not outlast the wait.
 	closedSince := time.Now().Add(-r.closedMemberWait)
@@ -1471,18 +1470,16 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 	}
 	cadence.mu.Unlock()
 	due := r.checkpointDue(session)
-	var missing []string
-	if due {
-		for _, info := range r.recentServers(session, now) {
-			if binding, err := libp2ptransport.BindingFromPublicKey(info.EntmootPubKey); err == nil && !full[binding.PeerID] {
-				missing = append(missing, binding.PeerID.String())
-			}
+	var missing []peer.ID
+	for _, info := range r.recentServers(session, now) {
+		if binding, err := libp2ptransport.BindingFromPublicKey(info.EntmootPubKey); err == nil && !full[binding.PeerID] {
+			missing = append(missing, binding.PeerID)
 		}
 	}
 	cadence.mu.Lock()
 	defer cadence.mu.Unlock()
 	if !due {
-		cadence.dueSince, cadence.logged = time.Time{}, false
+		cadence.dueSince, cadence.waitsFor = time.Time{}, nil
 		return
 	}
 	if len(missing) > 0 || now.Sub(cadence.opened) < checkpointSettle {
@@ -1492,17 +1489,22 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 			cadence.dueSince = now
 			return
 		}
-		if len(missing) > 0 && !cadence.logged {
-			cadence.logged = true
+		if len(missing) > 0 && len(cadence.waitsFor) == 0 {
 			r.logger.Warn("membership checkpoint waits for members that may hold joins and did not answer",
 				slog.String("group_id", session.groupID.String()),
 				slog.Any("missing_peers", missing))
+		}
+		if len(missing) > 0 {
+			cadence.waitsFor = missing
 		}
 		if now.Sub(cadence.dueSince) < checkpointPeerWait {
 			return
 		}
 	}
-	cadence.dueSince, cadence.logged = time.Time{}, false
+	// A node that never came back is forgotten just before the wait ends, but
+	// its joins are what this checkpoint leaves out.
+	without := slices.DeleteFunc(cadence.waitsFor, func(id peer.ID) bool { return full[id] })
+	cadence.dueSince, cadence.waitsFor = time.Time{}, nil
 	checkpoint, signed, err := session.group.SignCheckpoint(r.identity, false)
 	if err != nil {
 		r.logger.Warn("membership checkpoint",
@@ -1516,7 +1518,7 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []member
 			slog.Uint64("sequence", checkpoint.Sequence),
 			slog.Uint64("covered", checkpoint.Covered),
 			slog.Int("members", len(checkpoint.Members)),
-			slog.Any("without_peers", missing))
+			slog.Any("without_peers", without))
 	}
 }
 
@@ -1811,9 +1813,8 @@ func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, k
 		windows.asked = make(map[entmoot.RosterEntryID]time.Time)
 		windows.failed = make(map[peer.ID]time.Time)
 	}
-	// Other members each pass, so a list only few have is found.
-	turn := windows.turn % len(keepers)
-	keepers = append(append(make([]peer.AddrInfo, 0, len(keepers)), keepers[turn:]...), keepers[:turn]...)
+	// Other members each time, so a list only few have is found.
+	rand.Shuffle(len(keepers), func(i, j int) { keepers[i], keepers[j] = keepers[j], keepers[i] })
 	asked, filled := 0, 0
 	for _, closing := range session.group.ClosedWindows() {
 		if asked == maxWindowsPerPass || len(keepers) == 0 || ctx.Err() != nil {
@@ -1856,7 +1857,6 @@ func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, k
 		}
 	}
 	if asked > 0 {
-		windows.turn += maxWindowPeers
 		r.logger.Info("libp2p membership windows requested",
 			slog.String("group_id", session.groupID.String()),
 			slog.Int("windows", asked),
@@ -1864,8 +1864,8 @@ func (r *groupRuntime) fillWindows(ctx context.Context, session *groupSession, k
 	}
 }
 
-// signWindows signs the windows of the checkpoints this node signed, a few per
-// round: a group can have a hundred when this first runs.
+// signWindows signs the windows of the checkpoints this node signed before it
+// signed windows, a few per round: a group can have a hundred of them.
 func (r *groupRuntime) signWindows(session *groupSession) {
 	if !session.windows.signing.TryLock() {
 		return
@@ -1899,6 +1899,9 @@ func (r *groupRuntime) signWindows(session *groupSession) {
 				session.windows.lacking = make(map[entmoot.RosterEntryID]struct{})
 			}
 			session.windows.lacking[closing.ID] = struct{}{}
+			r.logger.Warn("libp2p membership window cannot be signed: records missing or added since",
+				slog.String("group_id", session.groupID.String()),
+				slog.Uint64("sequence", closing.Sequence))
 		}
 	}
 }

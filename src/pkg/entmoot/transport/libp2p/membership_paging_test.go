@@ -302,12 +302,6 @@ func TestFetchWindowPagesThroughALongWindow(t *testing.T) {
 	if _, err := client.ApplyCheckpoint(closing); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := FetchWindow(p.ctx, p.clientHost, p.remote, client, closing); ok || err != nil {
-		t.Fatalf("before it is signed: %t, %v", ok, err)
-	}
-	if ok, err := p.group.SignWindow(p.founder, closing.ID); !ok || err != nil {
-		t.Fatalf("SignWindow: %t, %v", ok, err)
-	}
 	if ok, err := FetchWindow(p.ctx, p.clientHost, p.remote, client, closing); !ok || err != nil {
 		t.Fatalf("FetchWindow: %t, %v", ok, err)
 	}
