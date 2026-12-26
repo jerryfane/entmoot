@@ -127,6 +127,9 @@ func TestOpenWithoutVerifiedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer group.Close()
+	if err := group.ClaimWriter(); err != nil {
+		t.Fatalf("a node could not start without the digests: %v", err)
+	}
 	if !group.IsMemberID(f.memberID(member)) {
 		t.Fatal("the member is missing")
 	}

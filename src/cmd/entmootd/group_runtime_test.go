@@ -469,8 +469,17 @@ func TestServingProtocolChecksRelayedConnections(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer member.Close()
-			if _, err := relayclient.Reserve(ctx, member, relay); err != nil {
-				t.Fatal(err)
+			// The relay service starts in the background, after its host.
+			for {
+				_, err := relayclient.Reserve(ctx, member, relay)
+				if err == nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal(err)
+				case <-time.After(10 * time.Millisecond):
+				}
 			}
 			node, err := profile.newNode(ctx, nodeIdentity, relay)
 			if err != nil {
@@ -511,8 +520,13 @@ func TestServingProtocolChecksRelayedConnections(t *testing.T) {
 			if err != nil || len(known) == 0 || slices.Contains(known, libp2ptransport.HistoryProtocol) {
 				t.Fatalf("want the first connection's protocol list, got %v (%v)", known, err)
 			}
-			if got := runtime.servingProtocol([]peer.AddrInfo{{ID: member.ID()}}, libp2ptransport.HistoryProtocol); len(got) != 1 {
-				t.Fatal("member skipped on the peerstore's protocol list although its identify advertised history")
+			// libp2p refreshes what a host advertises in the background, so the
+			// first answer can still be the one from before history was served;
+			// a push then corrects it.
+			for deadline := time.Now().Add(10 * time.Second); len(runtime.servingProtocol([]peer.AddrInfo{{ID: member.ID()}}, libp2ptransport.HistoryProtocol)) != 1; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("member skipped on the peerstore's protocol list although its identify advertised history")
+				}
 			}
 		})
 	}

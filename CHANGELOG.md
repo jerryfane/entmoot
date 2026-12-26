@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checkpoint and record again on each start; it now does so once per row, and
   again only if the row changed. The first start with this version still
   verifies everything.
+- Two entmootd processes that start at the same moment on a new data folder no
+  longer fail one of them with "database is locked".
 
 ## [1.5.116] - 2026-12-26
 

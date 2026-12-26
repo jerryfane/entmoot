@@ -15,17 +15,12 @@ import (
 	"sync"
 	"time"
 
+	"entmoot/internal/sqlitewal"
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/canonical"
 	"entmoot/pkg/entmoot/merkle"
 	"entmoot/pkg/entmoot/order"
-
-	// Register the pure-Go SQLite driver under the name "sqlite".
-	_ "modernc.org/sqlite"
 )
-
-// sqliteDriver is the database/sql driver name registered by modernc.org/sqlite.
-const sqliteDriver = "sqlite"
 
 const (
 	maxLiveTombstonesPerGroup = 1_000_000
@@ -1604,16 +1599,12 @@ func openSQLiteDB(dbPath string) (*sql.DB, error) {
 	q.Add("_pragma", "busy_timeout(5000)")
 	dsn := "file:" + dbPath + "?" + q.Encode()
 
-	db, err := sql.Open(sqliteDriver, dsn)
+	db, err := sqlitewal.Open(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite %q: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("store: ping sqlite %q: %w", dbPath, err)
-	}
 	if _, err := db.Exec(sqliteSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: apply schema: %w", err)

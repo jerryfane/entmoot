@@ -11,8 +11,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
-
+	"entmoot/internal/sqlitewal"
 	"entmoot/pkg/entmoot"
 )
 
@@ -60,7 +59,7 @@ func OpenInviteLedger(dataDir string) (*InviteLedger, error) {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "bootstrap-admission.db")+"?"+q.Encode())
+	db, err := sqlitewal.Open("file:" + filepath.Join(dataDir, "bootstrap-admission.db") + "?" + q.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("libp2p: open invite ledger: %w", err)
 	}

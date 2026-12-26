@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"entmoot/internal/sqlitewal"
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/canonical"
 
@@ -209,16 +210,12 @@ func openStoreDB(path string) (*sql.DB, error) {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(FULL)")
 	q.Add("_pragma", "busy_timeout(100)")
-	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
+	db, err := sqlitewal.Open("file:" + path + "?" + q.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("membership: open sqlite %q: %w", path, err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("membership: ping sqlite %q: %w", path, err)
-	}
 	if _, err := db.Exec(storeSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("membership: apply schema: %w", err)
