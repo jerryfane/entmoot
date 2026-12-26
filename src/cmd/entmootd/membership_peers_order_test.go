@@ -68,7 +68,7 @@ func TestMembershipSyncReachesEveryAddressableMemberInTurn(t *testing.T) {
 	}
 	asked := make(map[peer.ID]struct{})
 	for range 4 {
-		peers, turn := runtime.membershipPeersUpTo(session, maxMembershipSyncPeers)
+		peers, turn := runtime.membershipPeersUpTo(session, maxMembershipSyncPeers, nil)
 		session.peerTurn.Store(int64(turn))
 		if len(peers) != maxMembershipSyncPeers {
 			t.Fatalf("a round asks %d members, want %d", len(peers), maxMembershipSyncPeers)

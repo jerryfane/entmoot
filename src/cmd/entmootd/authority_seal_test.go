@@ -841,7 +841,7 @@ func TestHangingMembersCostOneTimeoutPerRound(t *testing.T) {
 	if !f.session.seal.isArmed() {
 		t.Fatal("the revoke is not waiting to be sealed")
 	}
-	peers, _ := f.runtime.membershipPeersUpTo(f.session, math.MaxInt)
+	peers, _ := f.runtime.membershipPeersUpTo(f.session, math.MaxInt, nil)
 	if got := len(peers); got != hanging {
 		t.Fatalf("the fixture has %d addressable members, want %d", got, hanging)
 	}
@@ -878,7 +878,7 @@ func TestHangingMembersCannotKeepAnHonestMemberOutOfTheSeal(t *testing.T) {
 	defer cancel()
 	const hanging = 2*maxMembershipSyncPeers + 4
 	f := newHangingFixture(t, ctx, 0xaa, hanging, true)
-	peers, _ := f.runtime.membershipPeersUpTo(f.session, math.MaxInt)
+	peers, _ := f.runtime.membershipPeersUpTo(f.session, math.MaxInt, nil)
 	if len(peers) != hanging+1 {
 		t.Fatalf("the fixture has %d addressable members, want %d", len(peers), hanging+1)
 	}
@@ -1089,17 +1089,24 @@ func TestCadenceCheckpointWaitsForANodeItLost(t *testing.T) {
 	lost := []memberPull{{remote: peer.AddrInfo{ID: memberHost.ID()}, err: errors.New("unreachable")}}
 	now := time.Now().Add(checkpointSettle)
 	for name, pulls := range map[string][]memberPull{"asked in vain": lost, "not asked": nil} {
-		if name == "not asked" && founderHost.Network().Connectedness(memberHost.ID()) == network.Connected {
-			continue // the member dialled back by itself
-		}
 		founderRuntime.signCheckpointIfDue(founderSession, pulls, now)
 		if got := founderSession.group.Canonical().Sequence; got != 0 {
 			t.Fatalf("%s: signed checkpoint %d without the lost node", name, got)
 		}
 	}
 
-	// It is back: its visitor is in the checkpoint.
+	// It is back. A connection alone does not say what it holds.
 	connectBothWays(t, ctx, founderHost, memberHost)
+	founderRuntime.signCheckpointIfDue(founderSession, nil, now)
+	if got := founderSession.group.Canonical().Sequence; got != 0 {
+		t.Fatalf("signed checkpoint %d with the node back but not asked", got)
+	}
+	// While the checkpoint is due a round asks it even when there is no room.
+	servers := founderRuntime.recentServers(founderSession, now)
+	if asked, _ := founderRuntime.membershipPeersUpTo(founderSession, 0, servers); len(asked) != 1 || asked[0].ID != memberHost.ID() {
+		t.Fatalf("a round for the due checkpoint asks %v, want the node that is back", asked)
+	}
+	// Pulled, its visitor is in the checkpoint.
 	founderSession.cadence.mu.Lock()
 	founderSession.cadence.opened = time.Time{}
 	founderSession.cadence.mu.Unlock()
