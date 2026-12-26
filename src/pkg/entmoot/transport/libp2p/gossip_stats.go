@@ -41,6 +41,9 @@ func (s GossipStats) IsZero() bool { return s == GossipStats{} }
 // for the drops, which take() reads together so a drop never splits across
 // intervals.
 type gossipStats struct {
+	// writerClosed is told of each peer whose stream and state are gone.
+	writerClosed func(peer.ID)
+
 	rpcsSent, messagesSent       atomic.Uint64
 	ihaveSent, iwantReceived     atomic.Uint64
 	grafts, prunes               atomic.Uint64
@@ -102,14 +105,18 @@ func (g *gossipStats) RecvRPC(rpc *pubsub.RPC) {
 }
 
 func (g *gossipStats) OnNewOutboundStream(peer.ID, protocol.ID) { g.writersOpened.Add(1) }
-func (g *gossipStats) OnClosedOutboundStream(peer.ID)           { g.writersClosed.Add(1) }
-func (g *gossipStats) Graft(peer.ID, string)                    { g.grafts.Add(1) }
-func (g *gossipStats) Prune(peer.ID, string)                    { g.prunes.Add(1) }
-func (g *gossipStats) DeliverMessage(*pubsub.Message)           { g.delivered.Add(1) }
-func (g *gossipStats) DuplicateMessage(*pubsub.Message)         { g.duplicates.Add(1) }
-func (g *gossipStats) RejectMessage(*pubsub.Message, string)    { g.rejected.Add(1) }
-func (g *gossipStats) Join(string)                              {}
-func (g *gossipStats) Leave(string)                             {}
-func (g *gossipStats) ValidateMessage(*pubsub.Message)          {}
-func (g *gossipStats) ThrottlePeer(peer.ID)                     {}
-func (g *gossipStats) UndeliverableMessage(*pubsub.Message)     {}
+func (g *gossipStats) OnClosedOutboundStream(p peer.ID) {
+	g.writersClosed.Add(1)
+	g.writerClosed(p)
+}
+
+func (g *gossipStats) Graft(peer.ID, string)                 { g.grafts.Add(1) }
+func (g *gossipStats) Prune(peer.ID, string)                 { g.prunes.Add(1) }
+func (g *gossipStats) DeliverMessage(*pubsub.Message)        { g.delivered.Add(1) }
+func (g *gossipStats) DuplicateMessage(*pubsub.Message)      { g.duplicates.Add(1) }
+func (g *gossipStats) RejectMessage(*pubsub.Message, string) { g.rejected.Add(1) }
+func (g *gossipStats) Join(string)                           {}
+func (g *gossipStats) Leave(string)                          {}
+func (g *gossipStats) ValidateMessage(*pubsub.Message)       {}
+func (g *gossipStats) ThrottlePeer(peer.ID)                  {}
+func (g *gossipStats) UndeliverableMessage(*pubsub.Message)  {}
