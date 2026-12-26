@@ -11,13 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"entmoot/internal/sqlitewal"
 	"entmoot/pkg/entmoot"
-
-	// Register the pure-Go SQLite driver under the name "sqlite".
-	_ "modernc.org/sqlite"
 )
-
-const sqliteDriver = "sqlite"
 
 const sqliteCursorSchema = `
 CREATE TABLE IF NOT EXISTS mailbox_cursors (
@@ -71,13 +67,9 @@ func OpenSQLiteCursorStore(dataDir string) (*SQLiteCursorStore, error) {
 	q.Add("_pragma", "busy_timeout(5000)")
 	dsn := "file:" + dbPath + "?" + q.Encode()
 
-	db, err := sql.Open(sqliteDriver, dsn)
+	db, err := sqlitewal.Open(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("mailbox: open sqlite %q: %w", dbPath, err)
-	}
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("mailbox: ping sqlite %q: %w", dbPath, err)
 	}
 	if _, err := db.Exec(sqliteCursorSchema); err != nil {
 		_ = db.Close()

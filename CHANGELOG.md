@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not follow the group any more. Nodes now send each other only what changed
   since the checkpoint before. Update every node of a large group: older ones
   still need the whole checkpoint.
+- Two entmootd processes that start at the same moment on a new data folder no
+  longer fail one of them with "database is locked".
 
 ## [1.5.116] - 2026-12-26
 

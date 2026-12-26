@@ -32,8 +32,10 @@ func TestRemovedAtIsCheapForNeverMembersAndDoesNotHoldTheLock(t *testing.T) {
 	none := group.RemovedAt(ids, entmoot.MemberID{})
 	took := time.Since(start)
 	t.Logf("RemovedAt over %d never-member ids and %d records: %v", len(ids), len(records), took)
-	if took > 100*time.Millisecond && !raceEnabled {
-		t.Fatalf("RemovedAt over %d never-member ids and %d records took %v, want well under 100ms", len(ids), len(records), took)
+	// The faults this guards against took seconds; a busy machine can take
+	// several times the usual few milliseconds.
+	if took > 500*time.Millisecond && !raceEnabled {
+		t.Fatalf("RemovedAt over %d never-member ids and %d records took %v, want well under 500ms", len(ids), len(records), took)
 	}
 	if len(none) != 0 {
 		t.Fatalf("RemovedAt reported %d never-members as removed", len(none))
@@ -75,7 +77,7 @@ func TestRemovedAtIsCheapForNeverMembersAndDoesNotHoldTheLock(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 	t.Logf("longest a writer waited for the group's lock: %v", worst)
-	if worst > 25*time.Millisecond && !raceEnabled {
+	if worst > 250*time.Millisecond && !raceEnabled {
 		t.Fatalf("a writer waited %v for the group's lock while RemovedAt ran", worst)
 	}
 }

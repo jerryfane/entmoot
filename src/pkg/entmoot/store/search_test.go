@@ -55,7 +55,7 @@ func TestNormalizeSearchQuery(t *testing.T) {
 }
 
 func TestSQLiteFTS5Available(t *testing.T) {
-	db, err := sql.Open(sqliteDriver, ":memory:")
+	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
