@@ -2,6 +2,7 @@ package membership
 
 import (
 	"bytes"
+	"reflect"
 
 	"entmoot/pkg/entmoot"
 )
@@ -35,7 +36,7 @@ func diffCheckpoint(previous, next Checkpoint) CheckpointDelta {
 			if order < 0 {
 				delta.Removed = append(delta.Removed, beforeID)
 			} else {
-				unchanged = sameMember(before[0], member)
+				unchanged = reflect.DeepEqual(before[0], member)
 			}
 			before = before[1:]
 		}
@@ -88,11 +89,6 @@ func memberIDOf(member entmoot.NodeInfo) entmoot.MemberID {
 	}
 	id, _ := entmoot.MemberIDFromPublicKey(member.EntmootPubKey)
 	return id
-}
-
-func sameMember(a, b entmoot.NodeInfo) bool {
-	return a.PilotNodeID == b.PilotNodeID && a.PeerID == b.PeerID && (a.MemberID == nil) == (b.MemberID == nil) &&
-		bytes.Equal(a.EntmootPubKey, b.EntmootPubKey)
 }
 
 // CheckpointDeltasSince returns the first limit of CheckpointsSince without the
