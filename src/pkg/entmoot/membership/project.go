@@ -44,6 +44,9 @@ func kindRank(kind Kind) int {
 // Records that cannot take effect — unauthorised, superseded, refused by the
 // join rule, already true — are ignored rather than rejected, because a peer is
 // entitled to send us records we cannot use.
+//
+// Stored windows are not checked against these rules again on every start:
+// change verifiedDomain with them.
 func Project(base Checkpoint, records []Record) (State, []Record) {
 	state, effective, _ := project(base, records)
 	return state, effective

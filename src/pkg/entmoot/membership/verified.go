@@ -23,9 +23,9 @@ type verifiedRows struct {
 }
 
 // verifiedDomain belongs to what a digest vouches for: the rules in
-// VerifyCheckpoint, VerifyRecord and verifyWindowLocked, and the fields the
-// types encode. Change it with any of them, so that every stored row is
-// verified once more.
+// VerifyCheckpoint, VerifyRecord and verifyWindowLocked, the projection rules
+// (Project) that a window is checked with, and the fields the types encode.
+// Change it with any of them, so that every stored row is verified once more.
 const verifiedDomain = "entmoot/membership-verified/v1\x00"
 
 func loadVerifiedRows(ctx context.Context, db *sql.DB) *verifiedRows {
