@@ -117,6 +117,8 @@ func TestReloadedPageKeepsASubscriptionThatOvertakesTheOldConnection(t *testing.
 		time.Sleep(time.Second)
 		return conn.Close()
 	}
+	// The hold must end because the state is cleared, not because it timed out.
+	nodeGroup.router.staleConns.clearTimeout = time.Minute
 	remote := peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()}
 
 	oldPage, _, err := NewHost(ctx, pageIdentity, libp2p.NoListenAddrs)
