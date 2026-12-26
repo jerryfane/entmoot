@@ -43,7 +43,8 @@ func (h *identifiedHost) noteClosed(id peer.ID, now time.Time) {
 
 // ClosedSince lists the peers whose connection this node itself closed after
 // since to replace it (see Redial), connected again or not. Such a peer was
-// reachable, so its absence does not mean that it is offline.
+// reachable, so its absence does not mean that it is offline. It remembers an
+// hour (closedNotesKept); since must not lie further back.
 func ClosedSince(h host.Host, since time.Time) []peer.ID {
 	tracked, ok := h.(*identifiedHost)
 	if !ok {
