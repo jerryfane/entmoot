@@ -227,7 +227,8 @@ type storedState struct {
 	checkpoints []Checkpoint
 	records     []Record
 	history     []Record
-	windows     map[entmoot.RosterEntryID]SignedWindow
+	windows     []storedWindow
+	verified    *verifiedRows
 	canonicalID entmoot.RosterEntryID
 	present     bool
 }
@@ -254,6 +255,8 @@ func loadStore(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (stored
 	copy(out.canonicalID[:], canonicalID)
 	out.present = true
 
+	out.verified = loadVerifiedRows(ctx, db)
+
 	checkpointRows, err := db.QueryContext(ctx,
 		`SELECT canonical_bytes FROM membership_checkpoints WHERE group_id = ? ORDER BY sequence;`, groupID[:])
 	if err != nil {
@@ -269,8 +272,13 @@ func loadStore(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (stored
 		if err := json.Unmarshal(raw, &cp); err != nil {
 			return out, fmt.Errorf("membership: decode checkpoint: %w", err)
 		}
-		if err := verifyStoredBytes(cp, raw); err != nil {
-			return out, fmt.Errorf("membership: checkpoint %s: %w", cp.ID, err)
+		if err := out.verified.check("checkpoint", raw, func() error {
+			if err := verifyStoredBytes(cp, raw); err != nil {
+				return err
+			}
+			return VerifyCheckpoint(cp)
+		}); err != nil {
+			return out, fmt.Errorf("membership: stored checkpoint %s: %w", cp.ID, err)
 		}
 		out.checkpoints = append(out.checkpoints, cp)
 	}
@@ -278,10 +286,10 @@ func loadStore(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (stored
 		return out, fmt.Errorf("membership: iterate checkpoints: %w", err)
 	}
 
-	if out.records, err = loadRecords(ctx, db, groupID, "membership_records"); err != nil {
+	if out.records, err = loadRecords(ctx, db, groupID, "membership_records", out.verified); err != nil {
 		return out, err
 	}
-	if out.history, err = loadRecords(ctx, db, groupID, "membership_history"); err != nil {
+	if out.history, err = loadRecords(ctx, db, groupID, "membership_history", out.verified); err != nil {
 		return out, err
 	}
 	if out.windows, err = loadWindows(ctx, db, groupID); err != nil {
@@ -292,7 +300,7 @@ func loadStore(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (stored
 
 // loadRecords reads one record table: the live records, or the history of
 // retired ones. table is one of those two constant names, never input.
-func loadRecords(ctx context.Context, db *sql.DB, groupID entmoot.GroupID, table string) ([]Record, error) {
+func loadRecords(ctx context.Context, db *sql.DB, groupID entmoot.GroupID, table string, verified *verifiedRows) ([]Record, error) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT canonical_bytes FROM `+table+` WHERE group_id = ? ORDER BY timestamp_ms;`, groupID[:])
 	if err != nil {
@@ -309,7 +317,12 @@ func loadRecords(ctx context.Context, db *sql.DB, groupID entmoot.GroupID, table
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			return nil, fmt.Errorf("membership: decode %s: %w", table, err)
 		}
-		if err := verifyStoredBytes(rec, raw); err != nil {
+		if err := verified.check("record", raw, func() error {
+			if err := verifyStoredBytes(rec, raw); err != nil {
+				return err
+			}
+			return VerifyRecord(rec)
+		}); err != nil {
 			return nil, fmt.Errorf("membership: %s %s: %w", table, rec.ID, err)
 		}
 		out = append(out, rec)

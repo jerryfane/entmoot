@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.117] - 2026-12-26
+
 ### Fixed
 
 - A group can grow past about 22,000 members. A membership checkpoint names
@@ -14,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not follow the group any more. Nodes now send each other only what changed
   since the checkpoint before. Update every node of a large group: older ones
   still need the whole checkpoint.
+- A node with a large group starts much faster. It verified every stored
+  checkpoint and record again on each start; it now does so once per row, and
+  again only if the row changed. The first start with this version still
+  verifies everything.
 - Two entmootd processes that start at the same moment on a new data folder no
   longer fail one of them with "database is locked".
 

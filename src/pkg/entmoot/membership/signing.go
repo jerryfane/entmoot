@@ -113,6 +113,9 @@ func SignCheckpoint(identity *keystore.Identity, signer entmoot.NodeInfo, cp Che
 // state: version, id, identity binding, the field rules for its kind, and the
 // actor's signature. Whether the actor had the authority its kind requires is
 // decided by projection against the group's state, not here.
+//
+// Stored rows that passed are not verified again: see verifiedDomain when
+// changing the rules.
 func VerifyRecord(rec Record) error {
 	if rec.Version != Version {
 		return fmt.Errorf("%w: unsupported record version %d", entmoot.ErrRosterReject, rec.Version)
@@ -338,6 +341,9 @@ func ValidatePolicy(policy Policy) error {
 // on the node's own state. Whether the signer held authority at the previous
 // checkpoint is decided when the checkpoint is applied, because only then is
 // the previous one known.
+//
+// Stored rows that passed are not verified again: see verifiedDomain when
+// changing the rules.
 func VerifyCheckpoint(cp Checkpoint) error {
 	if cp.Version != Version {
 		return fmt.Errorf("%w: unsupported checkpoint version %d", entmoot.ErrRosterReject, cp.Version)
