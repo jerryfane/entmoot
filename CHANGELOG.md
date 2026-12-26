@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A checkpoint no longer drops members who joined through a node that was cut
+  off from the one that signs it. The regular checkpoint now waits up to an
+  hour for a node it was in touch with and lost, and for two minutes after a
+  start.
+
 ## [1.5.115] - 2026-12-26
 
 ### Fixed

@@ -108,6 +108,7 @@ type groupSession struct {
 	unknownHeads atomic.Int64
 	peerRecords  *libp2ptransport.PeerRecordCache
 	seal         sealState
+	cadence      cadenceState
 	// pullOffset is where the next membership round starts in its list of
 	// members: the first member the previous round ran out of time before
 	// asking, so every member is asked within a few rounds however many hang.
@@ -148,6 +149,20 @@ type waitingSeal struct {
 	// seal forced on a view that never asked a member could leave out the
 	// records only that member holds.
 	pulled map[peer.ID]struct{}
+}
+
+// cadenceState is what signCheckpointIfDue knows of the members a checkpoint
+// waits for. Maintenance rounds can overlap, so it is locked.
+type cadenceState struct {
+	mu sync.Mutex
+	// opened is when this session started. Until checkpointSettle later the
+	// node cannot know which members serve membership.
+	opened time.Time
+	// served is when this node last pulled everything from a member. A browser
+	// client serves no membership, so only nodes are in it.
+	served map[peer.ID]time.Time
+	// dueSince is when a round first found the checkpoint due and held it back.
+	dueSince time.Time
 }
 
 func (s *sealState) isArmed() bool {
@@ -393,6 +408,7 @@ func (r *groupRuntime) AddLocalGroup(ctx context.Context, groupID entmoot.GroupI
 	session := &groupSession{
 		groupID: groupID, group: group, live: live, legacyHistory: legacyHistory, cancel: cancel,
 		peerRecords: libp2ptransport.NewPeerRecordCache(), reconciler: reconciler,
+		cadence: cadenceState{opened: time.Now()},
 	}
 	r.mu.Lock()
 	if r.closed {
@@ -738,6 +754,13 @@ const (
 	// admin keeping its own demotion unsealed while it signs backdated joins.
 	sealDeadline       = 2 * time.Minute
 	sealDeadlineRounds = 3
+	// checkpointPeerWait bounds how long a cadence checkpoint waits for a
+	// member that serves membership and that this node cannot pull from, both
+	// since it last could and since the checkpoint fell due.
+	checkpointPeerWait = time.Hour
+	// checkpointSettle is how long after its start a session signs no cadence
+	// checkpoint: the members it was connected to are still dialling back.
+	checkpointSettle = 2 * time.Minute
 )
 
 // syncMembership pulls membership from reachable members. There is no backoff,
@@ -772,7 +795,7 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 		// this round counts for nothing unless there is nobody else.
 		alone := r.onlyLocalMember(session)
 		r.sealAuthorityChanges(session, sealRound{reached: alone, synced: alone})
-		r.signCheckpointIfDue(session)
+		r.signCheckpointIfDue(session, nil, time.Now())
 		return
 	}
 	// Start where the previous round ran out of time, so members that hang
@@ -878,7 +901,7 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 	// Every round, not only when a pull brought something back: records this
 	// node signed itself count towards the cadence too, so a founder admitting
 	// members while nothing arrives from anybody else must still checkpoint.
-	r.signCheckpointIfDue(session)
+	r.signCheckpointIfDue(session, pulls, time.Now())
 }
 
 // awaitedMembers lists the members that this node was connected to until it
@@ -1287,7 +1310,7 @@ func (r *groupRuntime) onlyLocalMember(session *groupSession) bool {
 //     signed since stay out of what it vouches for;
 //   - one seal per minSealInterval, however many changes arrive.
 //
-// The cadence checkpoint is separate and unchanged.
+// The cadence checkpoint is separate (see signCheckpointIfDue).
 func (r *groupRuntime) sealAuthorityChanges(session *groupSession, round sealRound) {
 	seal := &session.seal
 	seal.mu.Lock()
@@ -1384,10 +1407,38 @@ func askedAll(pulled map[peer.ID]struct{}, addressable []peer.ID) bool {
 // signCheckpointIfDue folds pending records into a checkpoint once the group's
 // cadence is reached, if this node may sign one. Any admin may: a group whose
 // founder is offline still retires history.
-func (r *groupRuntime) signCheckpointIfDue(session *groupSession) {
+//
+// A checkpoint makes every record dated before it stale, so joins that another
+// node accepted while this one was cut off from it would be lost. It therefore
+// waits, for a bounded time, for the nodes this one has recently pulled from
+// and now cannot. pulls is what the round now ending brought.
+func (r *groupRuntime) signCheckpointIfDue(session *groupSession, pulls []memberPull, now time.Time) {
+	cadence := &session.cadence
+	cadence.mu.Lock()
+	defer cadence.mu.Unlock()
+	missing := r.missingServers(session, pulls, now)
 	if !session.group.CanAdminister(r.binding.MemberID) {
 		return
 	}
+	if pending := session.group.EffectivePendingCount(); pending == 0 || pending < session.group.Policy().CheckpointEvery {
+		cadence.dueSince = time.Time{}
+		return
+	}
+	if len(missing) > 0 || now.Sub(cadence.opened) < checkpointSettle {
+		if cadence.dueSince.IsZero() {
+			cadence.dueSince = now
+			r.logger.Info("membership checkpoint waits for members",
+				slog.String("group_id", session.groupID.String()),
+				slog.Any("missing_peers", missing))
+		}
+		if now.Sub(cadence.dueSince) < checkpointPeerWait {
+			return
+		}
+		r.logger.Warn("membership checkpoint no longer waits for members",
+			slog.String("group_id", session.groupID.String()),
+			slog.Any("missing_peers", missing))
+	}
+	cadence.dueSince = time.Time{}
 	checkpoint, signed, err := session.group.SignCheckpoint(r.identity, false)
 	if err != nil {
 		r.logger.Warn("membership checkpoint",
@@ -1402,6 +1453,42 @@ func (r *groupRuntime) signCheckpointIfDue(session *groupSession) {
 			slog.Uint64("covered", checkpoint.Covered),
 			slog.Int("members", len(checkpoint.Members)))
 	}
+}
+
+// missingServers notes the members this round pulled everything from, and lists
+// those a round did so with in the last checkpointPeerWait but this one could
+// not: it asked and got no complete answer, or it is not connected to them. A
+// connected member the round had no room for is not missing. The caller holds
+// session.cadence.mu.
+func (r *groupRuntime) missingServers(session *groupSession, pulls []memberPull, now time.Time) []string {
+	cadence := &session.cadence
+	asked := make(map[peer.ID]bool, len(pulls))
+	for _, pull := range pulls {
+		full := pull.err == nil && pull.complete && !pull.skipped
+		asked[pull.remote.ID] = full
+		if full {
+			if cadence.served == nil {
+				cadence.served = make(map[peer.ID]time.Time)
+			}
+			cadence.served[pull.remote.ID] = now
+		}
+	}
+	var missing []string
+	for id, at := range cadence.served {
+		if now.Sub(at) >= checkpointPeerWait {
+			delete(cadence.served, id)
+			continue
+		}
+		if full, ok := asked[id]; full || !ok && r.host.Network().Connectedness(id) == network.Connected {
+			continue
+		}
+		if binding, err := libp2ptransport.PeerBinding(r.host, id); err == nil && !session.group.IsMemberID(binding.MemberID) {
+			delete(cadence.served, id)
+			continue
+		}
+		missing = append(missing, id.String())
+	}
+	return missing
 }
 
 // membershipPeers lists dialable members to exchange membership with, never
