@@ -285,6 +285,14 @@ peers, and changelog stay aligned.
    entmootd group policy clear -group <GROUP_ID> --json
    ```
 
+   A policy given to `group create -policy` reaches every member the same way.
+   Versions up to 1.5.117 kept it on the founder's node: run `group policy set`
+   once for a group created with one of them.
+
+   Topic retention (`entmootd group topic-retention set`) is not part of the
+   policy. Each node has its own rules, so set them on every node that stores
+   the group, also on one added later.
+
 7. Verify every peer reports:
 
    ```sh

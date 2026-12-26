@@ -19,6 +19,8 @@ import (
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
 	"entmoot/pkg/entmoot/policy"
+	"entmoot/pkg/entmoot/signing"
+	"entmoot/pkg/entmoot/store"
 )
 
 const (
@@ -413,6 +415,9 @@ func createGroupLocalState(ctx context.Context, in groupCreateLocalStateInput) (
 		if err := policyStore.Put(ctx, in.GroupID, *in.Policy); err != nil {
 			return groupCreateState{}, rollback, err
 		}
+		if err := storeCreatePolicy(ctx, in, founder, group.Canonical().ID, now); err != nil {
+			return groupCreateState{}, rollback, err
+		}
 	} else if err := policyStore.Delete(ctx, in.GroupID); err != nil {
 		return groupCreateState{}, rollback, err
 	}
@@ -427,6 +432,38 @@ func createGroupLocalState(ctx context.Context, in groupCreateLocalStateInput) (
 		state.PolicySummary = policy.Summary(*in.Policy)
 	}
 	return state, rollback, nil
+}
+
+// storeCreatePolicy writes the policy a group is created with into the group's
+// history as the founder's first policy update. The policy store is this node's
+// own; members get a policy only from the history.
+func storeCreatePolicy(ctx context.Context, in groupCreateLocalStateInput, founder entmoot.NodeInfo, head entmoot.RosterEntryID, now int64) error {
+	body, err := json.Marshal(policy.NewUpdate(in.GroupID, in.Policy, now, uint64(now)))
+	if err != nil {
+		return err
+	}
+	signer, err := signing.NewLocalSigner(founder, in.Identity)
+	if err != nil {
+		return err
+	}
+	message, err := signing.SignMessage(ctx, signer, entmoot.Message{
+		Version:    2,
+		GroupID:    in.GroupID,
+		Author:     founder,
+		Timestamp:  now,
+		Topics:     []string{policy.UpdateTopic},
+		Content:    body,
+		RosterHead: &head,
+	})
+	if err != nil {
+		return err
+	}
+	messages, err := store.OpenSQLite(in.DataDir)
+	if err != nil {
+		return err
+	}
+	_, err = messages.Put(ctx, in.GroupID, message)
+	return errors.Join(err, messages.Close())
 }
 
 func maybeCreateGroupOpenInvite(ctx context.Context, gf *globalFlags, state groupCreateState, activation string) (*groupCreateOpenInviteOutput, error) {
