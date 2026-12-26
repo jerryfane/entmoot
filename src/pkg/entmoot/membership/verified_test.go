@@ -1,6 +1,7 @@
 package membership
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -43,11 +44,18 @@ func TestOpenVerifiesAChangedRowAgain(t *testing.T) {
 	if n := remembered(); n != 8 {
 		t.Fatalf("%d rows remembered, want 8", n)
 	}
+	stored, err := loadStore(context.Background(), f.group.db, f.groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(stored.verified.added); n != 0 {
+		t.Fatalf("%d checkpoints and records were verified again", n)
+	}
 	if err := reopen(); err != nil {
 		t.Fatal(err)
 	}
-	if n := remembered(); n != 8 || !f.group.IsMemberID(f.memberID(member)) || len(f.group.windows) != 2 {
-		t.Fatalf("second open: %d rows remembered, %d windows, member %t", n, len(f.group.windows), f.group.IsMemberID(f.memberID(member)))
+	if !f.group.IsMemberID(f.memberID(member)) || len(f.group.windows) != 2 {
+		t.Fatalf("second open: %d windows, member %t", len(f.group.windows), f.group.IsMemberID(f.memberID(member)))
 	}
 	for table, id := range map[string]string{"membership_checkpoints": "checkpoint_id", "membership_records": "record_id"} {
 		var key, raw []byte
@@ -77,5 +85,38 @@ func TestOpenVerifiesAChangedRowAgain(t *testing.T) {
 		if err := reopen(); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// A list belongs to one window only, and a digest no row has any more goes.
+	if _, err := f.group.db.Exec(`UPDATE membership_windows SET window = (SELECT window FROM membership_windows ORDER BY checkpoint_id LIMIT 1);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopen(); err != nil {
+		t.Fatal(err)
+	}
+	if n := remembered(); len(f.group.windows) != 1 || n != 7 {
+		t.Fatalf("with one list in both windows: %d windows, %d rows remembered; want 1 and 7", len(f.group.windows), n)
+	}
+}
+
+// The digests only save time: without them a group must still open.
+func TestOpenWithoutVerifiedRows(t *testing.T) {
+	f := newFixture(t, Policy{JoinRule: JoinRuleOpen, CheckpointEvery: DefaultCheckpointEvery})
+	member := mustIdentity(t)
+	f.join(member)
+	for _, statement := range []string{`DROP TABLE IF EXISTS membership_verified;`, `CREATE TABLE membership_verified (other TEXT);`} {
+		if _, err := f.group.db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.group.Close(); err != nil {
+		t.Fatal(err)
+	}
+	group, err := Open(f.root, f.groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer group.Close()
+	if !group.IsMemberID(f.memberID(member)) {
+		t.Fatal("the member is missing")
 	}
 }

@@ -72,9 +72,6 @@ CREATE TABLE IF NOT EXISTS membership_windows (
   group_id      BLOB NOT NULL,
   window        BLOB NOT NULL
 );
-CREATE TABLE IF NOT EXISTS membership_verified (
-  digest BLOB PRIMARY KEY
-) WITHOUT ROWID;
 `
 
 // writerLease is the single-writer guard: one process at a time may mutate a
@@ -261,9 +258,7 @@ func loadStore(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (stored
 	copy(out.canonicalID[:], canonicalID)
 	out.present = true
 
-	if out.verified, err = loadVerifiedRows(ctx, db); err != nil {
-		return out, err
-	}
+	out.verified = loadVerifiedRows(ctx, db)
 
 	checkpointRows, err := db.QueryContext(ctx,
 		`SELECT canonical_bytes FROM membership_checkpoints WHERE group_id = ? ORDER BY sequence;`, groupID[:])

@@ -138,6 +138,8 @@ func (g *Group) FillWindow(closing entmoot.RosterEntryID, window SignedWindow) e
 	return g.keepWindow(closing, window)
 }
 
+// Stored rows that passed are not verified again: see verifiedDomain when
+// changing the rules.
 func (g *Group) verifyWindowLocked(closing entmoot.RosterEntryID, window SignedWindow) error {
 	base, next, ok := g.windowBoundsLocked(closing)
 	if !ok {
