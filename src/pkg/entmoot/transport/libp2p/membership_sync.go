@@ -23,12 +23,15 @@ import (
 )
 
 const (
-	// maxMembershipResponse bounds one answer. A checkpoint carries the whole
-	// member set, so this is what limits group size over the wire: roughly
-	// 20k members at ~200 bytes each. It is a per-response limit, not a
-	// lifetime one — a caller that cannot fit a checkpoint cannot join, and
-	// says so, rather than silently syncing half a group.
+	// maxMembershipResponse is where an answer is cut into pages. A whole
+	// checkpoint cannot be cut, and one of about 22,000 members no longer fits:
+	// callers older than v1.5.117 stop following a group there. Newer ones ask
+	// for deltas (see membership.CheckpointDelta).
 	maxMembershipResponse = 4 << 20
+	// maxMembershipDeltaResponse bounds an answer to a caller that asks for
+	// deltas when what is left cannot be cut: a window in which very many
+	// members moved, or a first checkpoint that already has very many.
+	maxMembershipDeltaResponse = 16 << 20
 	// maxMembershipRecords bounds the records in one answer. Records are a
 	// set, so a truncated answer is still progress: the caller applies what it
 	// got and asks again.
@@ -77,6 +80,9 @@ type MembershipSyncRequest struct {
 	// so other requests do not carry the field: nodes before v1.5.116 refuse a
 	// request with a field they do not know.
 	Window *entmoot.RosterEntryID `json:"window,omitempty"`
+	// Deltas asks for checkpoints as deltas. Nodes before v1.5.117 refuse it;
+	// RequestMembership then asks them again without.
+	Deltas bool `json:"deltas,omitempty"`
 }
 
 // MembershipSyncResponse answers with verifiable objects only: every
@@ -88,8 +94,10 @@ type MembershipSyncResponse struct {
 	GroupID   entmoot.GroupID `json:"group_id"`
 	// Checkpoints run oldest to newest and end at the server's canonical one.
 	Checkpoints []membership.Checkpoint `json:"checkpoints,omitempty"`
-	Records     []membership.Record     `json:"records,omitempty"`
-	Canonical   entmoot.RosterEntryID   `json:"canonical"`
+	// Deltas follow Checkpoints. Set only when asked for.
+	Deltas    []membership.CheckpointDelta `json:"deltas,omitempty"`
+	Records   []membership.Record          `json:"records,omitempty"`
+	Canonical entmoot.RosterEntryID        `json:"canonical"`
 	// CanonicalSequence lets a caller see how far behind it is without
 	// decoding the checkpoint body.
 	CanonicalSequence uint64 `json:"canonical_sequence"`
@@ -169,7 +177,12 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 	// Otherwise send the ones from its sequence forward, OLDEST FIRST: each
 	// one is checked against its predecessor, so a caller far behind has to
 	// walk them in order rather than being handed the newest few.
-	if request.HaveCheckpoint != canonical.ID {
+	if request.HaveCheckpoint != canonical.ID && request.Deltas {
+		var more bool
+		response.Checkpoints, response.Deltas, more = group.CheckpointDeltasSince(
+			request.HaveSequence, request.HaveCheckpoint, maxMembershipCheckpoints)
+		response.Complete = !more
+	} else if request.HaveCheckpoint != canonical.ID {
 		checkpoints := group.CheckpointsSince(request.HaveSequence)
 		// Sequence 0 also means "nothing yet", so a caller holding only the first
 		// checkpoint would be sent it again.
@@ -266,10 +279,12 @@ func (s *SyncServer) removalRecordFor(stream network.Stream, groupID entmoot.Gro
 // callers that only remember the last answer's.
 func shrinkMembership(request MembershipSyncRequest, response *MembershipSyncResponse) bool {
 	switch {
-	case len(response.Checkpoints) > 0 && len(response.Records) > 0:
+	case len(response.Checkpoints)+len(response.Deltas) > 0 && len(response.Records) > 0:
 		response.Records = nil
 		response.NextTimestamp = request.AfterTimestamp
 		response.NextID = request.AfterID
+	case len(response.Deltas) > 0 && len(response.Checkpoints)+len(response.Deltas) > 1:
+		response.Deltas = response.Deltas[:len(response.Deltas)/2]
 	case len(response.Checkpoints) > 1:
 		response.Checkpoints = response.Checkpoints[:len(response.Checkpoints)/2]
 	case len(response.Records) > 1:
@@ -294,6 +309,9 @@ func (s *SyncServer) writeMembershipPage(stream network.Stream, request Membersh
 	for errors.Is(err, errAnswerTooLarge) && shrinkMembership(request, &response) {
 		err = encodeJSONLimit(stream, response, limit)
 	}
+	if errors.Is(err, errAnswerTooLarge) && request.Deltas {
+		err = encodeJSONLimit(stream, response, maxMembershipDeltaResponse)
+	}
 	if errors.Is(err, errAnswerTooLarge) {
 		// The only honest fallback is the error code itself: the bodies did
 		// not fit, and a caller that hears nothing cannot tell this from a
@@ -316,8 +334,18 @@ func (s *SyncServer) writeMembership(stream network.Stream, response MembershipS
 // RequestMembership performs one membership exchange with a peer.
 func RequestMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, request MembershipSyncRequest) (MembershipSyncResponse, error) {
 	var response MembershipSyncResponse
-	if err := requestResponse(ctx, h, remote, MembershipProtocol, request, maxSyncRequestBytes, &response, maxMembershipResponse); err != nil {
+	limit := maxMembershipResponse
+	if request.Deltas {
+		limit = maxMembershipDeltaResponse
+	}
+	if err := requestResponse(ctx, h, remote, MembershipProtocol, request, maxSyncRequestBytes, &response, limit); err != nil {
 		return MembershipSyncResponse{}, err
+	}
+	// A node that does not know the field could not read the request at all, so
+	// its answer names none.
+	if request.Deltas && response.Error == SyncMalformed && response.RequestID == "" {
+		request.Deltas = false
+		return RequestMembership(ctx, h, remote, request)
 	}
 	if response.Version != 1 || response.RequestID != request.RequestID || response.GroupID != request.GroupID {
 		return MembershipSyncResponse{}, errors.New("libp2p: membership response does not answer the request")
@@ -404,6 +432,7 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			AfterTimestamp: cursorTimestamp,
 			AfterID:        cursorID,
 			Limit:          maxMembershipRecords,
+			Deltas:         true,
 		}
 		response, requestErr := RequestMembership(ctx, h, remote, request)
 		if requestErr != nil {
@@ -430,21 +459,20 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		}
 		unplaced.canonical = response.Canonical
 		progressed := false
-		for _, checkpoint := range response.Checkpoints {
-			applied, applyErr := group.ApplyCheckpoint(checkpoint)
-			if applyErr != nil {
-				if unplaced.skip(applyErr) {
-					continue
-				}
-				if firstErr == nil {
-					firstErr = applyErr
-				}
-				continue
-			}
+		took := func(applied bool, applyErr error) {
 			if applied {
 				checkpoints++
 				progressed = true
 			}
+			if applyErr != nil && !unplaced.skip(applyErr) && firstErr == nil {
+				firstErr = applyErr
+			}
+		}
+		for _, checkpoint := range response.Checkpoints {
+			took(group.ApplyCheckpoint(checkpoint))
+		}
+		for _, delta := range response.Deltas {
+			took(group.ApplyCheckpointDelta(delta))
 		}
 		for _, record := range response.Records {
 			applied, applyErr := group.Apply(record)
@@ -674,6 +702,7 @@ func JoinGroup(ctx context.Context, h host.Host, remote peer.AddrInfo, root stri
 		GroupID:    capability.GroupID,
 		Capability: &capability,
 		Limit:      maxMembershipRecords,
+		Deltas:     true,
 	}
 	if err := h.Connect(ctx, remote); err != nil {
 		return nil, &joinConnectError{remote: remote.ID, err: err}
@@ -723,6 +752,11 @@ func completeJoin(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 			if unplaced.skip(err) {
 				continue
 			}
+			return err
+		}
+	}
+	for _, delta := range response.Deltas {
+		if _, err := group.ApplyCheckpointDelta(delta); err != nil && !unplaced.skip(err) {
 			return err
 		}
 	}

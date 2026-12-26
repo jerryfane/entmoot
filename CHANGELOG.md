@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A group can grow past about 22,000 members. A membership checkpoint names
+  every member and no longer fit into one answer at that size, so nodes could
+  not follow the group any more. Nodes now send each other only what changed
+  since the checkpoint before. Update every node of a large group: older ones
+  still need the whole checkpoint.
+
 ## [1.5.116] - 2026-12-26
 
 ### Fixed
