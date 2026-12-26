@@ -183,6 +183,85 @@ func TestFounderSealKeepsAnHonestJoinOnlyAMemberHeld(t *testing.T) {
 	}
 }
 
+// A request of any kind can close a member's used-up connection, and a member
+// behind NAT cannot be dialled again. Until it has dialled back, a round that
+// pulled everything from the others must not seal over what it alone holds.
+func TestSealWaitsForAMemberWhoseConnectionThisNodeClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	gid := daemonTestGroupID(0xa9)
+	founder, _ := mustDaemonIdentity(t)
+	other, otherInfo := mustDaemonIdentity(t)
+	member, memberInfo := mustDaemonIdentity(t)
+	honest, honestInfo := mustDaemonIdentity(t)
+	_, holderInfo := mustDaemonIdentity(t)
+	roots := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	mustCreateGroup(t, roots[0], gid, founder, membership.DefaultPolicy())
+
+	founderGroup := mustOpenGroup(t, roots[0], gid)
+	joins := []membership.Record{
+		mustJoinWithInvite(t, founderGroup, other, mustDaemonInvite(t, founderGroup, founder, otherInfo, 1)),
+		mustJoinWithInvite(t, founderGroup, member, mustDaemonInvite(t, founderGroup, founder, memberInfo, 1)),
+	}
+	honestInvite := mustDaemonInvite(t, founderGroup, founder, honestInfo, 1)
+	revokedInvite := mustDaemonInvite(t, founderGroup, founder, holderInfo, 1)
+	base := founderGroup.Canonical()
+	mustCloseGroup(t, founderGroup)
+	for _, root := range roots[1:] {
+		group, err := membership.Adopt(root, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, join := range joins {
+			if _, err := group.Apply(join); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustCloseGroup(t, group)
+	}
+	time.Sleep(5 * time.Millisecond)
+	honestJoin := mustSignedJoinAt(t, gid, honest, honestInvite, time.Now().UnixMilli())
+	time.Sleep(5 * time.Millisecond)
+	mustRevokeOffline(t, roots[0], gid, founder, revokedInvite)
+
+	founderRuntime, founderSession, founderHost := startTestRuntime(t, ctx, roots[0], founder, gid)
+	defer founderHost.Close()
+	defer founderRuntime.Close()
+	otherRuntime, _, otherHost := startTestRuntime(t, ctx, roots[1], other, gid)
+	defer otherHost.Close()
+	defer otherRuntime.Close()
+	memberRuntime, memberSession, memberHost := startTestRuntime(t, ctx, roots[2], member, gid)
+	defer memberHost.Close()
+	defer memberRuntime.Close()
+	connectBothWays(t, ctx, founderHost, otherHost)
+	connectBothWays(t, ctx, founderHost, memberHost)
+
+	founderHost.Peerstore().ClearAddrs(memberHost.ID())
+	if err := libp2ptransport.Redial(ctx, founderHost, peer.AddrInfo{ID: memberHost.ID()}); err == nil {
+		t.Fatal("the fixture let the founder dial the member again")
+	}
+	if _, err := memberSession.group.Apply(honestJoin); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		founderRuntime.syncMembership(ctx, founderSession)
+	}
+	if founderSession.group.Canonical().ID != base.ID {
+		t.Fatal("the founder sealed while a member it had disconnected was still to come back")
+	}
+
+	if err := memberHost.Connect(ctx, peer.AddrInfo{ID: founderHost.ID(), Addrs: founderHost.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	founderRuntime.syncMembership(ctx, founderSession)
+	if founderSession.group.Canonical().ID == base.ID {
+		t.Fatal("the founder did not seal once the member was back")
+	}
+	if !founderSession.group.IsMemberID(*honestInfo.MemberID) {
+		t.Fatal("the seal left out the join only that member held")
+	}
+}
+
 // One signer seals, so no change is ever sealed twice into sibling
 // checkpoints over different records. An admin that signs a revoke - here
 // offline, where it could have sealed it itself - leaves sealing to the
