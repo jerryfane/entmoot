@@ -19,7 +19,7 @@ import (
 )
 
 func TestGossipStatsCountsDropsAndControlIDs(t *testing.T) {
-	g := gossipStats{writerClosed: func(peer.ID) {}}
+	var g gossipStats
 	publish := func(n int) []*pubsubpb.Message { return make([]*pubsubpb.Message, n) }
 	ids := func(n int) []string { return make([]string, n) }
 	g.SendRPC(&pubsub.RPC{RPC: pubsubpb.RPC{Publish: publish(2), Control: &pubsubpb.ControlMessage{

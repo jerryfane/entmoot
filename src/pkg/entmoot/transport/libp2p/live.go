@@ -144,7 +144,7 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 	params.Dout = 1
 	params.HeartbeatInterval = time.Second
 	stale := closeStaleWebRTCConns(h)
-	stats := &gossipStats{writerClosed: stale.cleared}
+	stats := &gossipStats{}
 	ps, err := pubsub.NewGossipSub(routerCtx, pubsubHost{Host: h, stale: stale},
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictSign),
 		pubsub.WithMessageIdFn(envelopeMessageID),
@@ -154,7 +154,7 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 		pubsub.WithPeerOutboundQueueSize(128),
 		pubsub.WithSubscriptionFilter(filter),
 		pubsub.WithPeerFilter(filter.peerAllowed),
-		pubsub.WithRawTracer(stats),
+		pubsub.WithRawTracer(clearedTracer{gossipStats: stats, stale: stale}),
 	)
 	if err != nil {
 		h.Network().StopNotify(stale.notifiee)
