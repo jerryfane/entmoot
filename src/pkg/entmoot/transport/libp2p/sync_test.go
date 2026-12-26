@@ -28,6 +28,7 @@ import (
 // real pair of hosts, which is the only way the wire format and the group's
 // admission rules are exercised together.
 type membershipSyncPair struct {
+	server     *SyncServer
 	ctx        context.Context
 	founder    *keystore.Identity
 	member     *keystore.Identity
@@ -74,7 +75,8 @@ func newMembershipSyncPair(t *testing.T, joiners ...*keystore.Identity) *members
 		t.Fatal(err)
 	}
 	return &membershipSyncPair{
-		ctx: ctx, founder: founder, member: member,
+		server: server,
+		ctx:    ctx, founder: founder, member: member,
 		serverHost: serverHost, clientHost: clientHost,
 		remote:         peer.AddrInfo{ID: serverHost.ID(), Addrs: serverHost.Addrs()},
 		groupID:        groupID,

@@ -786,10 +786,18 @@ func (g *Group) HasCheckpoint(id entmoot.RosterEntryID) bool {
 func (g *Group) CheckpointsSince(sequence uint64) []Checkpoint {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	out := g.checkpointsSinceLocked(sequence)
+	for i := range out {
+		out[i] = cloneCheckpoint(out[i])
+	}
+	return out
+}
+
+func (g *Group) checkpointsSinceLocked(sequence uint64) []Checkpoint {
 	out := make([]Checkpoint, 0, len(g.checkpoints))
 	for _, cp := range g.checkpoints {
 		if cp.Sequence > sequence || sequence == 0 && cp.Sequence == 0 {
-			out = append(out, cloneCheckpoint(cp))
+			out = append(out, cp)
 		}
 	}
 	chain := make(map[entmoot.RosterEntryID]struct{}, len(g.checkpoints))
