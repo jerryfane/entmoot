@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"entmoot/pkg/entmoot/keystore"
+	"entmoot/pkg/entmoot/membership"
 	"github.com/libp2p/go-libp2p/core/network"
 )
 
@@ -74,6 +75,25 @@ func TestMembershipRequestFallsBackForOlderNodes(t *testing.T) {
 	}
 	if client.Canonical().ID != want.ID {
 		t.Fatal("did not follow an older node")
+	}
+}
+
+// Every checkpoint in an answer costs the caller a verification of the whole
+// group, however small its delta is.
+func TestPullRefusesMoreCheckpointsThanItAskedFor(t *testing.T) {
+	p := newMembershipSyncPair(t)
+	client := p.adoptClient(t)
+	p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+		defer stream.Close()
+		var request MembershipSyncRequest
+		if err := decodeJSONLimit(stream, maxSyncRequestBytes, &request); err != nil {
+			return
+		}
+		p.server.writeMembership(stream, MembershipSyncResponse{Version: 1, RequestID: request.RequestID, GroupID: request.GroupID,
+			Deltas: make([]membership.CheckpointDelta, maxMembershipCheckpoints+1)})
+	})
+	if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Fatalf("pull: %v", err)
 	}
 }
 

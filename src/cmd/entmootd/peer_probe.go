@@ -224,6 +224,7 @@ func (r *groupRuntime) probeOne(ctx context.Context, session *groupSession, targ
 		GroupID:        session.groupID,
 		HaveSequence:   canonical.Sequence,
 		HaveCheckpoint: canonical.ID,
+		Deltas:         true,
 	}
 	started := time.Now()
 	// The response body is discarded on purpose: a probe reports reachability

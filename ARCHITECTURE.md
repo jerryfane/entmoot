@@ -170,8 +170,11 @@ arrived in, so there is no fork to detect, adopt or repair.
 
 Membership answers carry no snapshot: they are computed from live state, partial
 progress is durable, and a truncated answer means ask again. One answer is
-bounded at 4 MiB — a checkpoint carries the whole member set, so that is what
-bounds a group at roughly 20,000 members — and at 512 records.
+cut at 4 MiB, 512 records and four checkpoints. A checkpoint carries the whole
+member set, so it travels as a delta to the one before it, which the receiver
+rebuilds and then verifies whole; an answer that cannot be cut further may reach
+16 MiB. Nodes before v1.5.117 are sent whole checkpoints, and cannot follow a
+group above roughly 20,000 members.
 
 A checkpoint replaces the records it covers: any admin may sign one, records
 older than it are refused as stale, and a new member downloads one instead of
