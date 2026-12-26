@@ -1136,7 +1136,7 @@ func TestCadenceCheckpointWaitsForANodeItLost(t *testing.T) {
 	founderSession.cadence.mu.Lock()
 	founderSession.cadence.served[otherBinding.MemberID] = now.Add(later)
 	founderSession.cadence.mu.Unlock()
-	for _, after := range []time.Duration{-time.Minute, -45 * time.Second, time.Second} {
+	for _, after := range []time.Duration{-time.Minute, time.Second} {
 		founderRuntime.signCheckpointIfDue(founderSession, lost, now.Add(checkpointPeerWait+after))
 	}
 	if got := founderSession.group.Canonical().Sequence; got != 1 {

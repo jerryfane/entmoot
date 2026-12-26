@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
 	"entmoot/pkg/entmoot"
+	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
 	entpolicy "entmoot/pkg/entmoot/policy"
 	"entmoot/pkg/entmoot/store"
@@ -70,6 +72,44 @@ func (s *policyMessageStore) Put(ctx context.Context, groupID entmoot.GroupID, m
 		return inserted, fmt.Errorf("apply stored founder policy: %w", err)
 	}
 	return inserted, nil
+}
+
+// storeCreatePolicy sets the policy a group is created with. It is the founder's
+// first policy update in the group's history, because members get a policy only
+// from there. Nil is no policy.
+func storeCreatePolicy(ctx context.Context, messages *policyMessageStore, founder *keystore.Identity, p *entpolicy.Policy, nowMS int64) error {
+	groupID := messages.group.GroupID()
+	if p == nil {
+		return messages.policies.Delete(ctx, groupID)
+	}
+	body, err := json.Marshal(entpolicy.NewUpdate(groupID, p, nowMS, uint64(nowMS)))
+	if err != nil {
+		return err
+	}
+	message, err := buildESPSignedMessage(ctx, founder, groupID, messages.group.Canonical().ID, []string{entpolicy.UpdateTopic}, body, time.UnixMilli(nowMS))
+	if err != nil {
+		return err
+	}
+	_, err = messages.Put(ctx, groupID, message)
+	return err
+}
+
+// policyUndo returns what puts a group's policy back to what it is now. It
+// includes the sequence: with that left behind, creating the group again would
+// refuse the same policy as already seen.
+func policyUndo(ctx context.Context, policies *entpolicy.FileStore, groupID entmoot.GroupID) (func() error, error) {
+	before, err := policies.SnapshotUpdate(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		current, _, err := policies.Sequence(context.Background(), groupID)
+		if err != nil {
+			return err
+		}
+		_, err = policies.RestoreUpdateSnapshot(context.Background(), groupID, before, current)
+		return err
+	}, nil
 }
 
 // Replay before live traffic or pruning starts. This also upgrades nodes that
