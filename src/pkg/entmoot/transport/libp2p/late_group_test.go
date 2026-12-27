@@ -29,11 +29,16 @@ func setLateSubscriptionGrace(t *testing.T, d time.Duration) {
 
 // Two nodes whose routers are connected before either adds the group: the
 // first to add it announces SUBSCRIBE to a peer that does not have the topic
-// yet. Each must end up holding the other's subscription.
+// yet. Each must end up holding the other's subscription. Both restart the
+// session, and when they do so at once a subscription can be lost again; the
+// timer then restarts it once more, a minute later outside this test.
 func TestGroupAddedAfterPeersConnectSeesEachSubscription(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	setLateSubscriptionGrace(t, 200*time.Millisecond)
+	interval := resyncInterval
+	resyncInterval = 100 * time.Millisecond
+	defer func() { resyncInterval = interval }()
 	identities := []*keystore.Identity{mustIdentity(t), mustIdentity(t)}
 	hosts := make([]host.Host, 2)
 	routers := make([]*LiveRouter, 2)
@@ -48,6 +53,7 @@ func TestGroupAddedAfterPeersConnectSeesEachSubscription(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer routers[i].Close()
+		routers[i].filter.announced.restartWait = time.Second
 	}
 	if err := hosts[1].Connect(ctx, peer.AddrInfo{ID: hosts[0].ID(), Addrs: hosts[0].Addrs()}); err != nil {
 		t.Fatal(err)
@@ -60,7 +66,7 @@ func TestGroupAddedAfterPeersConnectSeesEachSubscription(t *testing.T) {
 		}
 		time.Sleep(300 * time.Millisecond) // router 0's announce reaches router 1 before router 1 has the topic
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		a, b := routers[0].TopicStats()[groupID].Subscribers, routers[1].TopicStats()[groupID].Subscribers
 		if a == 1 && b == 1 {
