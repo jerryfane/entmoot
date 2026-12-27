@@ -124,6 +124,23 @@ func identifiedWith(h host.Host, id peer.ID, proto protocol.ID) bool {
 	})
 }
 
+// unidentified reports whether id is connected and no live connection to it
+// has an Identify answer. Hosts not built by NewHost or NewConfiguredHost
+// report false.
+func unidentified(h host.Host, id peer.ID) bool {
+	tracked, ok := h.(*identifiedHost)
+	conns := h.Network().ConnsToPeer(id)
+	if !ok || len(conns) == 0 {
+		return false
+	}
+	tracked.mu.Lock()
+	defer tracked.mu.Unlock()
+	return !slices.ContainsFunc(conns, func(conn network.Conn) bool {
+		_, identified := tracked.advertised[conn]
+		return identified
+	})
+}
+
 // IdentifiedWithout reports whether Identify succeeded on every live
 // connection to id, relay circuits included, and none of those Identify
 // answers advertised proto. A disconnected peer, or one with a connection

@@ -11,6 +11,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
 
 	"entmoot/pkg/entmoot/membership"
 )
@@ -25,7 +26,9 @@ import (
 //     peer dies, it clears what the peer announced on the live one (upstream
 //     issue 734);
 //   - Identify failed: libp2p tries it once per connection, and pubsub opens
-//     its stream to a peer only after it, so neither side gets messages.
+//     its stream to a peer only after it, so neither side gets messages. When
+//     it failed on both sides nothing is announced at all, and the side that
+//     dialled restarts the session.
 //
 // A browser resubscribes by itself; between nodes nothing else repairs it. So
 // the router notes what each peer announced and, on a timer, restarts its
@@ -53,9 +56,9 @@ const (
 var resyncInterval = 10 * time.Second
 
 // identifyGrace is the age from which a connection without an Identify answer
-// will not get one: libp2p gives up after 5 s. A variable so tests can shorten
-// it.
-var identifyGrace = 10 * time.Second
+// will not get one: libp2p allows one timeout to open the stream and another
+// to read the answer. A variable so tests can shorten it.
+var identifyGrace = 2 * identify.DefaultTimeout
 
 // lateSubscriptionGrace is how long after adding a group the router waits for
 // its members' subscriptions before restarting the session with those it does
@@ -65,21 +68,28 @@ var lateSubscriptionGrace = 2 * time.Second
 
 // announcedSubs holds the topics each peer announced and did not take back.
 type announcedSubs struct {
-	mu sync.Mutex
-	// byPeer maps a topic to whether the subscription was missing at the last
-	// look. One look is not enough: a peer that is just reconnecting has not
-	// announced itself again yet.
-	byPeer    map[peer.ID]map[string]bool
+	mu        sync.Mutex
+	byPeer    map[peer.ID]map[string]announcedSub
 	restarted map[peer.ID]time.Time
 }
 
+type announcedSub struct {
+	// missing is whether the subscription was missing at the last look. One
+	// look is not enough: a peer that is just reconnecting has not announced
+	// itself again yet.
+	missing bool
+	// guessed is whether the peer may have announced it before this node had
+	// the group, rather than was seen to. A browser on a feed never does.
+	guessed bool
+}
+
 func newAnnouncedSubs() *announcedSubs {
-	return &announcedSubs{byPeer: make(map[peer.ID]map[string]bool), restarted: make(map[peer.ID]time.Time)}
+	return &announcedSubs{byPeer: make(map[peer.ID]map[string]announcedSub), restarted: make(map[peer.ID]time.Time)}
 }
 
 // note records an announced subscription; one the filter refused is missing
 // from the start.
-func (s *announcedSubs) note(p peer.ID, topic string, refused bool) {
+func (s *announcedSubs) note(p peer.ID, topic string, sub announcedSub) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	topics, ok := s.byPeer[p]
@@ -87,11 +97,13 @@ func (s *announcedSubs) note(p peer.ID, topic string, refused bool) {
 		if len(s.byPeer) >= maxAnnouncingPeers {
 			return
 		}
-		topics = make(map[string]bool)
+		topics = make(map[string]announcedSub)
 		s.byPeer[p] = topics
 	}
-	if _, noted := topics[topic]; noted || len(topics) < maxAnnouncedTopicsPerPeer {
-		topics[topic] = refused
+	before, noted := topics[topic]
+	if noted || len(topics) < maxAnnouncedTopicsPerPeer {
+		sub.guessed = sub.guessed && (!noted || before.guessed)
+		topics[topic] = sub
 	}
 }
 
@@ -99,8 +111,9 @@ func (s *announcedSubs) note(p peer.ID, topic string, refused bool) {
 func (s *announcedSubs) look(p peer.ID, topic string, missing bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, noted := s.byPeer[p][topic]; noted {
-		s.byPeer[p][topic] = missing
+	if sub, noted := s.byPeer[p][topic]; noted {
+		sub.missing = missing
+		s.byPeer[p][topic] = sub
 	}
 }
 
@@ -121,10 +134,10 @@ func (s *announcedSubs) drop(p peer.ID) {
 	s.mu.Unlock()
 }
 
-func (s *announcedSubs) snapshot() map[peer.ID]map[string]bool {
+func (s *announcedSubs) snapshot() map[peer.ID]map[string]announcedSub {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make(map[peer.ID]map[string]bool, len(s.byPeer))
+	out := make(map[peer.ID]map[string]announcedSub, len(s.byPeer))
 	for p, topics := range s.byPeer {
 		out[p] = maps.Clone(topics)
 	}
@@ -150,11 +163,12 @@ func (s *announcedSubs) claimRestart(p peer.ID, now time.Time) bool {
 }
 
 // isNative reports whether p is known not to be a browser: it has a connection
-// other than WebRTC-direct, the only kind a browser makes, or serves
-// membership. Two nodes may well be connected over WebRTC-direct alone.
+// other than WebRTC-direct, the only kind a browser makes, or one this node
+// made, as a browser cannot be dialled, or serves membership. Two nodes may
+// well be connected over WebRTC-direct alone.
 func isNative(h host.Host, p peer.ID) bool {
 	for _, conn := range h.Network().ConnsToPeer(p) {
-		if !isWebRTCDirect(conn) {
+		if !isWebRTCDirect(conn) || conn.Stat().Direction == network.DirOutbound {
 			return true
 		}
 	}
@@ -178,6 +192,7 @@ func (r *LiveRouter) resyncLoop(ctx context.Context, every, grace time.Duration)
 			return
 		case <-ticker.C:
 			r.resyncAnnounced(ctx, grace)
+			r.resyncUnidentified(ctx, grace)
 		}
 	}
 }
@@ -206,17 +221,36 @@ func (r *LiveRouter) resyncAnnounced(ctx context.Context, grace time.Duration) {
 			}
 		}
 		restart := false
-		for topic, wasMissing := range topics {
-			if !r.filter.peerAllowed(p, topic) {
+		for topic, sub := range topics {
+			if sub.guessed && !native || !r.filter.peerAllowed(p, topic) {
 				continue
 			}
 			missing := !slices.Contains(r.pubsub.ListPeers(topic), p)
 			announced.look(p, topic, missing)
-			restart = restart || missing && wasMissing
+			restart = restart || missing && sub.missing
 		}
 		if restart && announced.claimRestart(p, time.Now()) {
 			slog.Warn("libp2p: a peer's subscription was lost or refused, restarting the connection",
 				slog.String("peer_id", p.String()), slog.Bool("known_node", native))
+			go r.restartSession(ctx, p)
+		}
+	}
+}
+
+// resyncUnidentified restarts the session with each group member this node
+// dialled and could not identify. If the member could not identify this node
+// either, it announces nothing and resyncAnnounced never sees it.
+func (r *LiveRouter) resyncUnidentified(ctx context.Context, grace time.Duration) {
+	for _, p := range r.host.Network().Peers() {
+		dialled := slices.ContainsFunc(r.host.Network().ConnsToPeer(p), func(conn network.Conn) bool {
+			return conn.Stat().Direction == network.DirOutbound
+		})
+		if !dialled || r.host.Network().Connectedness(p) != network.Connected ||
+			!unidentified(r.host, p) || !identifyOverdue(r.host, p, grace) || !r.filter.knowsMember(p) {
+			continue
+		}
+		if r.filter.announced.claimRestart(p, time.Now()) {
+			slog.Warn("libp2p: a node could not be identified, restarting the connection", slog.String("peer_id", p.String()))
 			go r.restartSession(ctx, p)
 		}
 	}
@@ -239,7 +273,7 @@ func (r *LiveRouter) resyncNewGroup(ctx context.Context, topic string, group *me
 			continue
 		}
 		if !isNative(r.host, p) || !peerIsMember(r.host, group, p) {
-			r.filter.announced.note(p, topic, true)
+			r.filter.announced.note(p, topic, announcedSub{missing: true, guessed: true})
 			continue
 		}
 		if r.filter.announced.claimRestart(p, time.Now()) {

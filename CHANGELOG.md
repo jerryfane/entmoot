@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Two nodes exchange live messages again within about half a minute when
+  neither could identify the other as they connected.
+- A node no longer closes, once per group it adds, the connection of a browser
+  that follows the group over a feed and could not be identified.
+
 ## [1.5.124] - 2026-12-27
 
 ### Fixed
