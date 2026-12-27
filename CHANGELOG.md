@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The new check for dead webrtc-direct connections no longer cuts off a living
+  node that answers late on a very slow link.
+- Live messages also start to pass again when a node connects to one that is
+  still starting and cannot identify it.
+- A node waits longer, up to 10 minutes, before it replaces the same connection
+  yet again when doing so has not helped.
+
 ## [1.5.125] - 2026-12-27
 
 ### Fixed

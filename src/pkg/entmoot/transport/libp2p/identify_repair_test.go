@@ -3,6 +3,7 @@ package libp2ptransport
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -54,6 +55,62 @@ func testFailedIdentifyIsRepaired(t *testing.T, bothSides bool) {
 	local.Peerstore().AddAddrs(remote.ID(), remote.Addrs(), time.Hour)
 	waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
 	pair.mustDeliverBothWays(t, ctx)
+}
+
+// A node that dials in while the other is still starting announces its groups
+// before the other has them. When the other cannot identify it either, only the
+// node that dialled can tell that something is wrong.
+func TestFailedIdentifyBeforeTheGroupIsRepaired(t *testing.T) {
+	interval, grace := resyncInterval, identifyGrace
+	resyncInterval, identifyGrace = 300*time.Millisecond, 2*time.Second
+	defer func() { resyncInterval, identifyGrace = interval, grace }()
+	setLateSubscriptionGrace(t, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	pair := mustUnconnectedPair(t, ctx, "/ip4/127.0.0.1/udp/0/webrtc-direct")
+	starting, dialler := pair.hosts[0], pair.hosts[1]
+	if err := pair.lives[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	failFirstIdentify(dialler)
+	if err := dialler.Connect(ctx, peer.AddrInfo{ID: starting.ID(), Addrs: starting.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	first := dialler.Network().ConnsToPeer(starting.ID())[0]
+	waitUntil(t, "the dialler announces its groups", func() bool {
+		return slices.ContainsFunc(starting.Network().ConnsToPeer(dialler.ID()), hasPubsubReader)
+	})
+	time.Sleep(300 * time.Millisecond)
+	live, err := pair.routers[0].AddGroup(ctx, LiveConfig{Host: starting, GroupID: pair.groupID, Group: pair.group, Store: storetest.New(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair.lives[0] = live
+	if first.IsClosed() {
+		t.Fatal("the connection was replaced before the group was added")
+	}
+	waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
+	pair.mustDeliverBothWays(t, ctx)
+}
+
+// Restarts that do not help come ever more rarely; after one that helped, the
+// next may come after the usual wait again.
+func TestSessionRestartsBackOff(t *testing.T) {
+	subs, p, now := newAnnouncedSubs(), peer.ID("peer"), time.Now()
+	restart := func(after time.Duration, want bool) {
+		t.Helper()
+		now = now.Add(after)
+		if got := subs.claimRestart(p, now); got != want {
+			t.Fatalf("restart allowed = %v, want %v", got, want)
+		}
+	}
+	restart(0, true)
+	for _, wait := range []time.Duration{1, 2, 4, 8, 10, 10} {
+		restart(wait*time.Minute-time.Second, false)
+		restart(time.Second, true)
+	}
+	restart(20*time.Minute, true)
+	restart(time.Minute, true)
 }
 
 // failFirstIdentify makes h fail Identify on its first connection and answer on

@@ -16,6 +16,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	"github.com/multiformats/go-multistream"
+	"github.com/pion/webrtc/v4"
 )
 
 // staleConns is what closeStaleWebRTCConns keeps for one router.
@@ -39,7 +40,9 @@ const staleClearTimeout = 2 * time.Second
 
 // crossedDialWindow is how much older than a peer's new connection our own to
 // it must be to be stale. Two nodes that dial each other at the same moment
-// would otherwise each close the connection the other keeps.
+// would otherwise each close the connection the other keeps. It is libp2p's
+// dial timeout, which is not exported: crossed dials cannot finish further
+// apart.
 const crossedDialWindow = 15 * time.Second
 
 // closeStaleWebRTCConns closes an older inbound webrtc-direct connection from
@@ -94,9 +97,15 @@ func closeStaleWebRTCConns(h host.Host) *staleConns {
 }
 
 // hasPubsubWriter reports whether GossipSub writes to the peer on conn.
-func hasPubsubWriter(conn network.Conn) bool {
+func hasPubsubWriter(conn network.Conn) bool { return hasPubsubStream(conn, network.DirOutbound) }
+
+// hasPubsubReader reports whether the peer's GossipSub writes to this node on
+// conn.
+func hasPubsubReader(conn network.Conn) bool { return hasPubsubStream(conn, network.DirInbound) }
+
+func hasPubsubStream(conn network.Conn, direction network.Direction) bool {
 	return slices.ContainsFunc(conn.GetStreams(), func(s network.Stream) bool {
-		return s.Stat().Direction == network.DirOutbound && slices.Contains(pubsub.GossipSubDefaultProtocols, s.Protocol())
+		return s.Stat().Direction == direction && slices.Contains(pubsub.GossipSubDefaultProtocols, s.Protocol())
 	})
 }
 
@@ -196,6 +205,9 @@ func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration
 			if connAnswers(ctx, conn, timeout) || connAnswers(ctx, conn, timeout) || ctx.Err() != nil {
 				return
 			}
+			if !r.filter.announced.claimRestart(conn.RemotePeer(), time.Now()) {
+				return
+			}
 			slog.Warn("libp2p: a connection no longer answers, replacing it", slog.String("peer_id", conn.RemotePeer().String()))
 			r.restartSession(ctx, conn.RemotePeer())
 		})
@@ -205,8 +217,11 @@ func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration
 
 // connAnswers reports whether the far end answers on conn, be it with a
 // refusal. Only silence counts as no answer: a connection that cannot open
-// another stream is left to openStream.
+// another stream is left to openStream. On a slow link the answer may queue
+// behind other data for longer than timeout, so anything that arrives
+// meanwhile counts too, even the receipt for what was sent here.
 func connAnswers(ctx context.Context, conn network.Conn, timeout time.Duration) bool {
+	before := bytesReceived(conn)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	stream, err := conn.NewStream(ctx)
@@ -216,7 +231,20 @@ func connAnswers(ctx context.Context, conn network.Conn, timeout time.Duration) 
 		_ = stream.SetDeadline(deadline)
 		err = multistream.SelectProtoOrFail(protocol.ID(ping.ID), stream)
 	}
-	return !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded)
+	silent := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
+	return !silent || bytesReceived(conn) > before
+}
+
+// bytesReceived returns what a webrtc-direct connection received from its far
+// end. Keepalives do not count: they are not encrypted, so a process that does
+// not know the connection answers them as well.
+func bytesReceived(conn network.Conn) uint64 {
+	var pc *webrtc.PeerConnection
+	if !conn.As(&pc) {
+		return 0
+	}
+	stats, _ := pc.GetStats()["sctpTransport"].(webrtc.SCTPTransportStats)
+	return stats.BytesReceived
 }
 
 // isWebRTCDirect asks the transport: a webrtc-direct connection's remote
