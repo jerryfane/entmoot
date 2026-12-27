@@ -1258,7 +1258,7 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 			}
 		}
 	}
-	msg.Timestamp = sess.messageTime(s.memberID, time.Now().UnixMilli(), previous)
+	msg.Timestamp = sess.messageTime(s.memberID, head, time.Now().UnixMilli(), previous)
 
 	signer, err := signing.NewLocalSigner(author, s.identity)
 	if err != nil {

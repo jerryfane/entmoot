@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text sent twice is two messages. In v1.5.119 all messages of a new member on
   a machine whose clock runs behind got one date until its clock caught up.
 
+### Changed
+
+- A node logs a warning when it publishes while its clock is 2 minutes or more
+  behind its own join. Members that catch up still refuse such a message.
+
 ## [1.5.119] - 2026-12-27
 
 ### Fixed

@@ -56,16 +56,6 @@ func connect(t *testing.T, ctx context.Context, from, to host.Host) {
 	}
 }
 
-// withoutLateRestart keeps the router from reconnecting, shortly after a group
-// is added, to a native member that is not subscribed. Real nodes subscribe and
-// browsers are exempt; the native feed clients of these tests are neither.
-func withoutLateRestart(t *testing.T) {
-	t.Helper()
-	grace := lateSubscriptionGrace
-	lateSubscriptionGrace = time.Hour
-	t.Cleanup(func() { lateSubscriptionGrace = grace })
-}
-
 // feedClient is the client end of a feed stream.
 type feedClient struct {
 	t      *testing.T
@@ -129,7 +119,7 @@ func (f *feedClient) nextMessage() string {
 // live messages whose topics match, from any publisher, and a new request
 // replaces its patterns.
 func TestFeedDeliversMatchingLiveMessagesAndFollowsUpdates(t *testing.T) {
-	withoutLateRestart(t)
+	setLateSubscriptionGrace(t, time.Hour) // the feed client is native and does not subscribe
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	nodeID, clientID, publisherID := mustIdentity(t), mustIdentity(t), mustIdentity(t)
@@ -187,7 +177,7 @@ func TestFeedDeliversMatchingLiveMessagesAndFollowsUpdates(t *testing.T) {
 
 // A feed is open to current members only, and to well-formed requests.
 func TestFeedRefusesNonMembersAndBadRequests(t *testing.T) {
-	withoutLateRestart(t)
+	setLateSubscriptionGrace(t, time.Hour) // the feed client is native and does not subscribe
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	nodeID, memberID, outsiderID := mustIdentity(t), mustIdentity(t), mustIdentity(t)
@@ -288,7 +278,7 @@ func TestFeedQueueKeepsDroppingWhileTheClientReads(t *testing.T) {
 // still publishes on it. The node must accept, rate-limit and relay its
 // messages exactly as a subscriber's, and hand them to feeds.
 func TestFeedOnlyClientPublishesThroughNode(t *testing.T) {
-	withoutLateRestart(t)
+	setLateSubscriptionGrace(t, time.Hour) // the feed client is native and does not subscribe
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	nodeID, clientID, otherID := mustIdentity(t), mustIdentity(t), mustIdentity(t)
