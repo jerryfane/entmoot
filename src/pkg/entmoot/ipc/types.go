@@ -387,7 +387,8 @@ type InfoResp struct {
 	EntmootPubKey []byte           `json:"entmoot_pubkey"`
 	ListenPort    uint16           `json:"listen_port"`
 	// Addresses are the full multiaddrs peers and invites get for this node,
-	// each ending in /p2p. Empty when InfoResp.Running is false.
+	// each ending in /p2p. Empty when InfoResp.Running is false, and when a
+	// running node has none, such as a relay-only node without a reservation.
 	Addresses []string    `json:"addresses,omitempty"`
 	DataDir   string      `json:"data_dir"`
 	Groups    []GroupInfo `json:"groups"`

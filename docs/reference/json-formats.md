@@ -32,9 +32,12 @@ Examples:
 {"open_invite":{"issuer_url":"https://esp.example","token":"<token>","link":"entmoot://open-invite?issuer=https://esp.example&token=<token>","expires_at_ms":1777740058737,"max_uses":5,"use_count":0}}
 ```
 
-`addresses` holds the node's full public addresses: the announced ones, or the
-listen addresses if none are announced. `info` leaves it out when no daemon
-runs. The `joined` and `serving` lines carry it too.
+`addresses` holds the node's full addresses: the announced ones, or the listen
+addresses if none are announced, and those at its relays. Listen addresses
+include loopback and private ones, which other machines cannot reach. `info`
+leaves the field out when no daemon runs, and when a running node has no address
+yet; `running` tells the two apart. The `joined` and `serving` lines carry it
+too.
 
 Treat full-width `member_id`, `peer_id`, and public-key values as opaque strings.
 Do not truncate them or replace them with legacy numeric aliases.

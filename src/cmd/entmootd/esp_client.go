@@ -228,7 +228,7 @@ func publishThroughESP(ctx context.Context, gf *globalFlags, gid entmoot.GroupID
 	if summary.RosterHead == (entmoot.RosterEntryID{}) {
 		return nil, exitTransport, errors.New("ESP did not report a roster head for the group")
 	}
-	msg, err := buildESPSignedMessage(ctx, identity, gid, summary.RosterHead, topics, content, time.Now())
+	msg, err := signMessageAt(ctx, identity, gid, summary.RosterHead, topics, content, time.Now())
 	if err != nil {
 		return nil, exitInvalidArgument, err
 	}
@@ -270,7 +270,7 @@ func buildESPConnectRequest(identity *keystore.Identity, devicePriv ed25519.Priv
 	return req, nil
 }
 
-func buildESPSignedMessage(ctx context.Context, identity *keystore.Identity, gid entmoot.GroupID, head entmoot.RosterEntryID, topics []string, content []byte, now time.Time) (entmoot.Message, error) {
+func signMessageAt(ctx context.Context, identity *keystore.Identity, gid entmoot.GroupID, head entmoot.RosterEntryID, topics []string, content []byte, now time.Time) (entmoot.Message, error) {
 	memberID, err := entmoot.MemberIDFromPublicKey(identity.PublicKey)
 	if err != nil {
 		return entmoot.Message{}, err

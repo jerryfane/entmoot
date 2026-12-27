@@ -1744,8 +1744,9 @@ func (r *groupRuntime) connectedMembers(group *membership.Group) []entmoot.NodeI
 // /certhash where a browser needs it.
 func (r *groupRuntime) Addresses() []string {
 	suffix := "/p2p/" + r.host.ID().String()
-	addresses := make([]string, 0, len(r.host.Addrs()))
-	for _, address := range r.host.Addrs() {
+	held := r.host.Addrs()
+	addresses := make([]string, 0, len(held))
+	for _, address := range held {
 		addresses = append(addresses, address.String()+suffix)
 	}
 	return addresses

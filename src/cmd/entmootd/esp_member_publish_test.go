@@ -387,7 +387,7 @@ func TestESPSignedPublishReplaysAndClientErrors(t *testing.T) {
 	head := node.session.group.Canonical().ID
 	sign := func(head entmoot.RosterEntryID, content string, at time.Time) entmoot.Message {
 		t.Helper()
-		message, err := buildESPSignedMessage(ctx, memberB, gid, head, []string{"general"}, []byte(content), at)
+		message, err := signMessageAt(ctx, memberB, gid, head, []string{"general"}, []byte(content), at)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -480,7 +480,7 @@ func TestESPSignedPublishVerifiesForeignAuthors(t *testing.T) {
 	head := node.session.group.Canonical().ID
 	sign := func(author *keystore.Identity, gid entmoot.GroupID, content string) entmoot.Message {
 		t.Helper()
-		message, err := buildESPSignedMessage(ctx, author, gid, head, []string{"general"}, []byte(content), time.Now())
+		message, err := signMessageAt(ctx, author, gid, head, []string{"general"}, []byte(content), time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}

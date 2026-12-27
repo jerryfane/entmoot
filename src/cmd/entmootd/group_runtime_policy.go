@@ -86,7 +86,7 @@ func storeCreatePolicy(ctx context.Context, messages *policyMessageStore, founde
 	if err != nil {
 		return err
 	}
-	message, err := buildESPSignedMessage(ctx, founder, groupID, messages.group.Canonical().ID, []string{entpolicy.UpdateTopic}, body, time.UnixMilli(nowMS))
+	message, err := signMessageAt(ctx, founder, groupID, messages.group.Canonical().ID, []string{entpolicy.UpdateTopic}, body, time.UnixMilli(nowMS))
 	if err != nil {
 		return err
 	}
@@ -94,9 +94,9 @@ func storeCreatePolicy(ctx context.Context, messages *policyMessageStore, founde
 	return err
 }
 
-// policyUndo returns what puts a group's policy back to what it is now. It
-// includes the sequence: with that left behind, creating the group again would
-// refuse the same policy as already seen.
+// policyUndo returns what puts a group's policy back to what it is now, so call
+// it before storeCreatePolicy. It includes the sequence: with that left behind,
+// creating the group again would refuse the same policy as already seen.
 func policyUndo(ctx context.Context, policies *entpolicy.FileStore, groupID entmoot.GroupID) (func() error, error) {
 	before, err := policies.SnapshotUpdate(ctx, groupID)
 	if err != nil {
