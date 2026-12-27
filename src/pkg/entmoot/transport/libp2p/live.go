@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -640,6 +642,14 @@ func (f *memberSubscriptionFilter) peerAllowed(remote peer.ID, topic string) boo
 	return ok && peerIsMember(f.host, group, remote)
 }
 
+// knowsMember reports whether remote is a member of any group this node has.
+func (f *memberSubscriptionFilter) knowsMember(remote peer.ID) bool {
+	f.mu.RLock()
+	groups := slices.Collect(maps.Values(f.groups))
+	f.mu.RUnlock()
+	return slices.ContainsFunc(groups, func(group *membership.Group) bool { return peerIsMember(f.host, group, remote) })
+}
+
 func (f *memberSubscriptionFilter) FilterIncomingSubscriptions(remote peer.ID, subscriptions []*pubsubpb.RPC_SubOpts) ([]*pubsubpb.RPC_SubOpts, error) {
 	filtered := make([]*pubsubpb.RPC_SubOpts, 0, len(subscriptions))
 	for _, subscription := range subscriptions {
@@ -653,7 +663,7 @@ func (f *memberSubscriptionFilter) FilterIncomingSubscriptions(remote peer.ID, s
 			f.announced.forget(remote, topic)
 		case f.CanSubscribe(topic):
 			// a group the node does not have yet is caught when it adds it
-			f.announced.note(remote, topic, !allowed)
+			f.announced.note(remote, topic, announcedSub{missing: !allowed})
 		}
 	}
 	return filtered, nil
