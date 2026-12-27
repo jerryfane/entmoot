@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A node keeps the members that did not change between two checkpoints in memory
   once, not once for each checkpoint. For a group of 3,700 members with 88
   checkpoints that is 42 MB instead of 107 MB.
+- A node can read a membership store that holds a checkpoint as what changed
+  since the one before. It does not write such a store yet: a later version
+  will, and versions up to 1.5.121 refuse to open one, so this is the version to
+  roll back to from there.
 
 ## [1.5.121] - 2026-12-27
 
