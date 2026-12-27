@@ -400,13 +400,12 @@ func cmdRosterLeave(gf *globalFlags, args []string) int {
 		slog.Error("roster leave: read own messages", slog.String("err", err.Error()))
 		return exitTransport
 	}
+	// Refused rather than waited for: the writer lease held here keeps the
+	// daemon from starting, for every group.
 	if ahead := time.Until(time.UnixMilli(after)); ahead > maxLeaveLead {
-		fmt.Fprintf(os.Stderr, "roster leave: your last message is dated %s ahead of this machine's clock; waiting %s so that the leave can follow it\n",
-			ahead.Round(time.Second), (ahead - maxLeaveLead).Round(time.Second))
-	}
-	// Asked again every second, because the clock may be corrected meanwhile.
-	for time.Until(time.UnixMilli(after)) > maxLeaveLead {
-		time.Sleep(time.Second)
+		fmt.Fprintf(os.Stderr, "roster leave: not left: your last message is dated %s ahead of this machine's clock, and the leave must follow it; check the clock, or try again in %s\n",
+			ahead.Round(time.Second), (ahead - maxLeaveLead + time.Second).Round(time.Second))
+		return exitTransport
 	}
 	record, err := group.SignRecord(s.identity, membership.Record{Kind: membership.KindLeave, Timestamp: after})
 	if err != nil {
@@ -428,10 +427,12 @@ func cmdRosterLeave(gf *globalFlags, args []string) int {
 	return exitOK
 }
 
-// maxLeaveLead is how far ahead of the clock a leave may be dated. Every later
-// record and checkpoint of the group is dated after it (see Group.SignRecord),
-// so a newcomer's join is too, and nodes refuse messages dated
-// MaxMessageFutureSkew ahead. Half of that leaves room for clocks that differ.
+// maxLeaveLead is how far ahead of the clock a member's own last message may
+// push its leave. Every later record and checkpoint of the group is dated after
+// the leave (see Group.SignRecord), so a newcomer's join is too, and nodes
+// refuse messages dated MaxMessageFutureSkew ahead. Half of that leaves room
+// for clocks that differ. It does not bound the leave's date as such: records
+// the group already holds can push it further.
 const maxLeaveLead = libp2ptransport.MaxMessageFutureSkew / 2
 
 // dateAfterOwnMessages returns the earliest date that lies after every message
