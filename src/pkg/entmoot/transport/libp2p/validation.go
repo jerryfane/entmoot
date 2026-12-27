@@ -89,6 +89,10 @@ func validateMessageShape(message entmoot.Message, now time.Time) error {
 	return nil
 }
 
+// errAuthorUnknown is ErrNotMember for an authentic message whose author may
+// have joined without this node knowing yet. The caller may hold it briefly.
+var errAuthorUnknown = fmt.Errorf("%w yet", entmoot.ErrNotMember)
+
 // VerifyLiveAuthor validates an author-signed live message against the
 // group's membership: shape, that the author is a member now, identity
 // binding, and the author signature.
@@ -131,6 +135,11 @@ func VerifyLiveAuthor(group *membership.Group, message entmoot.Message, now time
 	}
 	author, ok := group.MemberInfoByID(*message.Author.MemberID)
 	if !ok {
+		// A new member's first message can overtake its join on the way here.
+		// As for an unknown head, only an authentic message is worth a wait.
+		if !group.IsBanned(*message.Author.MemberID) && signing.VerifyMessage(message, message.Author) == nil {
+			return fmt.Errorf("%w: live author %s", errAuthorUnknown, message.Author.MemberID.String())
+		}
 		return fmt.Errorf("%w: live author %s", entmoot.ErrNotMember, message.Author.MemberID.String())
 	}
 	if err := entmoot.ValidateMemberInfo(author); err != nil {

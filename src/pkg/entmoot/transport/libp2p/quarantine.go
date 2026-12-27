@@ -3,6 +3,7 @@ package libp2ptransport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -11,14 +12,17 @@ import (
 )
 
 const (
-	// maxQuarantinedMessages bounds how many roster-ahead messages one group
-	// holds while it catches up. A publisher that is ahead of us is a normal
+	// maxQuarantinedMessages bounds how many messages one group holds for
+	// unknown heads, and how many for unknown authors, while it catches up. A publisher that is ahead of us is a normal
 	// race, but it must never become a way to make a receiver buffer without
 	// limit.
 	maxQuarantinedMessages = 64
 	// maxQuarantinedHeads bounds how many distinct unknown heads are held, so
 	// fabricated heads cannot fan the buffer out.
 	maxQuarantinedHeads = 8
+	// maxQuarantinedPerAuthor bounds what one unknown author can occupy, so a
+	// removed member that keeps publishing leaves room for the newcomers.
+	maxQuarantinedPerAuthor = 8
 	// quarantineTTL bounds how long a held message waits for the membership
 	// record that would authorize it. Membership sync runs every 15s
 	// (membershipSyncInterval), so this window covers several rounds and a
@@ -26,69 +30,79 @@ const (
 	quarantineTTL = 2 * time.Minute
 )
 
-// quarantinedMessage is one live message whose roster head this node does not
-// hold yet, kept with the time it arrived so it can expire.
+// quarantinedMessage is one live message whose roster head or author this node
+// does not know yet, kept with the time it arrived so it can expire.
 type quarantinedMessage struct {
 	message  entmoot.Message
 	received time.Time
 }
 
-// rosterAheadQuarantine holds live messages that name a roster head this node
-// has not synchronized yet. Rejecting them outright loses messages whenever a
+// rosterAheadQuarantine holds live messages that wait for membership this node
+// has not synchronized yet: a roster head, or the join of an author. Each kind
+// has a quarantine of its own, so neither can crowd out the other. Rejecting them outright loses messages whenever a
 // membership change and a publish race, and penalises the sender's GossipSub
 // score for being correct; holding them unbounded would be a memory sink. The
-// buffer is bounded in messages, distinct heads and time, and is drained after
-// every roster synchronization.
+// buffer is bounded in messages, distinct keys and time, and is drained
+// whenever the membership changes.
 type rosterAheadQuarantine struct {
-	mu    sync.Mutex
-	byID  map[entmoot.MessageID]struct{}
-	heads map[entmoot.RosterEntryID][]quarantinedMessage
-	count int
-	now   func() time.Time
+	mu   sync.Mutex
+	byID map[entmoot.MessageID]struct{}
+	// waiting is keyed by the head or member id the messages wait for.
+	waiting         map[[32]byte][]quarantinedMessage
+	maxKeys, perKey int
+	count           int
+	now             func() time.Time
 }
 
-func newRosterAheadQuarantine(now func() time.Time) *rosterAheadQuarantine {
+func newRosterAheadQuarantine(now func() time.Time, maxKeys, perKey int) *rosterAheadQuarantine {
 	if now == nil {
 		now = time.Now
 	}
 	return &rosterAheadQuarantine{
-		byID:  make(map[entmoot.MessageID]struct{}),
-		heads: make(map[entmoot.RosterEntryID][]quarantinedMessage),
-		now:   now,
+		byID:    make(map[entmoot.MessageID]struct{}),
+		waiting: make(map[[32]byte][]quarantinedMessage),
+		maxKeys: maxKeys,
+		perKey:  perKey,
+		now:     now,
 	}
 }
 
-// hold stores a message for later retry. It reports false when the message is
+func newHeadQuarantine(now func() time.Time) *rosterAheadQuarantine {
+	return newRosterAheadQuarantine(now, maxQuarantinedHeads, maxQuarantinedMessages)
+}
+
+func newAuthorQuarantine(now func() time.Time) *rosterAheadQuarantine {
+	return newRosterAheadQuarantine(now, maxQuarantinedMessages, maxQuarantinedPerAuthor)
+}
+
+// hold stores a message for retry once key is known. It reports false when the message is
 // already held or a bound is reached, so the caller can tell "kept for retry"
 // from "dropped".
-func (q *rosterAheadQuarantine) hold(message entmoot.Message) bool {
-	if message.RosterHead == nil {
-		return false
-	}
+func (q *rosterAheadQuarantine) hold(key [32]byte, message entmoot.Message) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.expireLocked()
 	if _, held := q.byID[message.ID]; held {
 		return false
 	}
-	head := *message.RosterHead
-	if _, known := q.heads[head]; !known && len(q.heads) >= maxQuarantinedHeads {
+	held, known := q.waiting[key]
+	if !known && len(q.waiting) >= q.maxKeys {
 		return false
 	}
-	if q.count >= maxQuarantinedMessages {
+	if q.count >= maxQuarantinedMessages || len(held) >= q.perKey {
 		return false
 	}
-	q.heads[head] = append(q.heads[head], quarantinedMessage{message: message, received: q.now()})
+	q.waiting[key] = append(held, quarantinedMessage{message: message, received: q.now()})
 	q.byID[message.ID] = struct{}{}
 	q.count++
 	return true
 }
 
-// expireLocked drops messages whose head stayed unknown past the TTL. q.mu must
+// expireLocked drops messages whose key stayed unknown past the TTL. q.mu must
 // be held.
 func (q *rosterAheadQuarantine) expireLocked() {
 	cutoff := q.now().Add(-quarantineTTL)
-	for head, held := range q.heads {
+	for key, held := range q.waiting {
 		kept := held[:0]
 		for _, item := range held {
 			if item.received.Before(cutoff) {
@@ -99,23 +113,22 @@ func (q *rosterAheadQuarantine) expireLocked() {
 			kept = append(kept, item)
 		}
 		if len(kept) == 0 {
-			delete(q.heads, head)
+			delete(q.waiting, key)
 			continue
 		}
-		q.heads[head] = kept
+		q.waiting[key] = kept
 	}
 }
 
-// take removes and returns every held message whose head the roster now holds,
-// oldest arrival first so a drain does not reorder what a publisher sent.
-// Messages for heads that are still unknown stay until they expire.
-func (q *rosterAheadQuarantine) take(known func(entmoot.RosterEntryID) bool) []entmoot.Message {
+// take removes and returns every held message whose key is known now, oldest arrival first so a drain does not reorder what a publisher sent.
+// The others stay until they expire.
+func (q *rosterAheadQuarantine) take(known func([32]byte) bool) []entmoot.Message {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.expireLocked()
 	var ready []quarantinedMessage
-	for head, held := range q.heads {
-		if !known(head) {
+	for key, held := range q.waiting {
+		if !known(key) {
 			continue
 		}
 		for _, item := range held {
@@ -123,7 +136,7 @@ func (q *rosterAheadQuarantine) take(known func(entmoot.RosterEntryID) bool) []e
 			delete(q.byID, item.message.ID)
 			q.count--
 		}
-		delete(q.heads, head)
+		delete(q.waiting, key)
 	}
 	sort.SliceStable(ready, func(i, j int) bool {
 		return ready[i].received.Before(ready[j].received)
@@ -144,11 +157,11 @@ func (q *rosterAheadQuarantine) len() int {
 	return q.count
 }
 
-// DrainQuarantine re-validates messages held for a roster head this node did
-// not have and stores the ones the synchronized roster authorizes. It returns
-// how many were ingested and how many were dropped as unauthorized. Callers
-// run it after a roster synchronization; messages whose head is still unknown
-// keep waiting until they expire.
+// DrainQuarantine re-validates messages held for a roster head or an author
+// this node did not know and stores the ones the synchronized roster
+// authorizes. It returns how many were ingested and how many were dropped as
+// unauthorized. Callers run it after the membership changed; messages whose
+// head or author is still unknown keep waiting until they expire.
 //
 // A membership sync can adopt a checkpoint and several records at once, so by
 // drain time a held message may name a checkpoint that is no longer canonical.
@@ -158,11 +171,16 @@ func (g *LiveGroup) DrainQuarantine(ctx context.Context) (ingested int, dropped 
 	if g == nil || g.quarantine == nil {
 		return 0, 0
 	}
-	ready := g.quarantine.take(g.known)
+	ready := append(g.quarantine.take(g.known), g.newcomers.take(g.isMember)...)
 	for _, message := range ready {
 		// Membership moved on since the message arrived, so re-run the full
 		// check rather than trusting the earlier partial result.
 		if err := g.authorizeDrained(message); err != nil {
+			// The head may have arrived before the author's join. The live rule
+			// tells that wait apart from a message that never becomes valid.
+			if g.hold(message, VerifyLiveMessage(g.cfg.Group, message, g.now())) {
+				continue
+			}
 			dropped++
 			continue
 		}
@@ -191,8 +209,24 @@ func (g *LiveGroup) DrainQuarantine(ctx context.Context) (ingested int, dropped 
 // holds, or a record it holds. A message whose head is a record is refused by
 // both rules since #291 (records are not roster heads); releasing it once the
 // record arrives drops it now instead of holding it until it expires.
-func (g *LiveGroup) known(head entmoot.RosterEntryID) bool {
+func (g *LiveGroup) known(head [32]byte) bool {
 	return g.cfg.Group.HasCheckpoint(head) || g.cfg.Group.HasRecord(head)
+}
+
+func (g *LiveGroup) isMember(id [32]byte) bool { return g.cfg.Group.IsMemberID(id) }
+
+// hold keeps a message that VerifyLiveMessage refused with err for a later
+// drain, if membership this node does not have yet could still allow it.
+func (g *LiveGroup) hold(message entmoot.Message, err error) bool {
+	switch {
+	case g.quarantine == nil:
+		return false
+	case errors.Is(err, entmoot.ErrRosterHeadUnknown):
+		return g.quarantine.hold(*message.RosterHead, message)
+	case errors.Is(err, errAuthorUnknown):
+		return g.newcomers.hold(*message.Author.MemberID, message)
+	}
+	return false
 }
 
 // authorizeDrained applies the live rule when the held message still names the
@@ -214,11 +248,11 @@ func (g *LiveGroup) authorizeDrained(message entmoot.Message) error {
 	return nil
 }
 
-// QuarantinedMessages reports how many roster-ahead messages are waiting. It
+// QuarantinedMessages reports how many messages wait for membership. It
 // exists so status output can show a synchronization gap instead of silence.
 func (g *LiveGroup) QuarantinedMessages() int {
 	if g == nil || g.quarantine == nil {
 		return 0
 	}
-	return g.quarantine.len()
+	return g.quarantine.len() + g.newcomers.len()
 }

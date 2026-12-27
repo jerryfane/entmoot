@@ -72,7 +72,7 @@ func newQuarantineFixture(t *testing.T) *quarantineFixture {
 			f.ingested = append(f.ingested, message)
 		},
 	}
-	f.group = &LiveGroup{cfg: cfg, quarantine: newRosterAheadQuarantine(cfg.Now)}
+	f.group = &LiveGroup{cfg: cfg, quarantine: newHeadQuarantine(cfg.Now), newcomers: newAuthorQuarantine(cfg.Now)}
 	return f
 }
 
@@ -212,6 +212,97 @@ func TestMembershipAheadMessageIsHeldAndIngestedAfterSync(t *testing.T) {
 	}
 }
 
+// A new member's first message can overtake its join on the way to another
+// node. It names a checkpoint that node holds, so only the author is unknown.
+func TestFirstMessageThatOvertakesItsJoinIsHeld(t *testing.T) {
+	f := newQuarantineFixture(t)
+	newcomer := mustIdentity(t)
+	join := f.admitAhead(t, newcomer)
+	message := f.signedAt(t, newcomer, f.local.Canonical().ID, "first message")
+	if got := f.ingest(t, newcomer, message); got != pubsub.ValidationIgnore {
+		t.Fatalf("validation of a message that overtook its author's join = %v, want ignore", got)
+	}
+	if ingested, dropped := f.group.DrainQuarantine(context.Background()); ingested != 0 || dropped != 0 {
+		t.Fatalf("drained %d and dropped %d before the join arrived", ingested, dropped)
+	}
+	f.syncLocal(t, nil, []membership.Record{join})
+	if ingested, dropped := f.group.DrainQuarantine(context.Background()); ingested != 1 || dropped != 0 {
+		t.Fatalf("drained %d and dropped %d after the join arrived, want 1 and 0", ingested, dropped)
+	}
+	if has, err := f.store.Has(context.Background(), f.groupID, message.ID); err != nil || !has {
+		t.Fatalf("the first message was not stored: has=%t err=%v", has, err)
+	}
+}
+
+// The head a first message names can arrive before its author's join does, and
+// may no longer be the canonical one by then.
+func TestFirstMessageWaitsForItsJoinAfterItsHead(t *testing.T) {
+	for name, superseded := range map[string]bool{"canonical head": false, "superseded head": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newQuarantineFixture(t)
+			f.admitAhead(t, f.member)
+			cited := f.checkpointAhead(t)
+			heads := []membership.Checkpoint{cited}
+			if superseded {
+				f.admitAhead(t, mustIdentity(t))
+				heads = append(heads, f.checkpointAhead(t))
+			}
+			newcomer := mustIdentity(t)
+			join := f.admitAhead(t, newcomer)
+			f.clock = time.UnixMilli(join.Timestamp + 1)
+			message := f.signedAt(t, newcomer, cited.ID, "first message")
+			if got := f.ingest(t, newcomer, message); got != pubsub.ValidationIgnore {
+				t.Fatalf("validation = %v, want ignore", got)
+			}
+			f.syncLocal(t, heads, nil)
+			if ingested, dropped := f.group.DrainQuarantine(context.Background()); ingested != 0 || dropped != 0 {
+				t.Fatalf("drained %d and dropped %d with the head but not the join", ingested, dropped)
+			}
+			f.syncLocal(t, nil, []membership.Record{join})
+			if ingested, dropped := f.group.DrainQuarantine(context.Background()); ingested != 1 || dropped != 0 {
+				t.Fatalf("drained %d and dropped %d after the join arrived, want 1 and 0", ingested, dropped)
+			}
+		})
+	}
+}
+
+// Somebody who is not a member must not keep a newcomer's message out, and a
+// banned author or a forged signature is not worth a wait.
+func TestUnknownAuthorsAreHeldWithinBounds(t *testing.T) {
+	f := newQuarantineFixture(t)
+	head := f.local.Canonical().ID
+	stranger, newcomer := mustIdentity(t), mustIdentity(t)
+	for range maxQuarantinedPerAuthor + 4 {
+		f.clock = f.clock.Add(time.Millisecond)
+		f.ingest(t, stranger, f.signedAt(t, stranger, head, "flood"))
+	}
+	if held := f.group.QuarantinedMessages(); held != maxQuarantinedPerAuthor {
+		t.Fatalf("held %d messages of one unknown author, want %d", held, maxQuarantinedPerAuthor)
+	}
+	if got := f.ingest(t, newcomer, f.signedAt(t, newcomer, head, "first message")); got != pubsub.ValidationIgnore {
+		t.Fatalf("validation of a newcomer's message beside a flood = %v, want ignore", got)
+	}
+	forged := f.signedAt(t, newcomer, head, "signed")
+	forged.Signature = append([]byte(nil), forged.Signature...)
+	forged.Signature[0] ^= 1
+	if got := f.ingest(t, newcomer, forged); got != pubsub.ValidationReject {
+		t.Fatalf("validation of a forged message = %v, want reject", got)
+	}
+	f.syncLocal(t, nil, []membership.Record{f.admitAhead(t, f.member)})
+	if _, err := f.local.SignRecord(f.founder, membership.Record{
+		Kind: membership.KindRemove, Subject: mustNode(t, f.member), Banned: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.ingest(t, f.member, f.signedAt(t, f.member, head, "banned")); got != pubsub.ValidationReject {
+		t.Fatalf("validation of a banned author's message = %v, want reject", got)
+	}
+	f.clock = f.clock.Add(quarantineTTL + time.Second)
+	if held := f.group.QuarantinedMessages(); held != 0 {
+		t.Fatalf("still holding %d messages of authors that never joined", held)
+	}
+}
+
 // The buffer must not become a memory sink for a peer inventing heads, and a
 // message whose head never arrives must not be held forever.
 func TestQuarantineIsBoundedByMessagesHeadsAndTime(t *testing.T) {
@@ -271,8 +362,8 @@ func TestQuarantineIsBoundedByMessagesHeadsAndTime(t *testing.T) {
 	}
 }
 
-// Only an unknown head earns a hold. A message from someone who is not a
-// member, at a checkpoint we do hold, is refused outright.
+// A message from someone who is not a member, at a checkpoint we do hold, never
+// verifies and is not taken for one that waits for a checkpoint.
 func TestQuarantineDoesNotCoverInvalidMessages(t *testing.T) {
 	f := newQuarantineFixture(t)
 	stranger := mustIdentity(t)
