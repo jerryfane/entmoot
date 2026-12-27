@@ -24,6 +24,7 @@ package membership
 
 import (
 	"bytes"
+	"reflect"
 	"slices"
 	"sort"
 
@@ -395,20 +396,10 @@ func shareMembers(previous, next []entmoot.NodeInfo) {
 		for len(previous) > 0 && compareKeys(memberIDOf(previous[0]), id) < 0 {
 			previous = previous[1:]
 		}
-		if len(previous) > 0 && sameNodeInfo(previous[0], member) {
+		if len(previous) > 0 && reflect.DeepEqual(previous[0], member) {
 			next[i] = previous[0]
 		}
 	}
-}
-
-func sameNodeInfo(a, b entmoot.NodeInfo) bool {
-	if a.PilotNodeID != b.PilotNodeID || a.PeerID != b.PeerID || !bytes.Equal(a.EntmootPubKey, b.EntmootPubKey) {
-		return false
-	}
-	if a.MemberID == nil || b.MemberID == nil {
-		return a.MemberID == b.MemberID
-	}
-	return *a.MemberID == *b.MemberID
 }
 
 func cloneCheckpoint(cp Checkpoint) Checkpoint {
