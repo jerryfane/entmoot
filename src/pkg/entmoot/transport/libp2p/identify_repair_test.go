@@ -24,14 +24,8 @@ func TestFailedIdentifyIsRepaired(t *testing.T) {
 	defer func() { resyncInterval, identifyGrace, lateSubscriptionGrace = interval, grace, late }()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	pair := mustLivePair(t, ctx, "/ip4/127.0.0.1/udp/0/webrtc-direct")
+	pair := mustUnconnectedPair(t, ctx, "/ip4/127.0.0.1/udp/0/webrtc-direct")
 	local, remote := pair.hosts[0], pair.hosts[1]
-	_ = local.Network().ClosePeer(remote.ID())
-	// What a node noted on the old connection would repair the new one, too.
-	waitUntil(t, "the nodes are apart and have forgotten each other's announcements", func() bool {
-		return len(local.Network().ConnsToPeer(remote.ID())) == 0 && len(remote.Network().ConnsToPeer(local.ID())) == 0 &&
-			len(pair.routers[0].filter.announced.snapshot()) == 0 && len(pair.routers[1].filter.announced.snapshot()) == 0
-	})
 
 	// The remote node fails Identify on the first connection and answers on
 	// later ones. A second Identify service would not do: it pushes its
@@ -72,6 +66,6 @@ func TestFailedIdentifyIsRepaired(t *testing.T) {
 	}
 
 	local.Peerstore().AddAddrs(remote.ID(), remote.Addrs(), time.Hour)
-	waitUntil(t, "both nodes hold each other's subscription again", pair.subscribed)
+	waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
 	pair.mustDeliverBothWays(t, ctx)
 }
