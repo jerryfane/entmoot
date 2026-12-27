@@ -218,6 +218,7 @@ func TestFirstMessageThatOvertakesItsJoinIsHeld(t *testing.T) {
 	f := newQuarantineFixture(t)
 	newcomer := mustIdentity(t)
 	join := f.admitAhead(t, newcomer)
+	f.clock = time.UnixMilli(join.Timestamp + 1)
 	message := f.signedAt(t, newcomer, f.local.Canonical().ID, "first message")
 	if got := f.ingest(t, newcomer, message); got != pubsub.ValidationIgnore {
 		t.Fatalf("validation of a message that overtook its author's join = %v, want ignore", got)
@@ -266,7 +267,27 @@ func TestFirstMessageWaitsForItsJoinAfterItsHead(t *testing.T) {
 	}
 }
 
-// Somebody who is not a member must not keep a newcomer's message out, and a
+// A message written while its author was not a member stays refused when the
+// author joins: a node catching up from here would refuse it.
+func TestHeldMessageFromBeforeTheJoinIsDropped(t *testing.T) {
+	f := newQuarantineFixture(t)
+	newcomer := mustIdentity(t)
+	join := f.admitAhead(t, newcomer)
+	f.clock = time.UnixMilli(join.Timestamp - 1)
+	message := f.signedAt(t, newcomer, f.local.Canonical().ID, "written before the join")
+	if got := f.ingest(t, newcomer, message); got != pubsub.ValidationIgnore {
+		t.Fatalf("validation before the join arrived = %v, want ignore", got)
+	}
+	f.syncLocal(t, nil, []membership.Record{join})
+	if ingested, dropped := f.group.DrainQuarantine(context.Background()); ingested != 0 || dropped != 1 {
+		t.Fatalf("drained %d and dropped %d, want 0 and 1", ingested, dropped)
+	}
+	if has, err := f.store.Has(context.Background(), f.groupID, message.ID); err != nil || has {
+		t.Fatalf("the message was stored: has=%t err=%v", has, err)
+	}
+}
+
+// One key that is not a member must not keep a newcomer's message out, and a
 // banned author or a forged signature is not worth a wait.
 func TestUnknownAuthorsAreHeldWithinBounds(t *testing.T) {
 	f := newQuarantineFixture(t)

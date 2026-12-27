@@ -328,11 +328,7 @@ func (g *LiveGroup) validate(_ context.Context, _ peer.ID, envelope *pubsub.Mess
 		// the envelope so it is neither propagated nor counted against the
 		// sender, and retry once the membership changes.
 		if g.hold(message, err) {
-			// It may have changed since the check above, with nothing held
-			// yet for that change to release.
-			if g.known(*message.RosterHead) && g.isMember(*message.Author.MemberID) {
-				g.DrainQuarantine(context.Background())
-			}
+			g.DrainQuarantine(context.Background())
 			return pubsub.ValidationIgnore
 		}
 		return pubsub.ValidationReject
