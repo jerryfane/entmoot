@@ -1028,7 +1028,7 @@ func (r *groupRuntime) reconcileMembership(session *groupSession) {
 		if q.completed < q.requested {
 			target := q.requested
 			q.mu.Unlock()
-			r.drainHeldMessages(context.Background(), session)
+			session.live.DrainQuarantine(context.Background())
 			r.reconcileIssuedInvites(session)
 			q.mu.Lock()
 			q.completed = target
@@ -1662,28 +1662,6 @@ func (r *groupRuntime) connectedMembers(group *membership.Group) []entmoot.NodeI
 		}
 	}
 	return out
-}
-
-// drainHeldMessages releases messages that were held for a checkpoint or an
-// author this node has now learned. Only reconcileMembership calls it, so it
-// runs however the membership came to change. A message the updated membership
-// still refuses is dropped and counted: silence there would hide a message
-// that never arrives.
-func (r *groupRuntime) drainHeldMessages(ctx context.Context, session *groupSession) {
-	if session == nil || session.live == nil {
-		return
-	}
-	ingested, dropped := session.live.DrainQuarantine(ctx)
-	if ingested > 0 {
-		r.logger.Info("libp2p membership-ahead messages ingested",
-			slog.String("group_id", session.groupID.String()),
-			slog.Int("messages", ingested))
-	}
-	if dropped > 0 {
-		r.logger.Warn("libp2p membership-ahead messages dropped",
-			slog.String("group_id", session.groupID.String()),
-			slog.Int("messages", dropped))
-	}
 }
 
 // Addresses returns the full multiaddrs peers and invites get for this node:

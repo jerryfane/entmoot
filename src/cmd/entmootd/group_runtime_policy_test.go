@@ -18,6 +18,7 @@ import (
 	entpolicy "entmoot/pkg/entmoot/policy"
 	"entmoot/pkg/entmoot/signing"
 	"entmoot/pkg/entmoot/store"
+	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
 )
 
 // Unlike the command's acknowledgement-only fixture, this runs the actual IPC
@@ -489,6 +490,62 @@ func TestJoinReleasesTheFirstMessageThatOvertookIt(t *testing.T) {
 			t.Fatal("the join did not release the message held for it")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A node whose clock runs behind joined at a time still ahead of it. What it
+// publishes now must be acceptable to a node that learns of it from history,
+// unless nodes would refuse a message dated that far ahead altogether.
+func TestPublishOnASlowClockIsNotDatedBeforeTheJoin(t *testing.T) {
+	for name, c := range map[string]struct {
+		ahead     time.Duration
+		afterJoin bool
+	}{
+		"within the message allowance": {time.Minute, true},
+		"beyond it":                    {4 * time.Minute, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := withTestContext(t)
+			gid := daemonTestGroupID(0xbb)
+			founder, _ := mustDaemonIdentity(t)
+			newcomer, _ := mustDaemonIdentity(t)
+			founderRoot, root := t.TempDir(), t.TempDir()
+			policy := membership.DefaultPolicy()
+			policy.JoinRule = membership.JoinRuleOpen
+			mustCreateGroup(t, founderRoot, gid, founder, policy)
+			group := mustOpenGroup(t, founderRoot, gid)
+			checkpoint := group.Canonical()
+			mustCloseGroup(t, group)
+			adopted, err := membership.Adopt(root, checkpoint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			adopted.SetNow(func() time.Time { return time.Now().Add(c.ahead) })
+			join, err := adopted.SignRecord(newcomer, membership.Record{Kind: membership.KindJoin})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustCloseGroup(t, adopted)
+			node := startPolicyRuntimeNode(t, ctx, root, newcomer, gid)
+			server := &ipcServer{
+				memberID: node.runtime.binding.MemberID, peerID: node.host.ID().String(),
+				identity: newcomer, dataDir: root, runtime: node.runtime, store: node.runtime.store,
+			}
+			resp, frame := server.publishLocalMessage(ctx, gid, []string{"chat"}, []byte("hello"))
+			if frame != nil {
+				t.Fatalf("publish: %s", frame.Message)
+			}
+			if afterJoin := resp.TimestampMS >= join.Timestamp; afterJoin != c.afterJoin {
+				t.Errorf("dated after the join: %t, want %t", afterJoin, c.afterJoin)
+			}
+			message, err := node.runtime.store.Get(ctx, gid, resp.MessageID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := libp2ptransport.VerifyHistoricalMessage(node.session.group, message, time.Now()); (err == nil) != c.afterJoin {
+				t.Errorf("a node catching up says %v, want accepted: %t", err, c.afterJoin)
+			}
+		})
 	}
 }
 
