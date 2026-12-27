@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.127] - 2026-12-27
+
 ### Fixed
 
 - A dead webrtc-direct connection is replaced within about a minute again, also
