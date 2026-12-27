@@ -1226,9 +1226,10 @@ func (g *Group) MemberAt(id entmoot.MemberID, checkpoint entmoot.RosterEntryID, 
 }
 
 // AuthorTime returns the time a member dates a message it writes at nowMS
-// citing checkpoint: nowMS, unless the member was not one yet then. SignRecord dates a join after everything the group holds, so on a clock
-// that runs behind, a join lies ahead of now; a message dated before it is
-// refused by every node that learns of it from history (see MemberAt).
+// citing checkpoint: nowMS, unless the member was not one yet then. SignRecord
+// dates a join after everything the group holds, so on a clock that runs
+// behind, a join lies ahead of now; a message dated before it is refused by
+// every node that learns of it from history (see MemberAt).
 func (g *Group) AuthorTime(id entmoot.MemberID, checkpoint entmoot.RosterEntryID, nowMS int64) int64 {
 	if _, active, _ := g.MemberAt(id, checkpoint, nowMS); active {
 		return nowMS
@@ -2091,7 +2092,8 @@ func founderSigned(cp Checkpoint) bool {
 	return bytes.Equal(cp.Signer.EntmootPubKey, cp.Founder.EntmootPubKey)
 }
 
-// SignRecord fills in the actor, group and timestamp, signs, and applies.
+// SignRecord fills in the actor, group and timestamp, signs, and applies. A
+// timestamp the caller sets is the earliest the record may be dated.
 func (g *Group) SignRecord(identity *keystore.Identity, rec Record) (Record, error) {
 	if identity == nil {
 		return Record{}, errors.New("membership: signing identity is required")
@@ -2119,10 +2121,7 @@ func (g *Group) SignRecord(identity *keystore.Identity, rec Record) (Record, err
 	}
 	now := g.now().UnixMilli()
 	g.mu.RUnlock()
-	if now <= floor {
-		now = floor + 1
-	}
-	rec.Timestamp = now
+	rec.Timestamp = max(rec.Timestamp, now, floor+1)
 	signed, err := SignRecord(identity, rec)
 	if err != nil {
 		return Record{}, err

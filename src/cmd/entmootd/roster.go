@@ -15,6 +15,7 @@ import (
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/esphttp"
 	"entmoot/pkg/entmoot/membership"
+	"entmoot/pkg/entmoot/store"
 	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -394,7 +395,12 @@ func cmdRosterLeave(gf *globalFlags, args []string) int {
 		fmt.Fprintln(os.Stderr, "roster leave: this identity is not a member of that group")
 		return exitNotMember
 	}
-	record, err := group.SignRecord(s.identity, membership.Record{Kind: membership.KindLeave})
+	after, err := dateAfterOwnMessages(s.dataDir, gid, memberID)
+	if err != nil {
+		slog.Error("roster leave: read own messages", slog.String("err", err.Error()))
+		return exitTransport
+	}
+	record, err := group.SignRecord(s.identity, membership.Record{Kind: membership.KindLeave, Timestamp: after})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "roster leave: %v\n", err)
 		return exitInvalidArgument
@@ -412,6 +418,32 @@ func cmdRosterLeave(gf *globalFlags, args []string) int {
 	}
 	fmt.Println(string(data))
 	return exitOK
+}
+
+// dateAfterOwnMessages returns the earliest date that lies after every message
+// author has stored here, or 0 if the present does. Messages lie ahead of a
+// clock that runs behind the author's join (see groupSession.messageTime), and
+// history refuses one dated after its author left. One dated too far ahead for
+// other nodes to accept is ignored: it would only keep the leave from being
+// accepted too.
+func dateAfterOwnMessages(dataDir string, gid entmoot.GroupID, author entmoot.MemberID) (int64, error) {
+	messages, err := store.OpenSQLite(dataDir)
+	if err != nil {
+		return 0, err
+	}
+	defer messages.Close()
+	now := time.Now()
+	ahead, err := messages.Range(context.Background(), gid, now.UnixMilli(), now.Add(libp2ptransport.MaxMessageFutureSkew).UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	var after int64
+	for _, message := range ahead {
+		if messageAuthorMemberID(message) == author {
+			after = max(after, message.Timestamp+1)
+		}
+	}
+	return after, nil
 }
 
 // cmdRosterCheckpoint signs a checkpoint now, rather than waiting for the

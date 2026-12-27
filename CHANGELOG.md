@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A member that leaves on a machine whose clock runs behind no longer disowns
+  its own last messages. The leave could be dated before them, and nodes that
+  caught up later refused them.
+- After a clock that ran fast is corrected, new messages are dated by it again
+  at once. They followed the date of the last message, up to 2 minutes ahead,
+  and nodes with a slightly slower clock refused them.
+
 ## [1.5.120] - 2026-12-27
 
 ### Fixed

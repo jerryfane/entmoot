@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 
 	"entmoot/pkg/entmoot"
+	"entmoot/pkg/entmoot/ipc"
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
 	entpolicy "entmoot/pkg/entmoot/policy"
@@ -527,11 +530,12 @@ func TestPublishOnASlowClockIsNotDatedBeforeTheJoin(t *testing.T) {
 			}
 			mustCloseGroup(t, adopted)
 			node := startPolicyRuntimeNode(t, ctx, root, newcomer, gid)
-			server := &ipcServer{
-				memberID: node.runtime.binding.MemberID, peerID: node.host.ID().String(),
-				identity: newcomer, dataDir: root, runtime: node.runtime, store: node.runtime.store,
-			}
+			server := node.server()
+			var logged bytes.Buffer
+			previousLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
 			resp, frame := server.publishLocalMessage(ctx, gid, []string{"chat"}, []byte("hello"))
+			slog.SetDefault(previousLogger)
 			if frame != nil {
 				t.Fatalf("publish: %s", frame.Message)
 			}
@@ -545,13 +549,12 @@ func TestPublishOnASlowClockIsNotDatedBeforeTheJoin(t *testing.T) {
 			if err := libp2ptransport.VerifyHistoricalMessage(node.session.group, message, time.Now()); (err == nil) != c.afterJoin {
 				t.Errorf("a node catching up says %v, want accepted: %t", err, c.afterJoin)
 			}
-			// The same words again are another message, dated later, also
-			// after a restart has forgotten the last date.
+			if warned := strings.Contains(logged.String(), "clock is too far behind its join"); warned == c.afterJoin {
+				t.Errorf("warned about the clock: %t, want %t", warned, !c.afterJoin)
+			}
+			// The same words again are another message, dated later.
 			last := resp
 			for i := range 4 {
-				if i == 2 {
-					node.session.lastMessage = 0
-				}
 				next, frame := server.publishLocalMessage(ctx, gid, []string{"chat"}, []byte("hello"))
 				if frame != nil {
 					t.Fatalf("publish again: %s", frame.Message)
@@ -561,7 +564,96 @@ func TestPublishOnASlowClockIsNotDatedBeforeTheJoin(t *testing.T) {
 				}
 				last = next
 			}
+			if !c.afterJoin {
+				return
+			}
+			// Leaving does not disown what the member wrote.
+			newest, err := node.runtime.store.Get(ctx, gid, last.MessageID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node.runtime.Close()
+			if code, _, stderr := runRosterCommand(t, daemonFlags(t, root, newcomer), "leave", "-group", gid.String()); code != exitOK {
+				t.Fatalf("roster leave code = %d (%s)", code, stderr)
+			}
+			left := mustOpenGroup(t, root, gid)
+			defer mustCloseGroup(t, left)
+			if left.IsMemberID(node.runtime.binding.MemberID) {
+				t.Fatal("still a member after leaving")
+			}
+			if err := libp2ptransport.VerifyHistoricalMessage(left, newest, time.Now()); err != nil {
+				t.Errorf("a node catching up after the leave refuses the last message: %v", err)
+			}
 		})
+	}
+}
+
+// Publishes that run at the same time are separate messages, also when they
+// say the same.
+func TestConcurrentPublishesOfTheSameTextAreSeparateMessages(t *testing.T) {
+	ctx := withTestContext(t)
+	node, _ := policyRuntimePair(t, ctx, daemonTestGroupID(0xbc))
+	server := node.server()
+	const publishes = 16
+	responses := make(chan *ipc.PublishResp, publishes)
+	for range publishes {
+		go func() {
+			resp, frame := server.publishLocalMessage(ctx, node.session.groupID, []string{"chat"}, []byte("hello"))
+			if frame != nil {
+				t.Errorf("publish: %s", frame.Message)
+			}
+			responses <- resp
+		}()
+	}
+	dates := map[int64]bool{}
+	ids := map[entmoot.MessageID]bool{}
+	for range publishes {
+		if resp := <-responses; resp != nil {
+			dates[resp.TimestampMS] = true
+			ids[resp.MessageID] = true
+		}
+	}
+	if len(dates) != publishes || len(ids) != publishes {
+		t.Fatalf("%d publishes gave %d dates and %d messages", publishes, len(dates), len(ids))
+	}
+}
+
+// A clock that ran fast left a message dated ahead. Once it is corrected, new
+// messages are dated by it again: following the old one would date them where
+// a node with a slightly slower clock refuses them.
+func TestPublishAfterAFastClockIsCorrectedIsDatedNow(t *testing.T) {
+	ctx := withTestContext(t)
+	node, _ := policyRuntimePair(t, ctx, daemonTestGroupID(0xbd))
+	gid := node.session.groupID
+	author, _ := node.session.group.MemberInfoByID(node.runtime.binding.MemberID)
+	signer, err := signing.NewLocalSigner(author, node.identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := node.session.group.Canonical().ID
+	early, err := signing.SignMessage(ctx, signer, entmoot.Message{
+		Version: 2, GroupID: gid, Author: author, Timestamp: time.Now().Add(time.Minute).UnixMilli(),
+		RosterHead: &head, Topics: []string{"chat"}, Content: []byte("early"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.runtime.store.Put(ctx, gid, early); err != nil {
+		t.Fatal(err)
+	}
+	var last int64
+	for i := range 3 {
+		resp, frame := node.server().publishLocalMessage(ctx, gid, []string{"chat"}, []byte("hello"))
+		if frame != nil {
+			t.Fatalf("publish: %s", frame.Message)
+		}
+		if resp.TimestampMS >= early.Timestamp {
+			t.Fatalf("message %d follows the one dated a minute ahead", i)
+		}
+		if resp.TimestampMS <= last {
+			t.Fatalf("message %d is not dated after the one before it", i)
+		}
+		last = resp.TimestampMS
 	}
 }
 
@@ -570,6 +662,14 @@ type policyRuntimeNode struct {
 	session  *groupSession
 	host     host.Host
 	identity *keystore.Identity
+}
+
+// server is the part of the node's control socket that publishes.
+func (n *policyRuntimeNode) server() *ipcServer {
+	return &ipcServer{
+		memberID: n.runtime.binding.MemberID, peerID: n.host.ID().String(),
+		identity: n.identity, runtime: n.runtime, store: n.runtime.store,
+	}
 }
 
 func startPolicyRuntimeNode(t *testing.T, ctx context.Context, root string, identity *keystore.Identity, gid entmoot.GroupID) *policyRuntimeNode {
