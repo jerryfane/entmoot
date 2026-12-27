@@ -28,6 +28,7 @@ import (
 )
 
 func TestThreePeerGossipSubPersistsAndEmitsOnce(t *testing.T) {
+	setLateSubscriptionGrace(t, time.Hour) // the test waits for the subscriptions itself
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	identities := []*keystore.Identity{mustIdentity(t), mustIdentity(t), mustIdentity(t)}
@@ -39,11 +40,6 @@ func TestThreePeerGossipSubPersistsAndEmitsOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer hosts[i].Close()
-	}
-	for i := 1; i < len(hosts); i++ {
-		if err := hosts[i].Connect(ctx, peer.AddrInfo{ID: hosts[0].ID(), Addrs: hosts[0].Addrs()}); err != nil {
-			t.Fatal(err)
-		}
 	}
 	groupID, group := mustOpenGroup(t, identities[0], identities[1], identities[2])
 	stores := []store.MessageStore{storetest.New(t), storetest.New(t), storetest.New(t)}
@@ -58,7 +54,13 @@ func TestThreePeerGossipSubPersistsAndEmitsOnce(t *testing.T) {
 		}
 		defer groups[i].Close()
 	}
-	time.Sleep(1500 * time.Millisecond)
+	for i := 1; i < len(hosts); i++ {
+		if err := hosts[i].Connect(ctx, peer.AddrInfo{ID: hosts[0].ID(), Addrs: hosts[0].Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForMesh(t, groups[0], 2)
+	waitForMesh(t, groups[1], 1)
 	message := signedLiveMessage(t, identities[0], group, groupID, 10_000, "valid")
 	tampered := message
 	tampered.Content = []byte("malformed variant")
@@ -170,6 +172,7 @@ func TestUnauthorizedPeerCannotJoinAuthorizedTopic(t *testing.T) {
 }
 
 func TestSharedRouterCarriesMultipleGroups(t *testing.T) {
+	setLateSubscriptionGrace(t, time.Hour) // the test waits for the subscriptions itself
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	identities := []*keystore.Identity{mustIdentity(t), mustIdentity(t)}
@@ -211,7 +214,7 @@ func TestSharedRouterCarriesMultipleGroups(t *testing.T) {
 	if err := hosts[1].Connect(ctx, peer.AddrInfo{ID: hosts[0].ID(), Addrs: hosts[0].Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
+	waitForMesh(t, groups[0][0], len(specs))
 	for index, spec := range specs {
 		message := signedLiveMessage(t, identities[0], spec.group, spec.id, time.Now().UnixMilli(), spec.label)
 		if _, err := groups[0][index].Publish(ctx, message); err != nil {
@@ -427,6 +430,15 @@ func TestNonFounderMemberPublishesWithoutAnyOtherAuthority(t *testing.T) {
 	if err := VerifyLiveMessage(group, message, time.Now()); err == nil {
 		t.Fatal("removed member still authorised to publish")
 	}
+}
+
+// waitForMesh waits until group's router has want peers in its topics' meshes.
+// GossipSub sends a message only to those, so a peer still missing when one is
+// published gets it late, or in a test without history sync never.
+func waitForMesh(t *testing.T, group *LiveGroup, want int) {
+	t.Helper()
+	stats := group.router.stats
+	waitUntil(t, "the node's peers are in its mesh", func() bool { return int(stats.grafts.Load())-int(stats.prunes.Load()) == want })
 }
 
 func waitForStoredMessage(t *testing.T, ctx context.Context, messageStore store.MessageStore, groupID entmoot.GroupID, messageID entmoot.MessageID) {

@@ -24,6 +24,7 @@ import (
 // node, 2026-11-17: ~35 s, after which the page's subscription was gone and it
 // got no live messages for the rest of its session).
 func TestReloadedWebRTCPageReceivesLiveMessages(t *testing.T) {
+	setLateSubscriptionGrace(t, time.Hour) // its reconnect must not hide a reload that fails
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	nodeIdentity, pageIdentity := mustIdentity(t), mustIdentity(t)
@@ -66,6 +67,7 @@ func TestReloadedWebRTCPageReceivesLiveMessages(t *testing.T) {
 	}
 
 	firstHost, firstPage := openPage()
+	waitForMesh(t, nodeGroup, 1)
 	before := signedLiveMessage(t, nodeIdentity, group, groupID, 10_000, "before reload")
 	if _, err := nodeGroup.Publish(ctx, before); err != nil {
 		t.Fatal(err)

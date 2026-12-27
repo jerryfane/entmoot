@@ -142,7 +142,7 @@ func TestFeedDeliversMatchingLiveMessagesAndFollowsUpdates(t *testing.T) {
 	if frame := feed.next(); !frame.OK || frame.Version != 1 {
 		t.Fatalf("open answered %+v", frame)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	waitForMesh(t, publisherLive, 1)
 	timestamp := time.Now().UnixMilli()
 	publish := func(content string, topics ...string) {
 		t.Helper()
@@ -321,7 +321,7 @@ func TestFeedOnlyClientPublishesThroughNode(t *testing.T) {
 	if frame := feed.next(); !frame.OK {
 		t.Fatalf("open answered %+v", frame)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	waitForMesh(t, nodeLive, 1)
 	message := signedTopicMessage(t, clientID, group, groupID, time.Now().UnixMilli(), "hello from a feed client", "world/hello/1,1")
 	payload, err := json.Marshal(message)
 	if err != nil {
