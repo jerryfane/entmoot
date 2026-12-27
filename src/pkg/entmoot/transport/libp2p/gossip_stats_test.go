@@ -53,6 +53,7 @@ func TestGossipStatsCountsDropsAndControlIDs(t *testing.T) {
 }
 
 func TestGossipStatsCountsRealGossip(t *testing.T) {
+	setLateSubscriptionGrace(t, time.Hour) // the test waits for the subscriptions itself
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	sender, receiver := mustIdentity(t), mustIdentity(t)
@@ -86,7 +87,7 @@ func TestGossipStatsCountsRealGossip(t *testing.T) {
 	if err := hosts[1].Connect(ctx, peer.AddrInfo{ID: hosts[0].ID(), Addrs: hosts[0].Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
+	waitForMesh(t, lives[0], 1)
 	message := signedLiveMessage(t, sender, group, groupID, time.Now().UnixMilli(), "counted")
 	if _, err := lives[0].Publish(ctx, message); err != nil {
 		t.Fatal(err)

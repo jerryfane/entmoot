@@ -35,6 +35,7 @@ func (s *stalledStore) Put(ctx context.Context, groupID entmoot.GroupID, message
 // to OnIngest once committed. A relay whose store stalls therefore no longer
 // stalls the members behind it.
 func TestLiveCommitWindowRelaysWithoutWaitingForTheStore(t *testing.T) {
+	setLateSubscriptionGrace(t, time.Hour) // the test waits for the subscriptions itself
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	identities := []*keystore.Identity{mustIdentity(t), mustIdentity(t), mustIdentity(t)}
@@ -46,13 +47,6 @@ func TestLiveCommitWindowRelaysWithoutWaitingForTheStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer hosts[i].Close()
-	}
-	// A line: the publisher and the far member reach each other only
-	// through the relay.
-	for _, i := range []int{0, 2} {
-		if err := hosts[i].Connect(ctx, peer.AddrInfo{ID: hosts[1].ID(), Addrs: hosts[1].Addrs()}); err != nil {
-			t.Fatal(err)
-		}
 	}
 	groupID, group := mustOpenGroup(t, identities[0], identities[1], identities[2])
 	relayStore := &stalledStore{MessageStore: storetest.New(t), release: make(chan struct{})}
@@ -72,7 +66,15 @@ func TestLiveCommitWindowRelaysWithoutWaitingForTheStore(t *testing.T) {
 		}
 		defer groups[i].Close()
 	}
-	time.Sleep(1500 * time.Millisecond)
+	// A line: the publisher and the far member reach each other only
+	// through the relay.
+	for _, i := range []int{0, 2} {
+		if err := hosts[i].Connect(ctx, peer.AddrInfo{ID: hosts[1].ID(), Addrs: hosts[1].Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForMesh(t, groups[0], 1)
+	waitForMesh(t, groups[1], 2)
 
 	const count = 5
 	messages := make([]entmoot.Message, count)
@@ -106,6 +108,7 @@ func TestLiveCommitWindowRelaysWithoutWaitingForTheStore(t *testing.T) {
 // Closing a group stores what its current window accepted, so a shutdown
 // does not drop messages this node already relayed.
 func TestLiveCommitWindowStoresTheLastWindowOnClose(t *testing.T) {
+	setLateSubscriptionGrace(t, time.Hour) // the test waits for the subscriptions itself
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	identities := []*keystore.Identity{mustIdentity(t), mustIdentity(t)}
@@ -117,9 +120,6 @@ func TestLiveCommitWindowStoresTheLastWindowOnClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer hosts[i].Close()
-	}
-	if err := hosts[1].Connect(ctx, peer.AddrInfo{ID: hosts[0].ID(), Addrs: hosts[0].Addrs()}); err != nil {
-		t.Fatal(err)
 	}
 	groupID, group := mustOpenGroup(t, identities[0], identities[1])
 	stores := []store.MessageStore{storetest.New(t), storetest.New(t)}
@@ -143,7 +143,10 @@ func TestLiveCommitWindowStoresTheLastWindowOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	if err := hosts[1].Connect(ctx, peer.AddrInfo{ID: hosts[0].ID(), Addrs: hosts[0].Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	waitForMesh(t, publisher, 1)
 	message := signedLiveMessage(t, identities[0], group, groupID, 10_000, "last")
 	if _, err := publisher.Publish(ctx, message); err != nil {
 		t.Fatal(err)
