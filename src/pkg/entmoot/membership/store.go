@@ -593,7 +593,7 @@ func storeAsDeltas(ctx context.Context, db *sql.DB, checkpoints map[entmoot.Rost
 		return fmt.Errorf("membership: commit conversion: %w", err)
 	}
 	for _, raw := range converted {
-		verified.added = append(verified.added, verifiedDigest(deltaRow, raw))
+		verified.remember(deltaRow, raw)
 	}
 	return nil
 }
@@ -629,10 +629,16 @@ func shrinkStore(ctx context.Context, db *sql.DB) error {
 	if unused*4 <= pages {
 		return nil
 	}
-	for _, statement := range []string{`VACUUM;`, `PRAGMA wal_checkpoint(TRUNCATE);`} {
-		if _, err := db.ExecContext(ctx, statement); err != nil {
-			return fmt.Errorf("membership: shrink store: %w", err)
-		}
+	if _, err := db.ExecContext(ctx, `VACUUM;`); err != nil {
+		return fmt.Errorf("membership: shrink store: %w", err)
+	}
+	// A reader that is in the way is reported in the row, not as an error.
+	var busy, logged, moved int
+	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`).Scan(&busy, &logged, &moved); err != nil {
+		return fmt.Errorf("membership: shrink store: %w", err)
+	}
+	if busy != 0 {
+		return errors.New("membership: shrink store: another process is reading it, so the files shrink at a later checkpoint")
 	}
 	return nil
 }
