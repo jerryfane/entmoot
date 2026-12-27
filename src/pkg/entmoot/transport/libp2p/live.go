@@ -165,7 +165,7 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 	}
 	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: stale, stats: stats, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
 	h.SetStreamHandler(FeedProtocol, router.handleFeed)
-	go router.resyncLoop(routerCtx, resyncInterval)
+	go router.resyncLoop(routerCtx, resyncInterval, identifyGrace)
 	return router, nil
 }
 

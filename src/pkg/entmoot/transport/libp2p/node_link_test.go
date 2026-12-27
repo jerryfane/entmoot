@@ -107,7 +107,7 @@ func TestLostSubscriptionIsRepaired(t *testing.T) {
 	}
 }
 
-// livePair is two connected nodes of one group, node 1 having dialled node 0.
+// livePair is two nodes of one group; node 1 dials node 0.
 type livePair struct {
 	identities []*keystore.Identity
 	groupID    entmoot.GroupID
@@ -117,7 +117,8 @@ type livePair struct {
 	lives      []*LiveGroup
 }
 
-func mustLivePair(t *testing.T, ctx context.Context, listen string) *livePair {
+// mustUnconnectedPair returns the two nodes before they connect.
+func mustUnconnectedPair(t *testing.T, ctx context.Context, listen string) *livePair {
 	t.Helper()
 	pair := &livePair{identities: []*keystore.Identity{mustIdentity(t), mustIdentity(t)}}
 	pair.groupID, pair.group = mustOpenGroup(t, pair.identities[0], pair.identities[1])
@@ -143,6 +144,13 @@ func mustLivePair(t *testing.T, ctx context.Context, listen string) *livePair {
 		}
 		pair.hosts, pair.routers, pair.lives = append(pair.hosts, h), append(pair.routers, router), append(pair.lives, live)
 	}
+	return pair
+}
+
+// mustLivePair returns the two nodes connected and subscribed to each other.
+func mustLivePair(t *testing.T, ctx context.Context, listen string) *livePair {
+	t.Helper()
+	pair := mustUnconnectedPair(t, ctx, listen)
 	if err := pair.hosts[1].Connect(ctx, peer.AddrInfo{ID: pair.hosts[0].ID(), Addrs: pair.hosts[0].Addrs()}); err != nil {
 		t.Fatal(err)
 	}

@@ -23,7 +23,9 @@ import (
 //     know the peer as a member yet;
 //   - pubsub dropped it: when the stream or the older of two connections to a
 //     peer dies, it clears what the peer announced on the live one (upstream
-//     issue 734).
+//     issue 734);
+//   - Identify failed: libp2p tries it once per connection, and pubsub opens
+//     its stream to a peer only after it, so neither side gets messages.
 //
 // A browser resubscribes by itself; between nodes nothing else repairs it. So
 // the router notes what each peer announced and, on a timer, restarts its
@@ -49,6 +51,11 @@ const (
 // resyncInterval is how often the router looks for announced subscriptions it
 // should hold and does not. A variable so tests can shorten it.
 var resyncInterval = 10 * time.Second
+
+// identifyGrace is the age from which a connection without an Identify answer
+// will not get one: libp2p gives up after 5 s. A variable so tests can shorten
+// it.
+var identifyGrace = 10 * time.Second
 
 // lateSubscriptionGrace is how long after adding a group the router waits for
 // its members' subscriptions before restarting the session with those it does
@@ -154,7 +161,15 @@ func isNative(h host.Host, p peer.ID) bool {
 	return identifiedWith(h, p, MembershipProtocol)
 }
 
-func (r *LiveRouter) resyncLoop(ctx context.Context, every time.Duration) {
+// identifyOverdue reports whether every connection to p is at least grace old,
+// so that none can still be waiting for its Identify answer.
+func identifyOverdue(h host.Host, p peer.ID, grace time.Duration) bool {
+	return !slices.ContainsFunc(h.Network().ConnsToPeer(p), func(conn network.Conn) bool {
+		return time.Since(conn.Stat().Opened) < grace
+	})
+}
+
+func (r *LiveRouter) resyncLoop(ctx context.Context, every, grace time.Duration) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
@@ -162,27 +177,33 @@ func (r *LiveRouter) resyncLoop(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			r.resyncAnnounced(ctx)
+			r.resyncAnnounced(ctx, grace)
 		}
 	}
 }
 
-// resyncAnnounced restarts the session with each connected native peer that
-// announced a subscription this node accepts and does not hold.
-func (r *LiveRouter) resyncAnnounced(ctx context.Context) {
+// resyncAnnounced restarts the session with each connected peer that announced
+// a subscription this node accepts and does not hold, unless it is known to be
+// a browser. One whose Identify failed may be either; a browser reconnects by
+// itself.
+func (r *LiveRouter) resyncAnnounced(ctx context.Context, grace time.Duration) {
 	announced := r.filter.announced
 	for p, topics := range announced.snapshot() {
 		if r.host.Network().Connectedness(p) != network.Connected {
 			announced.drop(p)
 			continue
 		}
-		if !isNative(r.host, p) {
+		native := isNative(r.host, p)
+		if !native {
 			// Browsers would fill the notes; a peer whose Identify is still to
 			// come may be a node.
 			if IdentifiedWithout(r.host, p, MembershipProtocol) {
 				announced.drop(p)
+				continue
 			}
-			continue
+			if !identifyOverdue(r.host, p, grace) {
+				continue
+			}
 		}
 		restart := false
 		for topic, wasMissing := range topics {
@@ -195,7 +216,7 @@ func (r *LiveRouter) resyncAnnounced(ctx context.Context) {
 		}
 		if restart && announced.claimRestart(p, time.Now()) {
 			slog.Warn("libp2p: a peer's subscription was lost or refused, restarting the connection",
-				slog.String("peer_id", p.String()))
+				slog.String("peer_id", p.String()), slog.Bool("known_node", native))
 			go r.restartSession(ctx, p)
 		}
 	}
