@@ -20,8 +20,8 @@ func TestOpenWaitsForTheSwitchToWAL(t *testing.T) {
 	if _, err := other.Exec(`CREATE TABLE a (x); INSERT INTO a VALUES (1); BEGIN; SELECT * FROM a;`); err != nil {
 		t.Fatal(err)
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(100)&_pragma=journal_mode(WAL)"
-	direct, err := sql.Open("sqlite", dsn)
+	dsn := "file:" + path + "?_pragma=busy_timeout(100)"
+	direct, err := sql.Open("sqlite", dsn+"&_pragma=journal_mode(WAL)")
 	if err != nil {
 		t.Fatal(err)
 	}

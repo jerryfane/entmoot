@@ -1612,7 +1612,6 @@ func openGroupDB(groupsDir string, groupID entmoot.GroupID) (*sql.DB, error) {
 func openSQLiteDB(dbPath string) (*sql.DB, error) {
 	q := url.Values{}
 	q.Set("mode", "rw")
-	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
 	dsn := "file:" + dbPath + "?" + q.Encode()
