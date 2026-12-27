@@ -25,7 +25,10 @@ func TestConnectionToAKilledNodeIsReplaced(t *testing.T) {
 	defer func() { dialedConnCheckInterval, dialedConnAnswerTimeout = every, timeout }()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	pair, old := mustKilledPair(t, ctx, nil)
+	// Earlier restarts that did not help must not hold this one up.
+	pair, old := mustKilledPair(t, ctx, func(pair *livePair) {
+		setLastRestart(pair.routers[1], pair.hosts[0].ID(), sessionRestartInterval, maxSessionRestartInterval)
+	})
 	waitUntil(t, "the dead connection is closed", old.IsClosed)
 	waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
 	pair.mustDeliverBothWays(t, ctx)

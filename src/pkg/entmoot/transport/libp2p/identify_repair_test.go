@@ -100,7 +100,7 @@ func TestSessionRestartsBackOff(t *testing.T) {
 	restart := func(after time.Duration, want bool) {
 		t.Helper()
 		now = now.Add(after)
-		if got := subs.claimRestart(p, now); got != want {
+		if got := subs.claimRestart(p, now, false); got != want {
 			t.Fatalf("restart allowed = %v, want %v", got, want)
 		}
 	}
@@ -111,6 +111,61 @@ func TestSessionRestartsBackOff(t *testing.T) {
 	}
 	restart(20*time.Minute, true)
 	restart(time.Minute, true)
+}
+
+// A session seen working needs no longer wait before its next restart, such as
+// for the next group this node adds.
+func TestRestartWaitEndsOnceTheSessionWorks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pair := mustLivePair(t, ctx, "/ip4/127.0.0.1/tcp/0")
+	waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
+	router, p := pair.routers[0], pair.hosts[1].ID()
+	setLastRestart(router, p, 90*time.Second, 10*time.Minute)
+	router.resyncAnnounced(ctx, 0)
+	if !router.filter.announced.claimRestart(p, time.Now(), false) {
+		t.Fatal("a working session still has to wait")
+	}
+}
+
+// A group added right after a restart gets no restart of its own at once. The
+// subscription its member announced earlier must not stay lost.
+func TestGroupAddedRightAfterARestartIsRepaired(t *testing.T) {
+	interval := resyncInterval
+	resyncInterval = 200 * time.Millisecond
+	defer func() { resyncInterval = interval }()
+	setLateSubscriptionGrace(t, 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	pair := mustUnconnectedPair(t, ctx, "/ip4/127.0.0.1/tcp/0")
+	local, remote := pair.hosts[0], pair.hosts[1]
+	if err := pair.lives[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the remote node announces its groups", func() bool {
+		return slices.ContainsFunc(local.Network().ConnsToPeer(remote.ID()), hasPubsubReader)
+	})
+	time.Sleep(300 * time.Millisecond)
+	local.Peerstore().AddAddrs(remote.ID(), remote.Addrs(), time.Hour)
+	setLastRestart(pair.routers[0], remote.ID(), sessionRestartInterval-2*time.Second, sessionRestartInterval)
+	live, err := pair.routers[0].AddGroup(ctx, LiveConfig{Host: local, GroupID: pair.groupID, Group: pair.group, Store: storetest.New(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair.lives[0] = live
+	waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
+	pair.mustDeliverBothWays(t, ctx)
+}
+
+// setLastRestart makes r believe that it restarted the session with p ago
+// before now, and that the next restart has to wait for wait after that.
+func setLastRestart(r *LiveRouter, p peer.ID, ago, wait time.Duration) {
+	r.filter.announced.mu.Lock()
+	defer r.filter.announced.mu.Unlock()
+	r.filter.announced.restarted[p] = sessionRestart{at: time.Now().Add(-ago), wait: wait}
 }
 
 // failFirstIdentify makes h fail Identify on its first connection and answer on
