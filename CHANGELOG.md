@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- After one of two nodes connected over webrtc-direct restarts, live messages
+  pass between them again within about a minute at most. When the restarted
+  node's goodbye was lost, the other kept using the dead connection, for up to
+  8 minutes on the live lobby.
+- A node that stops closes its connections before its sockets, so that its
+  peers learn of it at once.
+
 ## [1.5.123] - 2026-12-27
 
 ### Fixed

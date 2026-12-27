@@ -120,31 +120,40 @@ type livePair struct {
 // mustUnconnectedPair returns the two nodes before they connect.
 func mustUnconnectedPair(t *testing.T, ctx context.Context, listen string) *livePair {
 	t.Helper()
-	pair := &livePair{identities: []*keystore.Identity{mustIdentity(t), mustIdentity(t)}}
+	pair := &livePair{
+		identities: []*keystore.Identity{mustIdentity(t), mustIdentity(t)},
+		hosts:      make([]host.Host, 2), routers: make([]*LiveRouter, 2), lives: make([]*LiveGroup, 2),
+	}
 	pair.groupID, pair.group = mustOpenGroup(t, pair.identities[0], pair.identities[1])
-	for _, identity := range pair.identities {
-		h, _, err := NewConfiguredHost(ctx, identity, HostConfig{ListenAddrs: []string{listen}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = h.Close() })
-		router, err := NewLiveRouter(ctx, h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = router.Close() })
-		messages := storetest.New(t)
-		live, err := router.AddGroup(ctx, LiveConfig{Host: h, GroupID: pair.groupID, Group: pair.group, Store: messages})
-		if err != nil {
-			t.Fatal(err)
-		}
-		server := &SyncServer{Host: h, Store: messages, Group: func(id entmoot.GroupID) (*membership.Group, bool) { return pair.group, id == pair.groupID }}
-		if err := server.Install(); err != nil {
-			t.Fatal(err)
-		}
-		pair.hosts, pair.routers, pair.lives = append(pair.hosts, h), append(pair.routers, router), append(pair.lives, live)
+	for i := range pair.identities {
+		pair.mustStart(t, ctx, i, listen)
 	}
 	return pair
+}
+
+// mustStart starts node i, or a new run of it.
+func (p *livePair) mustStart(t *testing.T, ctx context.Context, i int, listen string) {
+	t.Helper()
+	h, _, err := NewConfiguredHost(ctx, p.identities[i], HostConfig{ListenAddrs: []string{listen}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	router, err := NewLiveRouter(ctx, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+	messages := storetest.New(t)
+	live, err := router.AddGroup(ctx, LiveConfig{Host: h, GroupID: p.groupID, Group: p.group, Store: messages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &SyncServer{Host: h, Store: messages, Group: func(id entmoot.GroupID) (*membership.Group, bool) { return p.group, id == p.groupID }}
+	if err := server.Install(); err != nil {
+		t.Fatal(err)
+	}
+	p.hosts[i], p.routers[i], p.lives[i] = h, router, live
 }
 
 // mustLivePair returns the two nodes connected and subscribed to each other.
