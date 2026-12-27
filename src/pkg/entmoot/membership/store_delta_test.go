@@ -195,6 +195,40 @@ func TestClaimWriterConvertsAStoreOfWholeCheckpoints(t *testing.T) {
 	}
 }
 
+// While another process reads, the conversion still happens, and that the files
+// could not shrink yet is reported.
+func TestShrinkingBesideAReaderIsReported(t *testing.T) {
+	f := threeCheckpoints(t)
+	want := encodedCheckpoints(t, f.group)
+	f.storeWhole(t)
+	reader, err := Open(f.root, f.groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	tx, err := reader.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM membership_checkpoints;`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := storeAsDeltas(ctx, f.group.db, f.group.checkpoints, &verifiedRows{}); err != nil {
+		t.Fatal(err)
+	}
+	f.requireStored(t, 1, 2, deltaSchemaVersion)
+	if err := shrinkStore(ctx, f.group.db); err == nil {
+		t.Fatal("a reader kept the files from shrinking, and nothing was reported")
+	}
+	if err := f.reopen(t); err != nil {
+		t.Fatal(err)
+	}
+	requireSameCheckpoints(t, f.group, want)
+}
+
 // A conversion that fails half-way leaves the store as it was, does not keep
 // the node from starting, and is made up for later.
 func TestFailedConversionLeavesTheStoreAsItWas(t *testing.T) {

@@ -69,6 +69,12 @@ func (v *verifiedRows) load(ctx context.Context, db *sql.DB) error {
 	return rows.Err()
 }
 
+// remember counts a row as passed without a check: for one made from rows that
+// passed in this Open.
+func (v *verifiedRows) remember(kind string, raw []byte) {
+	v.added = append(v.added, verifiedDigest(kind, raw))
+}
+
 // check runs verify unless a row of this kind with these bytes passed before.
 func (v *verifiedRows) check(kind string, raw []byte, verify func() error) error {
 	digest := verifiedDigest(kind, raw)
