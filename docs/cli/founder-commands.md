@@ -119,9 +119,10 @@ Authority:
   remove or ban an admin. A plain `remove` is recoverable — a later join
   re-admits the member — while `ban` bars rejoining.
 - `unban`: founder only.
-- `leave`: any member, about itself. No admin is involved. After the clock was
-  set back it can wait up to 4 minutes, so that the leave is dated after the
-  member's own last message.
+- `leave`: any member, about itself. No admin is involved. The leave is dated
+  after the member's own last message. If that one is more than a minute ahead
+  of the clock, because the clock was set back, the command refuses with exit
+  code 1 and says when to try again.
 - `checkpoint`: the founder, or a delegated admin the **current canonical
   checkpoint already names**. It signs a checkpoint now instead of waiting for
   the cadence, and retires the records it folds in. It signs even when nothing

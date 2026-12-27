@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -272,10 +273,10 @@ func TestRosterLeaveRemovesTheCallerWithoutAnAdmin(t *testing.T) {
 	}
 }
 
-// A clock set back by minutes leaves the member's last message far ahead. The
-// leave is dated after it, but only once that is near enough that whoever joins
-// after the leave can still date messages after their own join.
-func TestRosterLeaveWaitsToFollowAMessageFromBeforeTheClockWasSetBack(t *testing.T) {
+// A clock set back leaves the member's last message ahead. The leave is dated
+// after it, but refused while that is so far ahead that whoever joins after the
+// leave could not date messages after their own join.
+func TestRosterLeaveFollowsAMessageFromBeforeTheClockWasSetBack(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	founder, _ := mustDaemonIdentity(t)
@@ -291,30 +292,41 @@ func TestRosterLeaveWaitsToFollowAMessageFromBeforeTheClockWasSetBack(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	sent := time.Now().Add(maxLeaveLead + 3*time.Second)
-	message, err := signing.SignMessage(ctx, signer, entmoot.Message{
-		Version: 2, GroupID: gid, Author: joinerInfo, Timestamp: sent.UnixMilli(),
-		RosterHead: &head, Topics: []string{"chat"}, Content: []byte("last words"),
-	})
-	if err != nil {
-		t.Fatal(err)
+	send := func(ahead time.Duration) (entmoot.Message, time.Time) {
+		t.Helper()
+		sent := time.Now().Add(ahead)
+		message, err := signing.SignMessage(ctx, signer, entmoot.Message{
+			Version: 2, GroupID: gid, Author: joinerInfo, Timestamp: sent.UnixMilli(),
+			RosterHead: &head, Topics: []string{"chat"}, Content: []byte("last words"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		messages, err := store.OpenSQLite(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := messages.Put(ctx, gid, message); err != nil {
+			t.Fatal(err)
+		}
+		if err := messages.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return message, sent
 	}
-	messages, err := store.OpenSQLite(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := messages.Put(ctx, gid, message); err != nil {
-		t.Fatal(err)
-	}
-	if err := messages.Close(); err != nil {
-		t.Fatal(err)
+	leave := func() (int, string) {
+		t.Helper()
+		code, _, stderr := runRosterCommand(t, daemonFlags(t, dataDir, joiner), "leave", "-group", gid.String())
+		return code, stderr
 	}
 
-	if code, _, stderr := runRosterCommand(t, daemonFlags(t, dataDir, joiner), "leave", "-group", gid.String()); code != exitOK {
-		t.Fatalf("roster leave code = %d (%s)", code, stderr)
+	message, sent := send(maxLeaveLead / 2)
+	kept := t.TempDir()
+	if err := os.CopyFS(kept, os.DirFS(dataDir)); err != nil {
+		t.Fatal(err)
 	}
-	if ahead := time.Until(sent); ahead > maxLeaveLead {
-		t.Errorf("left while the last message was still %s ahead, want at most %s", ahead, maxLeaveLead)
+	if code, stderr := leave(); code != exitOK {
+		t.Fatalf("roster leave code = %d (%s)", code, stderr)
 	}
 	group = mustOpenGroup(t, dataDir, gid)
 	defer mustCloseGroup(t, group)
@@ -323,6 +335,18 @@ func TestRosterLeaveWaitsToFollowAMessageFromBeforeTheClockWasSetBack(t *testing
 	}
 	if err := libp2ptransport.VerifyHistoricalMessage(group, message, sent); err != nil {
 		t.Errorf("a node catching up after the leave refuses the last message: %v", err)
+	}
+
+	// The same member before it left, with a message further ahead.
+	dataDir = kept
+	send(2 * maxLeaveLead)
+	if code, stderr := leave(); code != exitTransport || !strings.Contains(stderr, "try again in") {
+		t.Fatalf("roster leave after a message far ahead: code = %d (%s), want %d", code, stderr, exitTransport)
+	}
+	still := mustOpenGroup(t, dataDir, gid)
+	defer mustCloseGroup(t, still)
+	if !still.IsMemberID(*joinerInfo.MemberID) {
+		t.Fatal("left although the command refused")
 	}
 }
 

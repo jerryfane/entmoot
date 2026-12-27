@@ -9,10 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `roster leave` on a machine whose clock was set back waits, at most 4
-  minutes, instead of dating the leave that far ahead. Everybody who joined
-  after such a leave was dated ahead too, and nodes that caught up later
-  refused the newcomer's first messages.
+- `roster leave` on a machine whose clock was set back refuses, and says when to
+  try again, instead of dating the leave minutes ahead. Everybody who joined
+  after such a leave was dated ahead too, and nodes that caught up later refused
+  the newcomer's first messages.
 
 ### Changed
 
