@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.124] - 2026-12-27
+
 ### Fixed
 
 - After one of two nodes connected over webrtc-direct restarts, live messages
