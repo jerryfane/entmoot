@@ -92,7 +92,7 @@ func newMemberConnectFixture(t *testing.T, opts memberConnectOptions) *memberCon
 	}
 
 	st := storetest.New(t)
-	msg, err := buildESPSignedMessage(context.Background(), f.member, f.gid, f.rosterHead(f.gid), []string{"general"}, []byte("hello from the moot"), time.Now())
+	msg, err := signMessageAt(context.Background(), f.member, f.gid, f.rosterHead(f.gid), []string{"general"}, []byte("hello from the moot"), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -649,7 +649,7 @@ func TestESPMemberConnectPublishOnlyAsBoundMember(t *testing.T) {
 	resp := f.mustConnect(f.member, devicePriv, f.gid)
 	head := f.rosterHead(f.gid)
 	publish := func(author *keystore.Identity, gid entmoot.GroupID) *httptest.ResponseRecorder {
-		msg, err := buildESPSignedMessage(context.Background(), author, gid, head, []string{"general"}, []byte("relayed"), time.Now())
+		msg, err := signMessageAt(context.Background(), author, gid, head, []string{"general"}, []byte("relayed"), time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}

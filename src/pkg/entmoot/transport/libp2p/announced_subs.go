@@ -44,9 +44,10 @@ import (
 
 const (
 	// maxAnnouncedTopicsPerPeer and maxAnnouncingPeers bound what the filter
-	// notes; it notes only the groups this node has.
+	// notes; it notes only the groups this node has. There is room for every
+	// peer that can connect, or the notes of some would be dropped.
 	maxAnnouncedTopicsPerPeer = 64
-	maxAnnouncingPeers        = 1024
+	maxAnnouncingPeers        = MaxConnectionsCeiling
 	// sessionRestartInterval is the least time between two restarts of the
 	// session with one peer. It doubles, up to maxSessionRestartInterval, while
 	// restarts do not help: each one cuts off what else the connection carries.

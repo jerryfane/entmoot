@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"maps"
 	"os"
@@ -463,12 +464,9 @@ func (g *Group) RemovedAt(ids []entmoot.MemberID, self entmoot.MemberID) map[ent
 	for _, rec := range g.history {
 		covered = append(covered, rec)
 	}
-	// The canonical chain, newest first. A checkpoint is never changed once
-	// stored, so sharing it outside the lock is safe.
-	var chain []Checkpoint
-	for cp, ok := g.checkpoints[g.canonicalID]; ok && len(chain) <= len(g.checkpoints); cp, ok = g.checkpoints[cp.Previous] {
-		chain = append(chain, cp)
-	}
+	// A checkpoint is never changed once stored, so sharing it outside the
+	// lock is safe.
+	chain := slices.Collect(g.canonicalChainLocked())
 	appliedAt := maps.Clone(g.removalAppliedAt)
 	departedAt := maps.Clone(g.departedAt)
 	g.mu.RUnlock()
@@ -796,7 +794,7 @@ func (g *Group) checkpointsSinceLocked(sequence uint64) []Checkpoint {
 		}
 	}
 	chain := make(map[entmoot.RosterEntryID]struct{}, len(g.checkpoints))
-	for cp, ok := g.checkpoints[g.canonicalID]; ok && len(chain) < len(g.checkpoints); cp, ok = g.checkpoints[cp.Previous] {
+	for cp := range g.canonicalChainLocked() {
 		chain[cp.ID] = struct{}{}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1244,11 +1242,21 @@ func (g *Group) AuthorTime(id entmoot.MemberID, checkpoint entmoot.RosterEntryID
 	return nowMS
 }
 
+// canonicalChainLocked yields the retained canonical chain, newest first.
+func (g *Group) canonicalChainLocked() iter.Seq[Checkpoint] {
+	return func(yield func(Checkpoint) bool) {
+		cp, ok := g.checkpoints[g.canonicalID]
+		for n := 0; ok && n < len(g.checkpoints) && yield(cp); n++ {
+			cp, ok = g.checkpoints[cp.Previous]
+		}
+	}
+}
+
 // chainFromLocked returns the canonical chain from a retained checkpoint to the
 // canonical one, oldest first. A checkpoint off that chain stands alone.
 func (g *Group) chainFromLocked(from entmoot.RosterEntryID) []Checkpoint {
 	var reversed []Checkpoint
-	for cp, ok := g.checkpoints[g.canonicalID]; ok && len(reversed) <= len(g.checkpoints); cp, ok = g.checkpoints[cp.Previous] {
+	for cp := range g.canonicalChainLocked() {
 		reversed = append(reversed, cp)
 		if cp.ID == from {
 			slices.Reverse(reversed)
