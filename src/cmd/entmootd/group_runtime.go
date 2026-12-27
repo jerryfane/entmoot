@@ -119,9 +119,9 @@ type groupSession struct {
 	// peerTurn is where the next membership round starts among the members it
 	// has no connection to (see membershipPeersUpTo).
 	peerTurn atomic.Int64
-	// reconciler wakes reconcileInvites, the session's worker that keeps the
-	// invites this node issued in line with the group's membership.
-	reconciler *inviteReconciler
+	// reconciler wakes reconcileMembership, the session's worker that brings
+	// held messages and issued invites in line with the group's membership.
+	reconciler *membershipReconciler
 }
 
 // windowState is what fillWindows and signWindows remember.
@@ -387,7 +387,7 @@ func (r *groupRuntime) AddLocalGroup(ctx context.Context, groupID entmoot.GroupI
 		return nil, false, err
 	}
 	group.SetLogger(r.logger)
-	reconciler := newInviteReconciler()
+	reconciler := newMembershipReconciler()
 	group.SetChangeHook(reconciler.signal)
 	if err := r.validateLocalMembership(group); err != nil {
 		_ = group.Close()
@@ -440,7 +440,7 @@ func (r *groupRuntime) AddLocalGroup(ctx context.Context, groupID entmoot.GroupI
 	}
 	r.sessions[groupID] = session
 	r.mu.Unlock()
-	go r.reconcileInvites(session)
+	go r.reconcileMembership(session)
 	go r.maintainGroup(sessionCtx, session)
 	return session, true, nil
 }
@@ -684,10 +684,6 @@ func (r *groupRuntime) maintainGroup(ctx context.Context, session *groupSession)
 			return
 		case <-membershipTicker.C:
 			r.syncMembership(ctx, session)
-			// A node that never pulls, such as the founder, still learns heads
-			// by writing them, so drain on the tick as well. It is a no-op
-			// when nothing is held.
-			r.drainHeldMessages(ctx, session)
 		case <-historyTicker.C:
 			go r.catchUp(ctx, session)
 		case <-retentionTicker.C:
@@ -805,7 +801,7 @@ const (
 func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession) {
 	defer r.signWindows(session)
 	// The backstop for anything the change hook could not wake: every
-	// round, the invites this node issued are reconciled once more.
+	// round, the worker makes one more pass.
 	session.reconciler.signal()
 	// A round that is to seal an authority change pulls from every member it
 	// can address, not the usual handful: the seal makes everything dated
@@ -855,10 +851,8 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 		r.logger.Warn("libp2p membership: this node was removed from the group",
 			slog.String("group_id", session.groupID.String()),
 			slog.String("peer_id", removed.ID.String()))
-		r.drainHeldMessages(ctx, session)
 		return
 	}
-	progressed := false
 	// full counts the members this round pulled everything from. A member
 	// that answered with only part of what it holds, or that was connected
 	// but failed or hung, or that the round ran out of time before asking,
@@ -904,7 +898,6 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 				slog.String("err", pull.err.Error()))
 		}
 		if pull.checkpoints > 0 || pull.records > 0 {
-			progressed = true
 			r.logger.Info("libp2p membership synchronized",
 				slog.String("group_id", session.groupID.String()),
 				slog.String("peer_id", remote.ID.String()),
@@ -926,10 +919,6 @@ func (r *groupRuntime) syncMembership(ctx context.Context, session *groupSession
 		if !slices.Contains(addressable, id) {
 			lagging = append(lagging, id.String())
 		}
-	}
-	if progressed {
-		// Messages held for a checkpoint we have now learned can be accepted.
-		r.drainHeldMessages(ctx, session)
 	}
 	r.sealAuthorityChanges(session, sealRound{
 		reached: reached, synced: full > 0 && !short, lagging: lagging,
@@ -964,14 +953,14 @@ func (r *groupRuntime) awaitedMembers(session *groupSession, closedSince time.Ti
 	return out
 }
 
-// inviteReconciler wakes a session's invite worker, reconcileInvites,
+// membershipReconciler wakes a session's worker, reconcileMembership,
 // whenever the group may have changed: a record or checkpoint was applied, or
 // a maintenance round came round. Signals coalesce - the worker looks at the
 // group as it is, not at what changed - so signal never blocks, a burst of
 // records costs one pass, and the order records arrived in cannot matter.
 // Nothing is done on the signalling goroutine, which may be a pull, a push,
 // or a caller holding lockESPInviteRoster while it signs a revocation.
-type inviteReconciler struct {
+type membershipReconciler struct {
 	mu        sync.Mutex
 	settled   *sync.Cond
 	requested uint64
@@ -981,14 +970,14 @@ type inviteReconciler struct {
 	done      chan struct{}
 }
 
-func newInviteReconciler() *inviteReconciler {
-	q := &inviteReconciler{wake: make(chan struct{}, 1), done: make(chan struct{})}
+func newMembershipReconciler() *membershipReconciler {
+	q := &membershipReconciler{wake: make(chan struct{}, 1), done: make(chan struct{})}
 	q.settled = sync.NewCond(&q.mu)
 	return q
 }
 
 // signal asks for a pass. It is a no-op on a nil or closed reconciler.
-func (q *inviteReconciler) signal() {
+func (q *membershipReconciler) signal() {
 	if q == nil {
 		return
 	}
@@ -1006,7 +995,7 @@ func (q *inviteReconciler) signal() {
 }
 
 // wait blocks until a pass has started after every signal so far, and ended.
-func (q *inviteReconciler) wait() {
+func (q *membershipReconciler) wait() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for q.completed < q.requested {
@@ -1016,7 +1005,7 @@ func (q *inviteReconciler) wait() {
 
 // close stops accepting signals and waits for the worker to finish the pass
 // still owed, so the group is not closed under it.
-func (q *inviteReconciler) close() {
+func (q *membershipReconciler) close() {
 	q.mu.Lock()
 	q.closed = true
 	q.mu.Unlock()
@@ -1027,11 +1016,11 @@ func (q *inviteReconciler) close() {
 	<-q.done
 }
 
-// reconcileInvites is the session's invite worker. It runs a pass whenever
-// one is owed, until the reconciler is closed and nothing is owed. A pass also
-// releases the messages held for what just changed: a join pushed here brings
-// no membership round with it.
-func (r *groupRuntime) reconcileInvites(session *groupSession) {
+// reconcileMembership is the session's worker for what follows from a changed
+// membership: it releases the messages held for the change, then revokes the
+// invites the change ended. It runs a pass whenever one is owed, until the
+// reconciler is closed and nothing is owed.
+func (r *groupRuntime) reconcileMembership(session *groupSession) {
 	q := session.reconciler
 	defer close(q.done)
 	for {
@@ -1675,11 +1664,11 @@ func (r *groupRuntime) connectedMembers(group *membership.Group) []entmoot.NodeI
 	return out
 }
 
-// drainHeldMessages releases messages that were held for a checkpoint this node
-// has now learned. Every path that advances a session's membership calls it: a
-// checkpoint learned through a join or an ESP change releases held messages
-// exactly as a pull does. A message the updated membership still refuses is
-// dropped and counted: silence there would hide a message that never arrives.
+// drainHeldMessages releases messages that were held for a checkpoint or an
+// author this node has now learned. Only reconcileMembership calls it, so it
+// runs however the membership came to change. A message the updated membership
+// still refuses is dropped and counted: silence there would hide a message
+// that never arrives.
 func (r *groupRuntime) drainHeldMessages(ctx context.Context, session *groupSession) {
 	if session == nil || session.live == nil {
 		return

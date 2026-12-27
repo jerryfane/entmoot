@@ -682,7 +682,7 @@ func TestOpenInviteRefreshSurvivesALostAnswerAndIsSealed(t *testing.T) {
 // with B through an exhausted link that member_remove reported as having
 // nothing outstanding.
 //
-// The join with A is a use of B's chain, so the daemon's invite worker revokes
+// The join with A is a use of B's chain, so the daemon's worker revokes
 // B as soon as it has applied it. Any other live invite this node issued the
 // holder is revoked by a removal signed on this node before it, and by one
 // signed by another admin once this node has applied it - but that revocation
@@ -1388,7 +1388,7 @@ func TestUnauthorisedRemovalOfALeaverRevokesNothing(t *testing.T) {
 }
 
 // TestReinviteMintedWhileTheWorkerIsBusySurvives: when this node learned of a
-// removal was taken as the moment the invite worker got round to it. With the
+// removal was taken as the moment the worker got round to it. With the
 // worker held up by an earlier pass, a re-invite this node minted after
 // applying the removal was dated before that moment and revoked. The time is
 // taken when the removal is applied, so the re-invite stands while the
