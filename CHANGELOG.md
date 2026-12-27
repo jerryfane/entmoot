@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.121] - 2026-12-27
+
 ### Fixed
 
 - A member that leaves on a machine whose clock runs behind, or was set back by
