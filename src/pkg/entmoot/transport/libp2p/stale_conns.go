@@ -205,11 +205,7 @@ func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration
 			if connAnswers(ctx, conn, timeout) || connAnswers(ctx, conn, timeout) || ctx.Err() != nil {
 				return
 			}
-			if !r.filter.announced.claimRestart(conn.RemotePeer(), time.Now()) {
-				return
-			}
-			slog.Warn("libp2p: a connection no longer answers, replacing it", slog.String("peer_id", conn.RemotePeer().String()))
-			r.restartSession(ctx, conn.RemotePeer())
+			r.restartSession(ctx, conn.RemotePeer(), true, "libp2p: a connection no longer answers, replacing it")
 		})
 	}
 	wg.Wait()

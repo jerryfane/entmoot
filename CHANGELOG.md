@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A dead webrtc-direct connection is replaced within about a minute again, also
+  when the node had just replaced connections to the same node.
+- Live messages of a newly added group reach a connected member also when the
+  node had just restarted the connection to it.
+
 ## [1.5.126] - 2026-12-27
 
 ### Fixed
