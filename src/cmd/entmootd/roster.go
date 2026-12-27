@@ -423,27 +423,19 @@ func cmdRosterLeave(gf *globalFlags, args []string) int {
 // dateAfterOwnMessages returns the earliest date that lies after every message
 // author has stored here, or 0 if the present does. Messages lie ahead of a
 // clock that runs behind the author's join (see groupSession.messageTime), and
-// history refuses one dated after its author left. One dated too far ahead for
-// other nodes to accept is ignored: it would only keep the leave from being
-// accepted too.
+// history refuses one dated after its author left. One so far ahead that a
+// leave after it would be refused is ignored.
 func dateAfterOwnMessages(dataDir string, gid entmoot.GroupID, author entmoot.MemberID) (int64, error) {
 	messages, err := store.OpenSQLite(dataDir)
 	if err != nil {
 		return 0, err
 	}
 	defer messages.Close()
-	now := time.Now()
-	ahead, err := messages.Range(context.Background(), gid, now.UnixMilli(), now.Add(libp2ptransport.MaxMessageFutureSkew).UnixMilli())
-	if err != nil {
+	newest, err := messages.NewestAuthorDate(context.Background(), gid, author, time.Now().Add(membership.MaxRecordSkew).UnixMilli())
+	if err != nil || newest == 0 {
 		return 0, err
 	}
-	var after int64
-	for _, message := range ahead {
-		if messageAuthorMemberID(message) == author {
-			after = max(after, message.Timestamp+1)
-		}
-	}
-	return after, nil
+	return newest + 1, nil
 }
 
 // cmdRosterCheckpoint signs a checkpoint now, rather than waiting for the

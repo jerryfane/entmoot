@@ -15,6 +15,8 @@ import (
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
 	"entmoot/pkg/entmoot/roster"
+	"entmoot/pkg/entmoot/signing"
+	"entmoot/pkg/entmoot/store"
 	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
 	"github.com/multiformats/go-multiaddr"
 )
@@ -267,6 +269,56 @@ func TestRosterLeaveRemovesTheCallerWithoutAnAdmin(t *testing.T) {
 	code, _, _ = runRosterCommand(t, daemonFlags(t, dataDir, stranger), "leave", "-group", gid.String())
 	if code != exitNotMember {
 		t.Fatalf("stranger leave code = %d, want %d", code, exitNotMember)
+	}
+}
+
+// A clock set back by minutes leaves the member's last message further ahead
+// than a message may be, but a leave may still be dated after it.
+func TestRosterLeaveIsDatedAfterAMessageFromBeforeTheClockWasSetBack(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	founder, _ := mustDaemonIdentity(t)
+	joiner, joinerInfo := mustDaemonIdentity(t)
+	gid := daemonTestGroupID(0x36)
+	mustCreateGroup(t, dataDir, gid, founder, membership.DefaultPolicy())
+	group := mustOpenGroup(t, dataDir, gid)
+	mustJoinWithInvite(t, group, joiner, mustDaemonInvite(t, group, founder, joinerInfo, 1))
+	head := group.Canonical().ID
+	mustCloseGroup(t, group)
+
+	signer, err := signing.NewLocalSigner(joinerInfo, joiner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := time.Now().Add(3 * time.Minute)
+	message, err := signing.SignMessage(ctx, signer, entmoot.Message{
+		Version: 2, GroupID: gid, Author: joinerInfo, Timestamp: sent.UnixMilli(),
+		RosterHead: &head, Topics: []string{"chat"}, Content: []byte("last words"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages, err := store.OpenSQLite(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := messages.Put(ctx, gid, message); err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, _, stderr := runRosterCommand(t, daemonFlags(t, dataDir, joiner), "leave", "-group", gid.String()); code != exitOK {
+		t.Fatalf("roster leave code = %d (%s)", code, stderr)
+	}
+	group = mustOpenGroup(t, dataDir, gid)
+	defer mustCloseGroup(t, group)
+	if group.IsMemberID(*joinerInfo.MemberID) {
+		t.Fatal("still a member after leaving")
+	}
+	if err := libp2ptransport.VerifyHistoricalMessage(group, message, sent); err != nil {
+		t.Errorf("a node catching up after the leave refuses the last message: %v", err)
 	}
 }
 

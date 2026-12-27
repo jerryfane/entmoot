@@ -1507,7 +1507,7 @@ func (g *Group) applyCheckpoint(cp Checkpoint) (bool, error) {
 	return true, nil
 }
 
-// maxRecordSkew bounds how far ahead of this node's clock a record may be
+// MaxRecordSkew bounds how far ahead of this node's clock a record may be
 // dated. Timestamps decide the order records merge in, so an unbounded one is
 // authority: a member could date a record years ahead and win every contest
 // about itself until that date — re-admitting itself over a removal, or
@@ -1516,12 +1516,12 @@ func (g *Group) applyCheckpoint(cp Checkpoint) (bool, error) {
 // The bound is generous enough for real clock drift and short enough that a
 // future-dated record is refused rather than stored, since a record this node
 // refuses to hold is one it will never serve to anybody else.
-const maxRecordSkew = 5 * time.Minute
+const MaxRecordSkew = 5 * time.Minute
 
 func (g *Group) verifyRecordClockLocked(rec Record) error {
-	if limit := g.now().Add(maxRecordSkew).UnixMilli(); rec.Timestamp > limit {
+	if limit := g.now().Add(MaxRecordSkew).UnixMilli(); rec.Timestamp > limit {
 		return fmt.Errorf("%w: record is dated %d, more than %s ahead of this node's clock",
-			entmoot.ErrRosterReject, rec.Timestamp, maxRecordSkew)
+			entmoot.ErrRosterReject, rec.Timestamp, MaxRecordSkew)
 	}
 	return nil
 }

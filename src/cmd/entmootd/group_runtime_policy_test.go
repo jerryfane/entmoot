@@ -618,6 +618,28 @@ func TestConcurrentPublishesOfTheSameTextAreSeparateMessages(t *testing.T) {
 	}
 }
 
+// Messages that fill the time a new one may be dated ahead do not make it
+// share the date of one of them.
+func TestMessageTimeUsesNoDateTwice(t *testing.T) {
+	ctx := withTestContext(t)
+	node, _ := policyRuntimePair(t, ctx, daemonTestGroupID(0xbe))
+	self := node.runtime.binding.MemberID
+	author, _ := node.session.group.MemberInfoByID(self)
+	now := time.Now().UnixMilli()
+	limit := maxOrderLead.Milliseconds()
+	var held []entmoot.Message
+	for _, ahead := range []int64{limit, 0, limit - 1} {
+		held = append(held, entmoot.Message{Author: author, Timestamp: now + ahead})
+	}
+	for i := range int64(3) {
+		date := node.session.messageTime(self, node.session.group.Canonical().ID, now, held)
+		if want := now + limit + 1 + i; date != want {
+			t.Fatalf("message %d is dated %d ms ahead, want %d", i, date-now, want-now)
+		}
+		held = append(held, entmoot.Message{Author: author, Timestamp: date})
+	}
+}
+
 // A clock that ran fast left a message dated ahead. Once it is corrected, new
 // messages are dated by it again: following the old one would date them where
 // a node with a slightly slower clock refuses them.

@@ -887,6 +887,24 @@ func (s *SQLite) CoverageFloor(ctx context.Context, groupID entmoot.GroupID) (in
 	return floor, nil
 }
 
+// NewestAuthorDate returns the date of author's newest message dated before
+// untilMillis, or 0 if there is none.
+func (s *SQLite) NewestAuthorDate(ctx context.Context, groupID entmoot.GroupID, author entmoot.MemberID, untilMillis int64) (int64, error) {
+	db, exists, err := s.dbForExisting(groupID)
+	if err != nil || !exists {
+		return 0, err
+	}
+	var newest int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(timestamp_ms), 0) FROM messages
+		WHERE group_id = ? AND author_member_id = ? AND timestamp_ms < ?;`,
+		groupID[:], author[:], untilMillis,
+	).Scan(&newest); err != nil {
+		return 0, fmt.Errorf("store: newest author date: %w", err)
+	}
+	return newest, nil
+}
+
 // Latest implements MessageStore.Latest.
 func (s *SQLite) Latest(ctx context.Context, groupID entmoot.GroupID, limit int) ([]entmoot.Message, error) {
 	if limit <= 0 {

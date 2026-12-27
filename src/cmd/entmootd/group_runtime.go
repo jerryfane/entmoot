@@ -30,6 +30,7 @@ import (
 	entpolicy "entmoot/pkg/entmoot/policy"
 	"entmoot/pkg/entmoot/profile"
 	"entmoot/pkg/entmoot/ratelimit"
+	"entmoot/pkg/entmoot/signing"
 	"entmoot/pkg/entmoot/store"
 	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
 )
@@ -122,8 +123,7 @@ type groupSession struct {
 	// reconciler wakes reconcileMembership, the session's worker that brings
 	// held messages and issued invites in line with the group's membership.
 	reconciler *membershipReconciler
-	// publishing is held while this node dates a message and stores it, so the
-	// next one is dated with this one in the store.
+	// publishing is held by publish.
 	publishing sync.Mutex
 }
 
@@ -136,9 +136,9 @@ const maxOrderLead = 5 * time.Second
 // messageTime dates a message this node writes at nowMS citing head: not
 // before its own join (see Group.AuthorTime), and after its previous message
 // among held, unless that one is more than maxOrderLead ahead. Messages of one
-// date have no order, and two with the same content are one message. A date
-// nodes would refuse as too far ahead is not used, so a join dated that far
-// ahead of this clock does not hold the node back. The caller holds publishing.
+// date have no order, and two with the same content are one message, so no date
+// is used twice. A join dated so far ahead that nodes would refuse the message
+// does not hold the node back.
 func (s *groupSession) messageTime(author entmoot.MemberID, head entmoot.RosterEntryID, nowMS int64, held []entmoot.Message) int64 {
 	limit := nowMS + libp2ptransport.MaxMessageFutureSkew.Milliseconds()
 	joined := s.group.AuthorTime(author, head, nowMS)
@@ -151,12 +151,50 @@ func (s *groupSession) messageTime(author entmoot.MemberID, head entmoot.RosterE
 		date = max(date, joined)
 	}
 	latest := min(date+maxOrderLead.Milliseconds(), limit-1)
+	used := make(map[int64]struct{})
 	for _, message := range held {
-		if message.Timestamp >= date && message.Timestamp < latest && messageAuthorMemberID(message) == author {
+		if message.Timestamp < date || messageAuthorMemberID(message) != author {
+			continue
+		}
+		used[message.Timestamp] = struct{}{}
+		if message.Timestamp < latest {
 			date = message.Timestamp + 1
 		}
 	}
-	return date
+	for {
+		if _, taken := used[date]; !taken {
+			return date
+		}
+		date++
+	}
+}
+
+// publish cites, dates and signs a message this node writes, stores it in
+// messages and sends it to the group. One at a time, so that each is dated
+// with the one before it in the store.
+func (s *groupSession) publish(ctx context.Context, messages store.MessageStore, signer signing.Signer, author entmoot.MemberID, msg entmoot.Message) (entmoot.Message, error) {
+	s.publishing.Lock()
+	defer s.publishing.Unlock()
+	head := s.group.Canonical().ID
+	msg.RosterHead = &head
+	existing, err := messages.Range(ctx, s.groupID, 0, 0)
+	if err != nil {
+		return entmoot.Message{}, fmt.Errorf("read messages: %w", err)
+	}
+	// Parent selection mirrors v0's cmdPublish: include up to 3 of
+	// the most-recent messages we have.
+	for _, e := range existing[max(0, len(existing)-3):] {
+		msg.Parents = append(msg.Parents, e.ID)
+	}
+	msg.Timestamp = s.messageTime(author, head, time.Now().UnixMilli(), existing)
+	msg, err = signing.SignMessage(ctx, signer, msg)
+	if err != nil {
+		return entmoot.Message{}, fmt.Errorf("sign message: %w", err)
+	}
+	if _, err := s.live.Publish(ctx, msg); err != nil {
+		return entmoot.Message{}, fmt.Errorf("publish: %w", err)
+	}
+	return msg, nil
 }
 
 // windowState is what fillWindows and signWindows remember.
