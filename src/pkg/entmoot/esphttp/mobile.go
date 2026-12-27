@@ -786,7 +786,6 @@ func OpenSQLiteStateStore(dataDir string) (*SQLiteStateStore, error) {
 	}
 	dbPath := filepath.Join(absDir, "esp.sqlite")
 	q := url.Values{}
-	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
 	db, err := sqlitewal.Open("file:" + dbPath + "?" + q.Encode())

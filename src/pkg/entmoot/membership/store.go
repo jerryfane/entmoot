@@ -221,7 +221,6 @@ func openStoreDB(path string) (*sql.DB, error) {
 	}
 	q := url.Values{}
 	q.Set("mode", "rw")
-	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(FULL)")
 	q.Add("_pragma", "busy_timeout(100)")
 	db, err := sqlitewal.Open("file:" + path + "?" + q.Encode())

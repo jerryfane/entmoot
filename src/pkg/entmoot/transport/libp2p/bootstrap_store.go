@@ -56,7 +56,6 @@ func OpenInviteLedger(dataDir string) (*InviteLedger, error) {
 	// The invite CLI opens this database alongside the running daemon, so a
 	// contending writer must wait rather than surface a driver error.
 	q := url.Values{}
-	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
 	db, err := sqlitewal.Open("file:" + filepath.Join(dataDir, "bootstrap-admission.db") + "?" + q.Encode())
