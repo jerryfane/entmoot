@@ -18,15 +18,22 @@ import (
 	"entmoot/pkg/entmoot/store/storetest"
 )
 
+// setLateSubscriptionGrace sets, for one test, how long after adding a group
+// the router reconnects to native members that are not subscribed.
+func setLateSubscriptionGrace(t *testing.T, d time.Duration) {
+	t.Helper()
+	grace := lateSubscriptionGrace
+	lateSubscriptionGrace = d
+	t.Cleanup(func() { lateSubscriptionGrace = grace })
+}
+
 // Two nodes whose routers are connected before either adds the group: the
 // first to add it announces SUBSCRIBE to a peer that does not have the topic
 // yet. Each must end up holding the other's subscription.
 func TestGroupAddedAfterPeersConnectSeesEachSubscription(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	grace := lateSubscriptionGrace
-	lateSubscriptionGrace = 200 * time.Millisecond
-	defer func() { lateSubscriptionGrace = grace }()
+	setLateSubscriptionGrace(t, 200*time.Millisecond)
 	identities := []*keystore.Identity{mustIdentity(t), mustIdentity(t)}
 	hosts := make([]host.Host, 2)
 	routers := make([]*LiveRouter, 2)
@@ -76,9 +83,7 @@ func TestRefusedSubscriptionIsAcceptedOnceThePeerIsAMember(t *testing.T) {
 	interval := resyncInterval
 	resyncInterval = 100 * time.Millisecond
 	defer func() { resyncInterval = interval }()
-	grace := lateSubscriptionGrace
-	lateSubscriptionGrace = 0 // the check after adding the group runs before any peer connects
-	defer func() { lateSubscriptionGrace = grace }()
+	setLateSubscriptionGrace(t, 0) // the check after adding the group runs before any peer connects
 	founder, joiner, outsider := mustIdentity(t), mustIdentity(t), mustIdentity(t)
 	node, _, err := NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	if err != nil {
@@ -157,9 +162,7 @@ func TestRefusedSubscriptionIsAcceptedOnceThePeerIsAMember(t *testing.T) {
 func TestGroupAddedLaterHoldsAMemberThatAnnouncedManyTopics(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	grace := lateSubscriptionGrace
-	lateSubscriptionGrace = 200 * time.Millisecond
-	defer func() { lateSubscriptionGrace = grace }()
+	setLateSubscriptionGrace(t, 200*time.Millisecond)
 	founder, member := mustIdentity(t), mustIdentity(t)
 	node, _, err := NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	if err != nil {
@@ -218,9 +221,10 @@ func TestGroupAddedLaterHoldsAMemberThatAnnouncedManyTopics(t *testing.T) {
 func TestPeerRefusedBeforeTheGroupAndAMemberAfterItIsHeld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	interval, grace := resyncInterval, lateSubscriptionGrace
-	resyncInterval, lateSubscriptionGrace = 100*time.Millisecond, 100*time.Millisecond
-	defer func() { resyncInterval, lateSubscriptionGrace = interval, grace }()
+	setLateSubscriptionGrace(t, 100*time.Millisecond)
+	interval := resyncInterval
+	resyncInterval = 100 * time.Millisecond
+	defer func() { resyncInterval = interval }()
 	founder, joiner := mustIdentity(t), mustIdentity(t)
 	node, _, err := NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	if err != nil {

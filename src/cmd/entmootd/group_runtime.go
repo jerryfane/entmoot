@@ -122,6 +122,34 @@ type groupSession struct {
 	// reconciler wakes reconcileMembership, the session's worker that brings
 	// held messages and issued invites in line with the group's membership.
 	reconciler *membershipReconciler
+	// lastMessage is the date of the last message this node wrote here.
+	lastMessageMu sync.Mutex
+	lastMessage   int64
+}
+
+// messageTime dates a message this node writes at nowMS citing head: not before its own
+// join (see Group.AuthorTime), and after its previous message, whose stored
+// date the caller knows as previousMS. Messages of one date have no order, and
+// two with the same content are one message. A date nodes would refuse as too
+// far ahead is not used, so a join or message dated that far ahead of this
+// clock does not hold the node back.
+func (s *groupSession) messageTime(author entmoot.MemberID, head entmoot.RosterEntryID, nowMS, previousMS int64) int64 {
+	s.lastMessageMu.Lock()
+	defer s.lastMessageMu.Unlock()
+	limit := nowMS + libp2ptransport.MaxMessageFutureSkew.Milliseconds()
+	joined := s.group.AuthorTime(author, head, nowMS)
+	if joined >= limit {
+		slog.Warn("this node's clock is too far behind its join: members that catch up will refuse this message",
+			slog.String("group_id", s.groupID.String()), slog.Int64("behind_ms", joined-nowMS))
+	}
+	date := nowMS
+	for _, floor := range []int64{joined, previousMS + 1, s.lastMessage + 1} {
+		if floor > date && floor < limit {
+			date = floor
+		}
+	}
+	s.lastMessage = date
+	return date
 }
 
 // windowState is what fillWindows and signWindows remember.

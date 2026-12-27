@@ -1226,13 +1226,11 @@ func (g *Group) MemberAt(id entmoot.MemberID, checkpoint entmoot.RosterEntryID, 
 }
 
 // AuthorTime returns the time a member dates a message it writes at nowMS
-// citing the canonical checkpoint: nowMS, unless the member was not one yet
-// then. SignRecord dates a join after everything the group holds, so on a clock
+// citing checkpoint: nowMS, unless the member was not one yet then. SignRecord dates a join after everything the group holds, so on a clock
 // that runs behind, a join lies ahead of now; a message dated before it is
 // refused by every node that learns of it from history (see MemberAt).
-func (g *Group) AuthorTime(id entmoot.MemberID, nowMS int64) int64 {
-	canonical := g.Canonical().ID
-	if _, active, _ := g.MemberAt(id, canonical, nowMS); active {
+func (g *Group) AuthorTime(id entmoot.MemberID, checkpoint entmoot.RosterEntryID, nowMS int64) int64 {
+	if _, active, _ := g.MemberAt(id, checkpoint, nowMS); active {
 		return nowMS
 	}
 	g.mu.RLock()
@@ -1245,7 +1243,7 @@ func (g *Group) AuthorTime(id entmoot.MemberID, nowMS int64) int64 {
 	g.mu.RUnlock()
 	slices.Sort(later)
 	for _, at := range later {
-		if _, active, _ := g.MemberAt(id, canonical, at); active {
+		if _, active, _ := g.MemberAt(id, checkpoint, at); active {
 			return at
 		}
 	}

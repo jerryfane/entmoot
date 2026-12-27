@@ -224,14 +224,14 @@ func TestAuthorTimeIsNotBeforeTheAuthorsJoin(t *testing.T) {
 		"founder":               {f.founder, behind, behind},
 		"not a member":          {stranger, behind, behind},
 	} {
-		if got := f.group.AuthorTime(f.memberID(c.author), c.now); got != c.want {
+		if got := f.group.AuthorTime(f.memberID(c.author), f.group.Canonical().ID, c.now); got != c.want {
 			t.Errorf("%s: dated %d, want %d", name, got, c.want)
 		}
 	}
 	// Once a checkpoint covers the join, citing it is enough.
 	f.clockMS = join.Timestamp + 100
 	f.signCheckpoint(t)
-	if got := f.group.AuthorTime(f.memberID(newcomer), behind); got != behind {
+	if got := f.group.AuthorTime(f.memberID(newcomer), f.group.Canonical().ID, behind); got != behind {
 		t.Errorf("at a checkpoint that lists the author: dated %d, want %d", got, behind)
 	}
 }
