@@ -145,6 +145,19 @@ func (s *announcedSubs) forget(p peer.ID, topic string) {
 	}
 }
 
+// forgetGuess forgets a subscription guessed at the given time, unless the peer
+// has announced it since.
+func (s *announcedSubs) forgetGuess(p peer.ID, topic string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sub, noted := s.byPeer[p][topic]; noted && sub.guessed.Equal(at) {
+		delete(s.byPeer[p], topic)
+		if len(s.byPeer[p]) == 0 {
+			delete(s.byPeer, p)
+		}
+	}
+}
+
 func (s *announcedSubs) drop(p peer.ID) {
 	s.mu.Lock()
 	delete(s.byPeer, p)
@@ -264,7 +277,7 @@ func (r *LiveRouter) resyncAnnounced(ctx context.Context, grace time.Duration) {
 			guessed := !sub.guessed.IsZero()
 			if guessed && openedAfter(r.host, p, sub.guessed) {
 				// It announced everything again since, and this was not in it.
-				announced.forget(p, topic)
+				announced.forgetGuess(p, topic, sub.guessed)
 				continue
 			}
 			if guessed && !native || !r.filter.peerAllowed(p, topic) {
