@@ -38,8 +38,7 @@ func TestConnectionToAKilledNodeIsReplaced(t *testing.T) {
 // A node whose webrtc-direct connection died may have another one. That stays
 // if it lives, unless GossipSub still writes to the dead one.
 func TestDeadConnectionBesideAnother(t *testing.T) {
-	const timeout = 500 * time.Millisecond
-	var asked atomic.Int64 // when the slow node was first asked
+	var asked atomic.Int64 // how often the slow node was asked
 	for _, test := range []struct {
 		name      string
 		writer    bool // whether GossipSub writes to the dead connection
@@ -51,8 +50,7 @@ func TestDeadConnectionBesideAnother(t *testing.T) {
 		{name: "used by GossipSub", writer: true, restarts: true},
 		{name: "both dead", otherDead: true, restarts: true},
 		{name: "other slow", asked: func(s network.Stream) {
-			now := time.Now().UnixNano()
-			if !asked.CompareAndSwap(0, now) && now-asked.Load() >= int64(timeout) {
+			if asked.Add(1) > 1 {
 				_ = s.Reset()
 			}
 		}},
@@ -122,7 +120,7 @@ func TestDeadConnectionBesideAnother(t *testing.T) {
 			if test.asked != nil {
 				remote.Network().SetStreamHandler(test.asked)
 			}
-			pair.routers[1].checkDialedConns(ctx, timeout)
+			pair.routers[1].checkDialedConns(ctx, 500*time.Millisecond)
 			if !dead.IsClosed() {
 				t.Fatal("kept the dead connection")
 			}
