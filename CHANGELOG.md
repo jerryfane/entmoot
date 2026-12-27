@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.128] - 2026-12-27
+
 ### Changed
 
 - A group's membership takes much less space on disk, and a large group starts
