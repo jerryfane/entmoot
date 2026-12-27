@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A group's membership takes much less space on disk, and a large group starts
+  faster: each checkpoint is stored as what changed since the one before it.
+  Existing stores are converted on the first start. Versions before v1.5.122
+  cannot open a converted store, so do not go back further than that.
+
 ### Fixed
 
 - Closing a dead webrtc-direct connection no longer cuts off another, living

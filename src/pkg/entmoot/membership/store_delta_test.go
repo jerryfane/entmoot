@@ -11,24 +11,72 @@ import (
 	"entmoot/pkg/entmoot/canonical"
 )
 
-// storeAsDeltas rewrites the group's store the way a later version will: every
-// checkpoint whose previous one is held becomes a delta.
-func (f *fixture) storeAsDeltas(t *testing.T) {
+// storeWhole rewrites the group's store the way versions up to v1.5.127 did:
+// every checkpoint whole, and none remembered as verified.
+func (f *fixture) storeWhole(t *testing.T) {
 	t.Helper()
-	for id, cp := range f.group.checkpoints {
-		previous, ok := f.group.checkpoints[cp.Previous]
-		if !ok {
-			continue
-		}
-		raw, err := canonical.Encode(diffCheckpoint(previous, cp))
-		if err != nil {
+	ctx := context.Background()
+	tx, err := f.group.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, cp := range f.group.checkpoints {
+		if err := storeWholeTx(ctx, tx, cp); err != nil {
 			t.Fatal(err)
 		}
-		f.exec(t, `INSERT INTO membership_deltas (checkpoint_id, group_id, sequence, delta) VALUES (?, ?, ?, ?);`,
-			id[:], f.groupID[:], int64(cp.Sequence), raw)
-		f.exec(t, `DELETE FROM membership_checkpoints WHERE checkpoint_id = ?;`, id[:])
 	}
-	f.exec(t, `UPDATE membership_meta SET schema_version = ?;`, deltaSchemaVersion)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(t, `UPDATE membership_meta SET schema_version = ?;`, schemaVersion)
+	f.exec(t, `DELETE FROM membership_verified;`)
+}
+
+// stored counts the checkpoints stored whole and those stored as deltas.
+func (f *fixture) stored(t *testing.T) (whole, deltas, version int) {
+	t.Helper()
+	return f.count(t, `SELECT count(*) FROM membership_checkpoints;`),
+		f.count(t, `SELECT count(*) FROM membership_deltas;`),
+		f.count(t, `SELECT schema_version FROM membership_meta;`)
+}
+
+func (f *fixture) requireStored(t *testing.T, whole, deltas, version int) {
+	t.Helper()
+	if w, d, v := f.stored(t); w != whole || d != deltas || v != version {
+		t.Fatalf("%d checkpoints whole, %d as deltas, schema version %d; want %d, %d and %d", w, d, v, whole, deltas, version)
+	}
+}
+
+// threeCheckpoints makes a group whose lists gain, change and lose entries.
+func threeCheckpoints(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t, DefaultPolicy())
+	left, banned := mustIdentity(t), mustIdentity(t)
+	f.join(left)
+	f.join(banned)
+	for range 40 { // so that a whole checkpoint takes several pages
+		f.join(mustIdentity(t))
+	}
+	f.signCheckpoint(t)
+	f.apply(f.sign(left, Record{Kind: KindLeave}))
+	f.apply(f.sign(f.founder, Record{Kind: KindRemove, Subject: f.info(banned), Banned: true}))
+	f.join(mustIdentity(t))
+	f.signCheckpoint(t)
+	return f
+}
+
+func requireSameCheckpoints(t *testing.T, g *Group, want map[entmoot.RosterEntryID][]byte) {
+	t.Helper()
+	got := encodedCheckpoints(t, g)
+	if len(got) != len(want) {
+		t.Fatalf("%d checkpoints, want %d", len(got), len(want))
+	}
+	for id, raw := range want {
+		if !bytes.Equal(got[id], raw) {
+			t.Fatalf("checkpoint %s changed", id)
+		}
+	}
 }
 
 func (f *fixture) exec(t *testing.T, query string, args ...any) {
@@ -77,38 +125,14 @@ func encodedCheckpoints(t *testing.T, g *Group) map[entmoot.RosterEntryID][]byte
 // A store that holds checkpoints as deltas is the same group, goes on as one,
 // and is still checked: a delta that changed since is refused.
 func TestOpenReadsCheckpointsStoredAsDeltas(t *testing.T) {
-	f := newFixture(t, DefaultPolicy())
-	left, banned := mustIdentity(t), mustIdentity(t)
-	f.join(left)
-	f.join(banned)
-	f.signCheckpoint(t)
-	f.apply(f.sign(left, Record{Kind: KindLeave}))
-	f.apply(f.sign(f.founder, Record{Kind: KindRemove, Subject: f.info(banned), Banned: true}))
-	f.join(mustIdentity(t))
-	f.signCheckpoint(t)
+	f := threeCheckpoints(t)
 	want := encodedCheckpoints(t, f.group)
-	f.storeAsDeltas(t)
-	if n := f.count(t, `SELECT count(*) FROM membership_deltas;`); n != 2 {
-		t.Fatalf("fixture: %d deltas, want 2", n)
-	}
-
-	same := func() {
-		t.Helper()
-		got := encodedCheckpoints(t, f.group)
-		if len(got) != len(want) {
-			t.Fatalf("%d checkpoints, want %d", len(got), len(want))
-		}
-		for id, raw := range want {
-			if !bytes.Equal(got[id], raw) {
-				t.Fatalf("checkpoint %s changed", id)
-			}
-		}
-	}
+	f.requireStored(t, 1, 2, deltaSchemaVersion)
 	for range 2 { // verified, then remembered as verified
 		if err := f.reopen(t); err != nil {
 			t.Fatal(err)
 		}
-		same()
+		requireSameCheckpoints(t, f.group, want)
 	}
 	stored, err := loadStore(context.Background(), f.group.db, f.groupID)
 	if err != nil {
@@ -116,18 +140,6 @@ func TestOpenReadsCheckpointsStoredAsDeltas(t *testing.T) {
 	}
 	if n := len(stored.verified.added); n != 0 {
 		t.Fatalf("%d rows were verified again", n)
-	}
-
-	// A new checkpoint is stored whole; the store stays one with deltas.
-	f.join(mustIdentity(t))
-	f.signCheckpoint(t)
-	want = encodedCheckpoints(t, f.group)
-	if err := f.reopen(t); err != nil {
-		t.Fatal(err)
-	}
-	same()
-	if v := f.count(t, `SELECT schema_version FROM membership_meta;`); v != deltaSchemaVersion {
-		t.Fatalf("schema version %d, want %d", v, deltaSchemaVersion)
 	}
 
 	var key, raw []byte
@@ -141,6 +153,93 @@ func TestOpenReadsCheckpointsStoredAsDeltas(t *testing.T) {
 	f.exec(t, `UPDATE membership_deltas SET delta = ? WHERE checkpoint_id = ?;`, []byte(changed), key)
 	if err := f.reopen(t); err == nil {
 		t.Fatal("a changed delta was accepted")
+	}
+}
+
+// The writer converts a store of an earlier version: the same checkpoints, not
+// verified again, in a smaller file.
+func TestClaimWriterConvertsAStoreOfWholeCheckpoints(t *testing.T) {
+	f := threeCheckpoints(t)
+	want := encodedCheckpoints(t, f.group)
+	f.storeWhole(t)
+	f.requireStored(t, 3, 0, schemaVersion)
+	before := f.count(t, `PRAGMA page_count;`)
+
+	reader, err := Open(f.root, f.groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reader.Close()
+	f.requireStored(t, 3, 0, schemaVersion)
+
+	for range 2 {
+		if err := f.reopen(t); err != nil {
+			t.Fatal(err)
+		}
+		requireSameCheckpoints(t, f.group, want)
+		f.requireStored(t, 1, 2, deltaSchemaVersion)
+	}
+	if after := f.count(t, `PRAGMA page_count;`); after >= before {
+		t.Errorf("the file has %d pages, before %d", after, before)
+	}
+	f.storeWhole(t)
+	if err := f.reopen(t); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := loadStore(context.Background(), f.group.db, f.groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(stored.verified.added); n != 0 {
+		t.Errorf("%d rows are verified again after the conversion", n)
+	}
+}
+
+// A conversion that fails half-way leaves the store as it was, does not keep
+// the node from starting, and is made up for later.
+func TestFailedConversionLeavesTheStoreAsItWas(t *testing.T) {
+	f := threeCheckpoints(t)
+	want := encodedCheckpoints(t, f.group)
+	f.storeWhole(t)
+	f.exec(t, `CREATE TRIGGER fail BEFORE DELETE ON membership_checkpoints WHEN OLD.sequence = 2 BEGIN SELECT RAISE(ABORT, 'disk full'); END;`)
+	if err := f.reopen(t); err != nil {
+		t.Fatalf("the node could not start: %v", err)
+	}
+	requireSameCheckpoints(t, f.group, want)
+	f.requireStored(t, 3, 0, schemaVersion)
+
+	f.exec(t, `DROP TRIGGER fail;`)
+	if err := f.reopen(t); err != nil {
+		t.Fatal(err)
+	}
+	requireSameCheckpoints(t, f.group, want)
+	f.requireStored(t, 1, 2, deltaSchemaVersion)
+}
+
+// Between Open and ClaimWriter another writer may have dropped a checkpoint
+// this process still remembers. A delta to it could never be read again.
+func TestNoDeltaToACheckpointTheStoreLost(t *testing.T) {
+	f := threeCheckpoints(t)
+	f.storeWhole(t)
+	if err := f.group.Close(); err != nil {
+		t.Fatal(err)
+	}
+	group, err := Open(f.root, f.groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+	f.group = group
+	f.exec(t, `DELETE FROM membership_checkpoints WHERE sequence = 0;`)
+	if err := group.ClaimWriter(); err != nil {
+		t.Fatal(err)
+	}
+	f.requireStored(t, 1, 1, deltaSchemaVersion)
+	if err := f.reopen(t); err != nil {
+		t.Fatalf("the store cannot be opened any more: %v", err)
+	}
+	if n := len(f.group.checkpoints); n != 2 {
+		t.Fatalf("%d checkpoints, want 2", n)
 	}
 }
 
@@ -166,21 +265,23 @@ func TestDroppingACheckpointKeepsTheDeltaThatBuildsOnIt(t *testing.T) {
 	for range 3 {
 		last = sign()
 	}
+	f.storeWhole(t)
 	f.exec(t, `DELETE FROM membership_checkpoints WHERE sequence <= ?;`, int64(founders.Sequence))
 	if err := f.reopen(t); err != nil {
 		t.Fatal(err)
 	}
-	f.storeAsDeltas(t)
-	if err := f.reopen(t); err != nil {
-		t.Fatal(err)
+	if n := f.count(t, `SELECT count(*) FROM membership_deltas;`); n != 2 {
+		t.Fatalf("fixture: %d deltas, want 2", n)
 	}
 
 	newest := sign()
 	if n := len(f.group.checkpoints); n != 2 {
 		t.Fatalf("fixture: %d checkpoints held, want 2", n)
 	}
-	if n := f.count(t, `SELECT count(*) FROM membership_deltas;`); n != 0 {
-		t.Errorf("%d deltas left without the checkpoint they build on", n)
+	// The older one lost what it built on; the newest builds on the older.
+	f.requireStored(t, 1, 1, deltaSchemaVersion)
+	if n := f.count(t, `SELECT count(*) FROM membership_checkpoints WHERE checkpoint_id = ?;`, last.ID[:]); n != 1 {
+		t.Error("the checkpoint whose previous one is gone is not stored whole")
 	}
 	want := encodedCheckpoints(t, f.group)
 	if err := f.reopen(t); err != nil {

@@ -27,8 +27,7 @@ const (
 	schemaVersion   = 1
 	legacyJSONLName = "roster.jsonl"
 	// deltaSchemaVersion marks a store that holds checkpoints as deltas, which
-	// versions up to v1.5.121 cannot read. This one reads such a store but does
-	// not make one, so that the version that will can be rolled back to it.
+	// versions up to v1.5.121 cannot read.
 	deltaSchemaVersion = 2
 )
 
@@ -346,7 +345,7 @@ func decodeStoredDelta(raw []byte, earlier map[entmoot.RosterEntryID]Checkpoint,
 		return Checkpoint{}, fmt.Errorf("membership: stored checkpoint %s: %w", delta.Checkpoint.ID, ErrUnknownPrevious)
 	}
 	cp := delta.onto(previous)
-	if err := verified.check("checkpoint-delta", raw, func() error {
+	if err := verified.check(deltaRow, raw, func() error {
 		if err := verifyStoredBytes(delta, raw); err != nil {
 			return err
 		}
@@ -493,6 +492,146 @@ func deleteCheckpointTx(ctx context.Context, tx *sql.Tx, id entmoot.RosterEntryI
 	for _, table := range []string{"membership_checkpoints", "membership_deltas"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE checkpoint_id = ?;`, id[:]); err != nil {
 			return fmt.Errorf("membership: delete checkpoint: %w", err)
+		}
+	}
+	return nil
+}
+
+// storeDeltaTx stores a checkpoint as its delta to the previous one, in place
+// of the whole checkpoint if that is stored. It returns the stored delta, or
+// nil if the checkpoint has to be stored whole: a delta is of no use unless the
+// store holds the previous checkpoint, which this process may only remember,
+// and unless exactly this checkpoint can be rebuilt from it.
+func storeDeltaTx(ctx context.Context, tx *sql.Tx, previous, cp Checkpoint) ([]byte, error) {
+	var held bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM membership_checkpoints WHERE checkpoint_id = ?1)
+		    OR EXISTS (SELECT 1 FROM membership_deltas WHERE checkpoint_id = ?1);`, previous.ID[:],
+	).Scan(&held); err != nil {
+		return nil, fmt.Errorf("membership: look up previous checkpoint: %w", err)
+	}
+	if !held {
+		return nil, nil
+	}
+	raw, err := canonical.Encode(diffCheckpoint(previous, cp))
+	if err != nil {
+		return nil, fmt.Errorf("membership: encode checkpoint delta: %w", err)
+	}
+	if same, err := rebuilds(raw, previous, cp); err != nil || !same {
+		return nil, err
+	}
+	for _, change := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT OR IGNORE INTO membership_deltas (checkpoint_id, group_id, sequence, delta) VALUES (?, ?, ?, ?);`,
+			[]any{cp.ID[:], cp.GroupID[:], int64(cp.Sequence), raw}},
+		{`DELETE FROM membership_checkpoints WHERE checkpoint_id = ?;`, []any{cp.ID[:]}},
+		{`UPDATE membership_meta SET schema_version = ? WHERE group_id = ?;`, []any{deltaSchemaVersion, cp.GroupID[:]}},
+	} {
+		if _, err := tx.ExecContext(ctx, change.query, change.args...); err != nil {
+			return nil, fmt.Errorf("membership: store checkpoint delta: %w", err)
+		}
+	}
+	return raw, nil
+}
+
+// rebuilds reports whether the stored delta gives cp again. It compares what
+// canonical.Encode starts from, which is much cheaper than the encoding.
+func rebuilds(raw []byte, previous, cp Checkpoint) (bool, error) {
+	var delta CheckpointDelta
+	if err := json.Unmarshal(raw, &delta); err != nil {
+		return false, fmt.Errorf("membership: decode checkpoint delta: %w", err)
+	}
+	got, err := json.Marshal(delta.onto(previous))
+	if err != nil {
+		return false, fmt.Errorf("membership: encode checkpoint: %w", err)
+	}
+	want, err := json.Marshal(cp)
+	if err != nil {
+		return false, fmt.Errorf("membership: encode checkpoint: %w", err)
+	}
+	return bytes.Equal(got, want), nil
+}
+
+// storeAsDeltas converts a store of an earlier version: checkpoints stored
+// whole although the previous one is held become deltas, all or none of them.
+// Only a process that holds the writer lease may call it. checkpoints are the
+// verified ones of this store, so their deltas are remembered as verified.
+func storeAsDeltas(ctx context.Context, db *sql.DB, checkpoints map[entmoot.RosterEntryID]Checkpoint, verified *verifiedRows) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("membership: begin conversion: %w", err)
+	}
+	defer tx.Rollback()
+	whole, err := wholeCheckpointsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var converted [][]byte
+	for _, id := range whole {
+		cp, ok := checkpoints[id]
+		if !ok {
+			continue
+		}
+		previous, ok := checkpoints[cp.Previous]
+		if !ok {
+			continue
+		}
+		raw, err := storeDeltaTx(ctx, tx, previous, cp)
+		if err != nil {
+			return err
+		}
+		if raw != nil {
+			converted = append(converted, raw)
+		}
+	}
+	if len(converted) == 0 {
+		return nil
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("membership: commit conversion: %w", err)
+	}
+	for _, raw := range converted {
+		verified.added = append(verified.added, verifiedDigest(deltaRow, raw))
+	}
+	return nil
+}
+
+func wholeCheckpointsTx(ctx context.Context, tx *sql.Tx) ([]entmoot.RosterEntryID, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT checkpoint_id FROM membership_checkpoints WHERE previous_id IS NOT NULL;`)
+	if err != nil {
+		return nil, fmt.Errorf("membership: list checkpoints: %w", err)
+	}
+	defer rows.Close()
+	var out []entmoot.RosterEntryID
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, fmt.Errorf("membership: scan checkpoint id: %w", err)
+		}
+		var id entmoot.RosterEntryID
+		copy(id[:], raw)
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// shrinkStore gives the file's unused pages back once they are more than a
+// quarter of it, as after a conversion. SQLite would only keep them for later.
+func shrinkStore(ctx context.Context, db *sql.DB) error {
+	var unused, pages int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT freelist_count, page_count FROM pragma_freelist_count, pragma_page_count;`,
+	).Scan(&unused, &pages); err != nil {
+		return fmt.Errorf("membership: count unused pages: %w", err)
+	}
+	if unused*4 <= pages {
+		return nil
+	}
+	for _, statement := range []string{`VACUUM;`, `PRAGMA wal_checkpoint(TRUNCATE);`} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("membership: shrink store: %w", err)
 		}
 	}
 	return nil
