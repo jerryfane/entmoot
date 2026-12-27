@@ -31,6 +31,23 @@ func TestConnectionToAKilledNodeIsReplaced(t *testing.T) {
 	pair.mustDeliverBothWays(t, ctx)
 }
 
+// A living node may answer too late on a slow link. Its connection must stay.
+func TestConnectionToASlowNodeIsKept(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pair := mustLivePair(t, ctx, "/ip4/127.0.0.1/udp/0/webrtc-direct")
+	conn := pair.hosts[1].Network().ConnsToPeer(pair.hosts[0].ID())[0]
+	asked := make(chan struct{}, 16)
+	pair.hosts[0].Network().SetStreamHandler(func(network.Stream) { asked <- struct{}{} })
+	pair.routers[1].checkDialedConns(ctx, 500*time.Millisecond)
+	if len(asked) == 0 {
+		t.Fatal("the slow node was never asked")
+	}
+	if conn.IsClosed() {
+		t.Fatal("closed the connection to a living node")
+	}
+}
+
 // When the killed node dials in again itself, the other node closes its own old
 // connection at once, unless the two may have dialled each other at the same
 // moment.
