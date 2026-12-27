@@ -1299,7 +1299,8 @@ func (g *Group) Legacy() *LegacyChain {
 	return g.legacy
 }
 
-// ClaimWriter takes the single-writer lease.
+// ClaimWriter takes the single-writer lease. The first time, it also puts the
+// store in order; what fails there is tried again after the next Open.
 func (g *Group) ClaimWriter() error {
 	if err := g.lease.claim(); err != nil {
 		return err
@@ -1309,11 +1310,15 @@ func (g *Group) ClaimWriter() error {
 	if g.verified == nil {
 		return nil
 	}
-	// If this fails, the next open verifies the same rows again.
-	if err := g.verified.save(context.Background(), g.db); err != nil {
-		g.logger.Warn("membership: verified rows not remembered",
-			slog.String("group_id", g.groupID.String()), slog.String("err", err.Error()))
+	ctx := context.Background()
+	warn := func(message string, err error) {
+		if err != nil {
+			g.logger.Warn(message, slog.String("group_id", g.groupID.String()), slog.String("err", err.Error()))
+		}
 	}
+	warn("membership: checkpoints not converted to deltas", storeAsDeltas(ctx, g.db, g.checkpoints, g.verified))
+	warn("membership: verified rows not remembered", g.verified.save(ctx, g.db))
+	warn("membership: store not shrunk", shrinkStore(ctx, g.db))
 	g.verified = nil
 	return nil
 }
@@ -1494,7 +1499,11 @@ func (g *Group) applyCheckpoint(cp Checkpoint) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("membership: begin apply checkpoint: %w", err)
 	}
-	if err := insertCheckpointTx(ctx, tx, cp, false); err != nil {
+	delta, err := storeDeltaTx(ctx, tx, previous, cp)
+	if err == nil && delta == nil {
+		err = insertCheckpointTx(ctx, tx, cp, false)
+	}
+	if err != nil {
 		_ = tx.Rollback()
 		return false, err
 	}

@@ -29,6 +29,18 @@ type verifiedRows struct {
 // that every stored row is verified once more.
 const verifiedDomain = "entmoot/membership-verified/v1\x00"
 
+// deltaRow is the kind of a checkpoint stored as a delta.
+const deltaRow = "checkpoint-delta"
+
+func verifiedDigest(kind string, raw []byte) [sha256.Size]byte {
+	hash := sha256.New()
+	hash.Write([]byte(verifiedDomain))
+	hash.Write([]byte(kind))
+	hash.Write([]byte{0})
+	hash.Write(raw)
+	return [sha256.Size]byte(hash.Sum(nil))
+}
+
 func loadVerifiedRows(ctx context.Context, db *sql.DB) *verifiedRows {
 	v := &verifiedRows{known: make(map[[sha256.Size]byte]bool)}
 	v.err = v.load(ctx, db)
@@ -59,12 +71,7 @@ func (v *verifiedRows) load(ctx context.Context, db *sql.DB) error {
 
 // check runs verify unless a row of this kind with these bytes passed before.
 func (v *verifiedRows) check(kind string, raw []byte, verify func() error) error {
-	hash := sha256.New()
-	hash.Write([]byte(verifiedDomain))
-	hash.Write([]byte(kind))
-	hash.Write([]byte{0})
-	hash.Write(raw)
-	digest := [sha256.Size]byte(hash.Sum(nil))
+	digest := verifiedDigest(kind, raw)
 	if _, ok := v.known[digest]; ok {
 		v.known[digest] = true
 		return nil
