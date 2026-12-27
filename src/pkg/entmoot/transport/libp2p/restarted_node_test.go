@@ -34,6 +34,81 @@ func TestConnectionToAKilledNodeIsReplaced(t *testing.T) {
 	pair.mustDeliverBothWays(t, ctx)
 }
 
+// A node whose webrtc-direct connection died may have come back over TCP. The
+// new connection stays, unless GossipSub still writes to the dead one.
+func TestDeadConnectionBesideALivingOne(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		writer   bool // whether GossipSub writes to the dead connection
+		keepsNew bool
+	}{
+		{"unused", false, true},
+		{"used by GossipSub", true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			pair := mustUnconnectedPair(t, ctx, "/ip4/127.0.0.1/udp/0/webrtc-direct")
+			_ = pair.routers[1].Close()
+			_ = pair.hosts[1].Close()
+			pair.mustStart(t, ctx, 1, "/ip4/127.0.0.1/tcp/0")
+			remote, local := pair.hosts[0], pair.hosts[1]
+			if !test.writer {
+				failFirstIdentify(remote)
+			}
+			link, front := mustLinkTo(t, remote)
+			if err := local.Connect(ctx, peer.AddrInfo{ID: remote.ID(), Addrs: []multiaddr.Multiaddr{front}}); err != nil {
+				t.Fatal(err)
+			}
+			dead := local.Network().ConnsToPeer(remote.ID())[0]
+			waitUntil(t, "the remote node's GossipSub stream is there", func() bool { return hasPubsubReader(dead) })
+			if test.writer {
+				waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
+			}
+
+			link.cut()
+			if !test.writer {
+				// libp2p opens a stream on the connection that has the most, so
+				// what is left here could draw GossipSub to the dead one.
+				for _, stream := range dead.GetStreams() {
+					_ = stream.Reset()
+				}
+			}
+			_ = remote.Network().ClosePeer(local.ID())
+			if err := remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			var living network.Conn
+			waitUntil(t, "the new connection is there", func() bool {
+				for _, conn := range local.Network().ConnsToPeer(remote.ID()) {
+					if conn != dead && hasPubsubReader(conn) && (test.writer || hasPubsubWriter(conn)) {
+						living = conn
+					}
+				}
+				return living != nil
+			})
+			if dead.IsClosed() || hasPubsubWriter(dead) != test.writer {
+				t.Fatalf("dead connection closed %v, used by GossipSub %v", dead.IsClosed(), hasPubsubWriter(dead))
+			}
+			pair.routers[1].checkDialedConns(ctx, 500*time.Millisecond)
+			if !dead.IsClosed() {
+				t.Fatal("kept the dead connection")
+			}
+			if living.IsClosed() == test.keepsNew {
+				t.Fatalf("new connection closed = %v", living.IsClosed())
+			}
+			if !test.keepsNew {
+				// The node dials its members again for membership sync.
+				if err := remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
+			pair.mustDeliverBothWays(t, ctx)
+		})
+	}
+}
+
 // A living node may answer too late on a slow link. Its connection must stay.
 func TestConnectionToASlowNodeIsKept(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -143,11 +218,8 @@ func mustKilledPair(t *testing.T, ctx context.Context, prepare func(*livePair)) 
 	if prepare != nil {
 		prepare(pair)
 	}
-	address := pair.hosts[0].Addrs()[0]
-	port := mustUDPPort(t, address)
-	link := newUDPLink(t, port)
-	_, tail := multiaddr.SplitFunc(address, func(c multiaddr.Component) bool { return c.Protocol().Code == multiaddr.P_WEBRTC_DIRECT })
-	front := multiaddr.StringCast(fmt.Sprintf("/ip4/127.0.0.1/udp/%d", link.port())).Encapsulate(tail)
+	port := mustUDPPort(t, pair.hosts[0].Addrs()[0])
+	link, front := mustLinkTo(t, pair.hosts[0])
 	if err := pair.hosts[1].Connect(ctx, peer.AddrInfo{ID: pair.hosts[0].ID(), Addrs: []multiaddr.Multiaddr{front}}); err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +235,16 @@ func mustKilledPair(t *testing.T, ctx context.Context, prepare func(*livePair)) 
 		t.Fatal("the goodbye arrived")
 	}
 	return pair, old
+}
+
+// mustLinkTo returns a link to h's webrtc-direct listener and the address that
+// leads through it.
+func mustLinkTo(t *testing.T, h host.Host) (*udpLink, multiaddr.Multiaddr) {
+	t.Helper()
+	address := h.Addrs()[0]
+	link := newUDPLink(t, mustUDPPort(t, address))
+	_, tail := multiaddr.SplitFunc(address, func(c multiaddr.Component) bool { return c.Protocol().Code == multiaddr.P_WEBRTC_DIRECT })
+	return link, multiaddr.StringCast(fmt.Sprintf("/ip4/127.0.0.1/udp/%d", link.port())).Encapsulate(tail)
 }
 
 func mustUDPPort(t *testing.T, address multiaddr.Multiaddr) int {

@@ -195,6 +195,10 @@ func (r *LiveRouter) checkDialedConnsLoop(ctx context.Context, every, timeout ti
 // the same address keeps the old connection alive, though it cannot read
 // anything sent on it. A connection the peer made needs no check: the peer's
 // keepalives end with it.
+//
+// If the peer has another connection, only the dead one is closed, unless
+// GossipSub writes to the peer on it: when that stream ends, GossipSub forgets
+// what the peer announced on the other one, so the session has to restart.
 func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration) {
 	var wg sync.WaitGroup
 	for _, conn := range r.host.Network().Conns() {
@@ -205,7 +209,16 @@ func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration
 			if connAnswers(ctx, conn, timeout) || connAnswers(ctx, conn, timeout) || ctx.Err() != nil {
 				return
 			}
-			r.restartSession(ctx, conn.RemotePeer(), true, "libp2p: a connection no longer answers, replacing it")
+			p := conn.RemotePeer()
+			if !hasPubsubWriter(conn) && slices.ContainsFunc(r.host.Network().ConnsToPeer(p), func(other network.Conn) bool {
+				return other != conn && !other.Stat().Limited
+			}) {
+				slog.Warn("libp2p: a connection no longer answers, closing it beside another", slog.String("peer_id", p.String()))
+				_ = conn.Close()
+				return
+			}
+			r.filter.announced.resetWait(p)
+			r.restartSession(ctx, p, "libp2p: a connection no longer answers, replacing it")
 		})
 	}
 	wg.Wait()

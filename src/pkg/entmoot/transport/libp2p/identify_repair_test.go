@@ -100,7 +100,7 @@ func TestSessionRestartsBackOff(t *testing.T) {
 	restart := func(after time.Duration, want bool) {
 		t.Helper()
 		now = now.Add(after)
-		if got := subs.claimRestart(p, now, false); got != want {
+		if got := subs.claimRestart(p, now); got != want {
 			t.Fatalf("restart allowed = %v, want %v", got, want)
 		}
 	}
@@ -123,7 +123,7 @@ func TestRestartWaitEndsOnceTheSessionWorks(t *testing.T) {
 	router, p := pair.routers[0], pair.hosts[1].ID()
 	setLastRestart(router, p, 90*time.Second, 10*time.Minute)
 	router.resyncAnnounced(ctx, 0)
-	if !router.filter.announced.claimRestart(p, time.Now(), false) {
+	if !router.filter.announced.claimRestart(p, time.Now()) {
 		t.Fatal("a working session still has to wait")
 	}
 }
@@ -158,6 +158,37 @@ func TestGroupAddedRightAfterARestartIsRepaired(t *testing.T) {
 	pair.lives[0] = live
 	waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
 	pair.mustDeliverBothWays(t, ctx)
+}
+
+// A member that connected after a group was added has announced all it runs, so
+// a group it does not run must not cost it its connection.
+func TestMemberWithoutTheGroupKeepsItsNewConnection(t *testing.T) {
+	setLateSubscriptionGrace(t, 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pair := mustUnconnectedPair(t, ctx, "/ip4/127.0.0.1/tcp/0")
+	local, remote, router := pair.hosts[0], pair.hosts[1], pair.routers[0]
+	groupID, group := mustOpenGroup(t, pair.identities[0], pair.identities[1])
+	if _, err := router.AddGroup(ctx, LiveConfig{Host: local, GroupID: groupID, Group: group, Store: storetest.New(t)}); err != nil {
+		t.Fatal(err)
+	}
+	added := time.Now()
+	if err := remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	conn := remote.Network().ConnsToPeer(local.ID())[0]
+	waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
+	time.Sleep(time.Second) // the check after adding the group
+	if conn.IsClosed() {
+		t.Fatal("the check after adding the group closed the connection")
+	}
+	// A note made just before the member connected again.
+	router.filter.announced.note(remote.ID(), GroupTopic(groupID), announcedSub{missing: true, guessed: added})
+	router.resyncAnnounced(ctx, 0)
+	time.Sleep(500 * time.Millisecond)
+	if conn.IsClosed() {
+		t.Fatal("the note closed the connection")
+	}
 }
 
 // setLastRestart makes r believe that it restarted the session with p ago
