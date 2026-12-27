@@ -34,16 +34,17 @@ func TestConnectionToAKilledNodeIsReplaced(t *testing.T) {
 	pair.mustDeliverBothWays(t, ctx)
 }
 
-// A node whose webrtc-direct connection died may have come back over TCP. The
-// new connection stays, unless GossipSub still writes to the dead one.
-func TestDeadConnectionBesideALivingOne(t *testing.T) {
+// A node whose webrtc-direct connection died may have another one. That stays
+// if it lives, unless GossipSub still writes to the dead one.
+func TestDeadConnectionBesideAnother(t *testing.T) {
 	for _, test := range []struct {
-		name     string
-		writer   bool // whether GossipSub writes to the dead connection
-		keepsNew bool
+		name      string
+		writer    bool // whether GossipSub writes to the dead connection
+		otherDead bool
 	}{
-		{"unused", false, true},
+		{"unused", false, false},
 		{"used by GossipSub", true, false},
+		{"both dead", false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -51,8 +52,20 @@ func TestDeadConnectionBesideALivingOne(t *testing.T) {
 			pair := mustUnconnectedPair(t, ctx, "/ip4/127.0.0.1/udp/0/webrtc-direct")
 			_ = pair.routers[1].Close()
 			_ = pair.hosts[1].Close()
-			pair.mustStart(t, ctx, 1, "/ip4/127.0.0.1/tcp/0")
+			listen := "/ip4/127.0.0.1/tcp/0"
+			if test.otherDead {
+				listen = "/ip4/127.0.0.1/udp/0/webrtc-direct"
+			}
+			pair.mustStart(t, ctx, 1, listen)
+			pair.routers[1].staleConns.crossedDials = time.Hour // keep both connections
 			remote, local := pair.hosts[0], pair.hosts[1]
+			otherAddrs := local.Addrs()
+			var otherLink *udpLink
+			if test.otherDead {
+				var front multiaddr.Multiaddr
+				otherLink, front = mustLinkTo(t, local)
+				otherAddrs = []multiaddr.Multiaddr{front}
+			}
 			if !test.writer {
 				failFirstIdentify(remote)
 			}
@@ -75,18 +88,22 @@ func TestDeadConnectionBesideALivingOne(t *testing.T) {
 				}
 			}
 			_ = remote.Network().ClosePeer(local.ID())
-			if err := remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}); err != nil {
+			remote.Peerstore().ClearAddrs(local.ID()) // it would dial past the link
+			if err := remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: otherAddrs}); err != nil {
 				t.Fatal(err)
 			}
-			var living network.Conn
+			var other network.Conn
 			waitUntil(t, "the new connection is there", func() bool {
 				for _, conn := range local.Network().ConnsToPeer(remote.ID()) {
 					if conn != dead && hasPubsubReader(conn) && (test.writer || hasPubsubWriter(conn)) {
-						living = conn
+						other = conn
 					}
 				}
-				return living != nil
+				return other != nil
 			})
+			if test.otherDead {
+				otherLink.cut()
+			}
 			if dead.IsClosed() || hasPubsubWriter(dead) != test.writer {
 				t.Fatalf("dead connection closed %v, used by GossipSub %v", dead.IsClosed(), hasPubsubWriter(dead))
 			}
@@ -94,17 +111,38 @@ func TestDeadConnectionBesideALivingOne(t *testing.T) {
 			if !dead.IsClosed() {
 				t.Fatal("kept the dead connection")
 			}
-			if living.IsClosed() == test.keepsNew {
-				t.Fatalf("new connection closed = %v", living.IsClosed())
+			restarted := test.writer || test.otherDead
+			if other.IsClosed() != restarted {
+				t.Fatalf("other connection closed = %v, want %v", other.IsClosed(), restarted)
 			}
-			if !test.keepsNew {
+			if restarted {
 				// The node dials its members again for membership sync.
+				_ = remote.Network().ClosePeer(local.ID())
 				if err := remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
 			pair.mustDeliverBothWays(t, ctx)
+		})
+	}
+}
+
+// Silence is no answer on any transport, though each has its own timeout error.
+func TestSilentConnectionDoesNotAnswer(t *testing.T) {
+	for _, listen := range []string{"/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"} {
+		t.Run(listen, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			pair := mustLivePair(t, ctx, listen)
+			conn := pair.hosts[1].Network().ConnsToPeer(pair.hosts[0].ID())[0]
+			if !connAnswers(ctx, conn, 5*time.Second) {
+				t.Fatal("a living node does not answer")
+			}
+			pair.hosts[0].Network().SetStreamHandler(func(network.Stream) {})
+			if connAnswers(ctx, conn, 300*time.Millisecond) {
+				t.Fatal("silence counts as an answer")
+			}
 		})
 	}
 }

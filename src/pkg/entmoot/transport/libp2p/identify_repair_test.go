@@ -191,6 +191,23 @@ func TestMemberWithoutTheGroupKeepsItsNewConnection(t *testing.T) {
 	}
 }
 
+// The timer decides from a snapshot. An announcement that arrives meanwhile
+// must survive the removal of the guess it replaced.
+func TestForgettingAGuessKeepsAnAnnouncement(t *testing.T) {
+	subs, p, at := newAnnouncedSubs(), peer.ID("node"), time.Now()
+	subs.note(p, "topic", announcedSub{missing: true, guessed: at})
+	subs.note(p, "topic", announcedSub{missing: true})
+	subs.forgetGuess(p, "topic", at)
+	if _, noted := subs.snapshot()[p]["topic"]; !noted {
+		t.Fatal("the announcement was forgotten")
+	}
+	subs.note(p, "guess", announcedSub{missing: true, guessed: at})
+	subs.forgetGuess(p, "guess", at)
+	if _, noted := subs.snapshot()[p]["guess"]; noted {
+		t.Fatal("the guess was kept")
+	}
+}
+
 // setLastRestart makes r believe that it restarted the session with p ago
 // before now, and that the next restart has to wait for wait after that.
 func setLastRestart(r *LiveRouter, p peer.ID, ago, wait time.Duration) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -196,9 +195,10 @@ func (r *LiveRouter) checkDialedConnsLoop(ctx context.Context, every, timeout ti
 // anything sent on it. A connection the peer made needs no check: the peer's
 // keepalives end with it.
 //
-// If the peer has another connection, only the dead one is closed, unless
-// GossipSub writes to the peer on it: when that stream ends, GossipSub forgets
-// what the peer announced on the other one, so the session has to restart.
+// If the peer has another connection that answers, only the dead one is closed,
+// unless GossipSub writes to the peer on it: when that stream ends, GossipSub
+// forgets what the peer announced on the other one, so the session has to
+// restart.
 func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration) {
 	var wg sync.WaitGroup
 	for _, conn := range r.host.Network().Conns() {
@@ -211,7 +211,8 @@ func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration
 			}
 			p := conn.RemotePeer()
 			if !hasPubsubWriter(conn) && slices.ContainsFunc(r.host.Network().ConnsToPeer(p), func(other network.Conn) bool {
-				return other != conn && !other.Stat().Limited
+				// One that just closed fails at once, which counts as an answer.
+				return other != conn && !other.Stat().Limited && connAnswers(ctx, other, timeout) && !other.IsClosed()
 			}) {
 				slog.Warn("libp2p: a connection no longer answers, closing it beside another", slog.String("peer_id", p.String()))
 				_ = conn.Close()
@@ -240,7 +241,9 @@ func connAnswers(ctx context.Context, conn network.Conn, timeout time.Duration) 
 		_ = stream.SetDeadline(deadline)
 		err = multistream.SelectProtoOrFail(protocol.ID(ping.ID), stream)
 	}
-	silent := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
+	// Each transport has its own error for a deadline.
+	var expired interface{ Timeout() bool }
+	silent := errors.As(err, &expired) && expired.Timeout()
 	return !silent || bytesReceived(conn) > before
 }
 
