@@ -545,6 +545,22 @@ func TestPublishOnASlowClockIsNotDatedBeforeTheJoin(t *testing.T) {
 			if err := libp2ptransport.VerifyHistoricalMessage(node.session.group, message, time.Now()); (err == nil) != c.afterJoin {
 				t.Errorf("a node catching up says %v, want accepted: %t", err, c.afterJoin)
 			}
+			// The same words again are another message, dated later, also
+			// after a restart has forgotten the last date.
+			last := resp
+			for i := range 4 {
+				if i == 2 {
+					node.session.lastMessage = 0
+				}
+				next, frame := server.publishLocalMessage(ctx, gid, []string{"chat"}, []byte("hello"))
+				if frame != nil {
+					t.Fatalf("publish again: %s", frame.Message)
+				}
+				if next.MessageID == last.MessageID || next.TimestampMS <= last.TimestampMS {
+					t.Fatalf("message %d is dated %d ms after the one before it, same id: %t", i, next.TimestampMS-last.TimestampMS, next.MessageID == last.MessageID)
+				}
+				last = next
+			}
 		})
 	}
 }

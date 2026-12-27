@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Messages a node writes in quick succession keep their order, and the same
+  text sent twice is two messages. In v1.5.119 all messages of a new member on
+  a machine whose clock runs behind got one date until its clock caught up.
+
 ## [1.5.119] - 2026-12-27
 
 ### Fixed

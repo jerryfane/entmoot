@@ -1219,11 +1219,6 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 
 	// Build and sign the message with the same-key application and transport
 	// identity recorded in the roster.
-	now := time.Now().UnixMilli()
-	// Not further ahead than nodes accept: such a message would reach nobody.
-	if at := sess.group.AuthorTime(s.memberID, now); at-now < libp2ptransport.MaxMessageFutureSkew.Milliseconds() {
-		now = at
-	}
 	author := entmoot.NodeInfo{
 		MemberID:      &s.memberID,
 		PeerID:        s.peerID,
@@ -1237,18 +1232,18 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 	}
 
 	msg := entmoot.Message{
-		Version:   2,
-		GroupID:   gid,
-		Author:    author,
-		Timestamp: now,
-		Topics:    append([]string(nil), topics...),
-		Content:   append([]byte(nil), content...),
+		Version: 2,
+		GroupID: gid,
+		Author:  author,
+		Topics:  append([]string(nil), topics...),
+		Content: append([]byte(nil), content...),
 	}
 	head := sess.group.Canonical().ID
 	msg.RosterHead = &head
 
 	// Parent selection mirrors v0's cmdPublish: include up to 3 of
 	// the most-recent messages we have.
+	var previous int64
 	if existing, err := s.store.Range(ctx, gid, 0, 0); err == nil && len(existing) > 0 {
 		start := len(existing) - 3
 		if start < 0 {
@@ -1257,7 +1252,13 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 		for _, e := range existing[start:] {
 			msg.Parents = append(msg.Parents, e.ID)
 		}
+		for _, e := range existing {
+			if e.Timestamp > previous && messageAuthorMemberID(e) == s.memberID {
+				previous = e.Timestamp
+			}
+		}
 	}
+	msg.Timestamp = sess.messageTime(s.memberID, time.Now().UnixMilli(), previous)
 
 	signer, err := signing.NewLocalSigner(author, s.identity)
 	if err != nil {
@@ -1286,7 +1287,7 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 	return &ipc.PublishResp{
 		MessageID:   msg.ID,
 		GroupID:     gid,
-		TimestampMS: now,
+		TimestampMS: msg.Timestamp,
 	}, nil
 }
 
