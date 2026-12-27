@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,14 +38,25 @@ func TestConnectionToAKilledNodeIsReplaced(t *testing.T) {
 // A node whose webrtc-direct connection died may have another one. That stays
 // if it lives, unless GossipSub still writes to the dead one.
 func TestDeadConnectionBesideAnother(t *testing.T) {
+	const timeout = 500 * time.Millisecond
+	var asked atomic.Int64 // when the slow node was first asked
 	for _, test := range []struct {
 		name      string
 		writer    bool // whether GossipSub writes to the dead connection
 		otherDead bool
+		asked     func(network.Stream) // what the node does when asked on the other
+		restarts  bool
 	}{
-		{"unused", false, false},
-		{"used by GossipSub", true, false},
-		{"both dead", false, true},
+		{name: "unused"},
+		{name: "used by GossipSub", writer: true, restarts: true},
+		{name: "both dead", otherDead: true, restarts: true},
+		{name: "other slow", asked: func(s network.Stream) {
+			now := time.Now().UnixNano()
+			if !asked.CompareAndSwap(0, now) && now-asked.Load() >= int64(timeout) {
+				_ = s.Reset()
+			}
+		}},
+		{name: "other closes when asked", asked: func(s network.Stream) { _ = s.Conn().Close() }, restarts: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -107,13 +119,22 @@ func TestDeadConnectionBesideAnother(t *testing.T) {
 			if dead.IsClosed() || hasPubsubWriter(dead) != test.writer {
 				t.Fatalf("dead connection closed %v, used by GossipSub %v", dead.IsClosed(), hasPubsubWriter(dead))
 			}
-			pair.routers[1].checkDialedConns(ctx, 500*time.Millisecond)
+			if test.asked != nil {
+				remote.Network().SetStreamHandler(test.asked)
+			}
+			pair.routers[1].checkDialedConns(ctx, timeout)
 			if !dead.IsClosed() {
 				t.Fatal("kept the dead connection")
 			}
-			restarted := test.writer || test.otherDead
-			if other.IsClosed() != restarted {
-				t.Fatalf("other connection closed = %v, want %v", other.IsClosed(), restarted)
+			announced := pair.routers[1].filter.announced
+			announced.mu.Lock()
+			_, restarted := announced.restarted[remote.ID()]
+			announced.mu.Unlock()
+			if restarted != test.restarts || other.IsClosed() != test.restarts {
+				t.Fatalf("restarted %v, other connection closed %v; want both %v", restarted, other.IsClosed(), test.restarts)
+			}
+			if test.asked != nil {
+				return // the remote node serves no streams any more
 			}
 			if restarted {
 				// The node dials its members again for membership sync.
