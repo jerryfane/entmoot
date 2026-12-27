@@ -438,8 +438,9 @@ const maxLeaveLead = libp2ptransport.MaxMessageFutureSkew / 2
 // dateAfterOwnMessages returns the earliest date that lies after every message
 // author has stored here, or 0 if the present does. Messages lie ahead of a
 // clock that runs behind the author's join (see groupSession.messageTime), and
-// history refuses one dated after its author left. One so far ahead that a
-// leave after it would be refused is ignored.
+// history refuses one dated after its author left. Messages more than
+// membership.MaxRecordSkew ahead are ignored: nodes would reject a leave record
+// dated after them.
 func dateAfterOwnMessages(dataDir string, gid entmoot.GroupID, author entmoot.MemberID) (int64, error) {
 	messages, err := store.OpenSQLite(dataDir)
 	if err != nil {
