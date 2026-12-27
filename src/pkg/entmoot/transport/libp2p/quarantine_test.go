@@ -287,6 +287,37 @@ func TestHeldMessageFromBeforeTheJoinIsDropped(t *testing.T) {
 	}
 }
 
+// The author of a held message is removed before the message is released. The
+// historical rule alone would accept it, since it is dated before the removal.
+// It waits once more, as for any author who is not a member, and expires.
+func TestHeldMessageOfARemovedAuthorIsNotStored(t *testing.T) {
+	f := newQuarantineFixture(t)
+	f.admitAhead(t, f.member)
+	head := f.checkpointAhead(t)
+	f.clock = time.UnixMilli(head.Timestamp + 1)
+	message := f.signedAt(t, f.member, head.ID, "held, then removed")
+	if got := f.ingest(t, f.member, message); got != pubsub.ValidationIgnore {
+		t.Fatalf("validation = %v, want ignore", got)
+	}
+	f.syncLocal(t, []membership.Checkpoint{head}, nil)
+	f.local.SetNow(func() time.Time { return f.clock.Add(time.Second) })
+	if _, err := f.local.SignRecord(f.founder, membership.Record{
+		Kind: membership.KindRemove, Subject: mustNode(t, f.member),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ingested, dropped := f.group.DrainQuarantine(context.Background()); ingested != 0 || dropped != 0 {
+		t.Fatalf("drained %d and dropped %d, want 0 and 0", ingested, dropped)
+	}
+	f.clock = f.clock.Add(quarantineTTL + time.Second)
+	if held := f.group.QuarantinedMessages(); held != 0 {
+		t.Fatalf("still holding %d messages of the removed author", held)
+	}
+	if has, err := f.store.Has(context.Background(), f.groupID, message.ID); err != nil || has {
+		t.Fatalf("the message was stored: has=%t err=%v", has, err)
+	}
+}
+
 // One key that is not a member must not keep a newcomer's message out, and a
 // banned author or a forged signature is not worth a wait.
 func TestUnknownAuthorsAreHeldWithinBounds(t *testing.T) {

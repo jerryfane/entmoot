@@ -199,6 +199,43 @@ func TestTheAdminThatSignedACheckpointSignsItsWindow(t *testing.T) {
 	}
 }
 
+// On a clock that runs behind, a join is dated after what the group holds and so
+// ahead of now. What its author writes next must not be dated before it.
+func TestAuthorTimeIsNotBeforeTheAuthorsJoin(t *testing.T) {
+	f := newFixture(t, Policy{JoinRule: JoinRuleOpen, CheckpointEvery: DefaultCheckpointEvery})
+	f.tick(1_000)
+	f.join(mustIdentity(t))
+	behind := f.clockMS - 500
+	f.clockMS = behind
+	newcomer, stranger := mustIdentity(t), mustIdentity(t)
+	join, err := f.group.SignRecord(newcomer, Record{Kind: KindJoin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if join.Timestamp <= behind {
+		t.Fatalf("fixture: the join is dated %d, not ahead of the clock at %d", join.Timestamp, behind)
+	}
+	for name, c := range map[string]struct {
+		author    *keystore.Identity
+		now, want int64
+	}{
+		"clock behind the join": {newcomer, behind, join.Timestamp},
+		"clock past the join":   {newcomer, join.Timestamp + 7, join.Timestamp + 7},
+		"founder":               {f.founder, behind, behind},
+		"not a member":          {stranger, behind, behind},
+	} {
+		if got := f.group.AuthorTime(f.memberID(c.author), c.now); got != c.want {
+			t.Errorf("%s: dated %d, want %d", name, got, c.want)
+		}
+	}
+	// Once a checkpoint covers the join, citing it is enough.
+	f.clockMS = join.Timestamp + 100
+	f.signCheckpoint(t)
+	if got := f.group.AuthorTime(f.memberID(newcomer), behind); got != behind {
+		t.Errorf("at a checkpoint that lists the author: dated %d, want %d", got, behind)
+	}
+}
+
 // A record can arrive between the moment a checkpoint is folded and the moment
 // it applies, dated before it. The list must hold what was folded in, or no
 // late node could ever use it.

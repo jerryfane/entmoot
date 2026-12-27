@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
@@ -177,7 +178,7 @@ func (g *LiveGroup) DrainQuarantine(ctx context.Context) (ingested int, dropped 
 		// neither buffer.
 		ready := append(g.quarantine.take(g.known), g.newcomers.take(g.isMember)...)
 		if len(ready) == 0 {
-			return ingested, dropped
+			break
 		}
 		for _, message := range ready {
 			// Membership moved on since the message arrived, so re-run the full
@@ -210,6 +211,16 @@ func (g *LiveGroup) DrainQuarantine(ctx context.Context) (ingested int, dropped 
 			}
 		}
 	}
+	if ingested > 0 {
+		slog.Info("libp2p: held messages ingested",
+			slog.String("group_id", g.cfg.GroupID.String()), slog.Int("messages", ingested))
+	}
+	if dropped > 0 {
+		// Silence would hide a message that never arrives.
+		slog.Warn("libp2p: held messages dropped",
+			slog.String("group_id", g.cfg.GroupID.String()), slog.Int("messages", dropped))
+	}
+	return ingested, dropped
 }
 
 // known reports whether this node can now place a cited head: a checkpoint it
