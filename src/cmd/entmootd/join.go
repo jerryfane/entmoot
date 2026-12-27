@@ -1246,7 +1246,7 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 			Message: "local signer: " + err.Error(),
 		}
 	}
-	msg, err = sess.publish(ctx, s.store, signer, s.memberID, msg)
+	msg, err = sess.publish(ctx, signer, msg)
 	if err != nil {
 		return nil, &ipc.ErrorFrame{
 			Type:    "error",

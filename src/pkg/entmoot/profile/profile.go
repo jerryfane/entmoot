@@ -38,9 +38,8 @@ const MaxDisplayNameLength = 64
 // MaxClockSkew bounds how far ahead of the receiving node a profile may be
 // dated. Ordering uses the author's own timestamp, so without a bound one
 // message dated far in the future would win every later comparison and pin a
-// member's name permanently. The same 5 minutes bounds membership records, for
-// the same reason: see MaxRecordSkew in pkg/entmoot/membership/group.go, which
-// is unexported, so this constant is a deliberate copy rather than a reference.
+// member's name permanently. membership.MaxRecordSkew bounds membership records
+// for the same reason; nothing needs the two to be equal.
 const MaxClockSkew = 5 * time.Minute
 
 // MaxDisplayNameBytes must not exceed the store's own hostname cap
