@@ -500,8 +500,9 @@ func deleteCheckpointTx(ctx context.Context, tx *sql.Tx, id entmoot.RosterEntryI
 }
 
 // storeWholeTx replaces a checkpoint's delta, if it is stored as one, by the
-// whole checkpoint: the one it builds on is about to go.
-func storeWholeTx(ctx context.Context, tx *sql.Tx, cp Checkpoint, isCanonical bool) error {
+// whole checkpoint: the one it builds on is about to go. That is never the one
+// before the canonical checkpoint, so cp is not canonical.
+func storeWholeTx(ctx context.Context, tx *sql.Tx, cp Checkpoint) error {
 	result, err := tx.ExecContext(ctx, `DELETE FROM membership_deltas WHERE checkpoint_id = ?;`, cp.ID[:])
 	if err != nil {
 		return fmt.Errorf("membership: replace checkpoint delta: %w", err)
@@ -509,5 +510,5 @@ func storeWholeTx(ctx context.Context, tx *sql.Tx, cp Checkpoint, isCanonical bo
 	if n, err := result.RowsAffected(); err != nil || n == 0 {
 		return err
 	}
-	return insertCheckpointTx(ctx, tx, cp, isCanonical)
+	return insertCheckpointTx(ctx, tx, cp, false)
 }
