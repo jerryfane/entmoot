@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.122] - 2026-12-27
+
 ### Fixed
 
 - `roster leave` on a machine whose clock was set back refuses, and says when to
