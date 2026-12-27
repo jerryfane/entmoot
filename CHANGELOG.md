@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Two nodes connected over webrtc-direct exchange live messages again within
+  about half a minute when one could not identify the other as they connected,
+  as can happen on a busy machine. No live messages passed between them until
+  the connection was replaced.
+
 ## [1.5.122] - 2026-12-27
 
 ### Fixed
