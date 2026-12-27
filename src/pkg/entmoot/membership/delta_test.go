@@ -20,7 +20,7 @@ func TestShareMembersKeepsWhatTheCheckpointLists(t *testing.T) {
 	}
 	previous := []entmoot.NodeInfo{entry(1, "a"), entry(2, "b"), entry(4, "d"), entry(5, "e"), entry(6, "f")}
 	next := list()
-	shareMembers(previous, next)
+	shareMembers(Checkpoint{Members: previous}, next)
 	if !reflect.DeepEqual(next, list()) {
 		t.Fatalf("sharing changed the list: %+v", next)
 	}

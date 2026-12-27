@@ -388,16 +388,12 @@ func (cp Checkpoint) member(id entmoot.MemberID) (entmoot.NodeInfo, bool) {
 	return cp.Members[at], true
 }
 
-// shareMembers replaces the entries of next that equal one of previous by it.
-// Both are sorted by member id.
-func shareMembers(previous, next []entmoot.NodeInfo) {
+// shareMembers replaces the entries of next that previous lists unchanged by
+// those of previous.
+func shareMembers(previous Checkpoint, next []entmoot.NodeInfo) {
 	for i, member := range next {
-		id := memberIDOf(member)
-		for len(previous) > 0 && compareKeys(memberIDOf(previous[0]), id) < 0 {
-			previous = previous[1:]
-		}
-		if len(previous) > 0 && reflect.DeepEqual(previous[0], member) {
-			next[i] = previous[0]
+		if before, ok := previous.member(memberIDOf(member)); ok && reflect.DeepEqual(before, member) {
+			next[i] = before
 		}
 	}
 }

@@ -1908,7 +1908,7 @@ func (g *Group) settleCanonicalLocked() error {
 	}
 	for id, cp := range g.checkpoints {
 		if slices.Contains(dropped, cp.Previous) && !slices.Contains(dropped, id) {
-			if err := storeWholeTx(ctx, tx, cp, id == best.ID); err != nil {
+			if err := storeWholeTx(ctx, tx, cp); err != nil {
 				_ = tx.Rollback()
 				return err
 			}
@@ -2292,7 +2292,7 @@ func identityInfo(identity *keystore.Identity) (entmoot.NodeInfo, error) {
 // than all else a group holds.
 func (g *Group) retainLocked(cp Checkpoint) {
 	g.applied++
-	shareMembers(g.checkpoints[cp.Previous].Members, cp.Members)
+	shareMembers(g.checkpoints[cp.Previous], cp.Members)
 	g.checkpoints[cp.ID] = cp
 }
 
