@@ -395,6 +395,38 @@ func TestSQLiteLatestUsesBoundedIndexOrder(t *testing.T) {
 	}
 }
 
+func TestSQLiteNewestAuthorDate(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	gid, author, other := randGroupID(t), testAuthor(1, 1), testAuthor(2, 2)
+	newest := func(until int64) int64 {
+		t.Helper()
+		got, err := s.NewestAuthorDate(ctx, gid, messageMemberID(entmoot.Message{Author: author}), until)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := newest(5_000); got != 0 {
+		t.Fatalf("newest in a group without messages = %d, want 0", got)
+	}
+	for _, m := range []entmoot.Message{
+		mkMsg(t, gid, author, 1_000, "old"), mkMsg(t, gid, author, 2_000, "new"),
+		mkMsg(t, gid, author, 5_000, "too far"), mkMsg(t, gid, other, 3_000, "other"),
+	} {
+		if _, err := s.Put(ctx, gid, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := newest(5_000); got != 2_000 {
+		t.Fatalf("newest = %d, want 2000", got)
+	}
+}
+
 // TestSQLiteFilePermissions verifies that the created SQLite database file
 // is 0600 (owner-only read/write), matching the layout expected in
 // CLI_DESIGN.md.

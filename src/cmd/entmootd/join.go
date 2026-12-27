@@ -1238,26 +1238,6 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 		Topics:  append([]string(nil), topics...),
 		Content: append([]byte(nil), content...),
 	}
-	sess.publishing.Lock()
-	defer sess.publishing.Unlock()
-	head := sess.group.Canonical().ID
-	msg.RosterHead = &head
-
-	existing, err := s.store.Range(ctx, gid, 0, 0)
-	if err != nil {
-		return nil, &ipc.ErrorFrame{
-			Type:    "error",
-			Code:    ipc.CodeInternal,
-			Message: "read messages: " + err.Error(),
-		}
-	}
-	// Parent selection mirrors v0's cmdPublish: include up to 3 of
-	// the most-recent messages we have.
-	for _, e := range existing[max(0, len(existing)-3):] {
-		msg.Parents = append(msg.Parents, e.ID)
-	}
-	msg.Timestamp = sess.messageTime(s.memberID, head, time.Now().UnixMilli(), existing)
-
 	signer, err := signing.NewLocalSigner(author, s.identity)
 	if err != nil {
 		return nil, &ipc.ErrorFrame{
@@ -1266,19 +1246,12 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 			Message: "local signer: " + err.Error(),
 		}
 	}
-	msg, err = signing.SignMessage(ctx, signer, msg)
+	msg, err = sess.publish(ctx, s.store, signer, s.memberID, msg)
 	if err != nil {
 		return nil, &ipc.ErrorFrame{
 			Type:    "error",
-			Code:    ipc.CodeInternal,
-			Message: "sign message: " + err.Error(),
-		}
-	}
-	if _, err := sess.live.Publish(ctx, msg); err != nil {
-		return nil, &ipc.ErrorFrame{
-			Type:    "error",
 			Code:    publishErrorCode(err),
-			Message: "gossiper.Publish: " + err.Error(),
+			Message: err.Error(),
 		}
 	}
 
