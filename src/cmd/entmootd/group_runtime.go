@@ -122,20 +122,24 @@ type groupSession struct {
 	// reconciler wakes reconcileMembership, the session's worker that brings
 	// held messages and issued invites in line with the group's membership.
 	reconciler *membershipReconciler
-	// lastMessage is the date of the last message this node wrote here.
-	lastMessageMu sync.Mutex
-	lastMessage   int64
+	// publishing is held while this node dates a message and stores it, so the
+	// next one is dated with this one in the store.
+	publishing sync.Mutex
 }
 
-// messageTime dates a message this node writes at nowMS citing head: not before its own
-// join (see Group.AuthorTime), and after its previous message, whose stored
-// date the caller knows as previousMS. Messages of one date have no order, and
-// two with the same content are one message. A date nodes would refuse as too
-// far ahead is not used, so a join or message dated that far ahead of this
-// clock does not hold the node back.
-func (s *groupSession) messageTime(author entmoot.MemberID, head entmoot.RosterEntryID, nowMS, previousMS int64) int64 {
-	s.lastMessageMu.Lock()
-	defer s.lastMessageMu.Unlock()
+// maxOrderLead is how far past the present a message may be dated to follow
+// this node's previous one. A previous message further ahead than that was
+// dated by a clock since corrected, and following it would bring new messages
+// close to the date other nodes refuse.
+const maxOrderLead = 5 * time.Second
+
+// messageTime dates a message this node writes at nowMS citing head: not
+// before its own join (see Group.AuthorTime), and after its previous message
+// among held, unless that one is more than maxOrderLead ahead. Messages of one
+// date have no order, and two with the same content are one message. A date
+// nodes would refuse as too far ahead is not used, so a join dated that far
+// ahead of this clock does not hold the node back. The caller holds publishing.
+func (s *groupSession) messageTime(author entmoot.MemberID, head entmoot.RosterEntryID, nowMS int64, held []entmoot.Message) int64 {
 	limit := nowMS + libp2ptransport.MaxMessageFutureSkew.Milliseconds()
 	joined := s.group.AuthorTime(author, head, nowMS)
 	if joined >= limit {
@@ -143,12 +147,15 @@ func (s *groupSession) messageTime(author entmoot.MemberID, head entmoot.RosterE
 			slog.String("group_id", s.groupID.String()), slog.Int64("behind_ms", joined-nowMS))
 	}
 	date := nowMS
-	for _, floor := range []int64{joined, previousMS + 1, s.lastMessage + 1} {
-		if floor > date && floor < limit {
-			date = floor
+	if joined < limit {
+		date = max(date, joined)
+	}
+	latest := min(date+maxOrderLead.Milliseconds(), limit-1)
+	for _, message := range held {
+		if message.Timestamp >= date && message.Timestamp < latest && messageAuthorMemberID(message) == author {
+			date = message.Timestamp + 1
 		}
 	}
-	s.lastMessage = date
 	return date
 }
 

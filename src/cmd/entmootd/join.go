@@ -1238,27 +1238,25 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 		Topics:  append([]string(nil), topics...),
 		Content: append([]byte(nil), content...),
 	}
+	sess.publishing.Lock()
+	defer sess.publishing.Unlock()
 	head := sess.group.Canonical().ID
 	msg.RosterHead = &head
 
-	// Parent selection mirrors v0's cmdPublish: include up to 3 of
-	// the most-recent messages we have.
-	var previous int64
-	if existing, err := s.store.Range(ctx, gid, 0, 0); err == nil && len(existing) > 0 {
-		start := len(existing) - 3
-		if start < 0 {
-			start = 0
-		}
-		for _, e := range existing[start:] {
-			msg.Parents = append(msg.Parents, e.ID)
-		}
-		for _, e := range existing {
-			if e.Timestamp > previous && messageAuthorMemberID(e) == s.memberID {
-				previous = e.Timestamp
-			}
+	existing, err := s.store.Range(ctx, gid, 0, 0)
+	if err != nil {
+		return nil, &ipc.ErrorFrame{
+			Type:    "error",
+			Code:    ipc.CodeInternal,
+			Message: "read messages: " + err.Error(),
 		}
 	}
-	msg.Timestamp = sess.messageTime(s.memberID, head, time.Now().UnixMilli(), previous)
+	// Parent selection mirrors v0's cmdPublish: include up to 3 of
+	// the most-recent messages we have.
+	for _, e := range existing[max(0, len(existing)-3):] {
+		msg.Parents = append(msg.Parents, e.ID)
+	}
+	msg.Timestamp = sess.messageTime(s.memberID, head, time.Now().UnixMilli(), existing)
 
 	signer, err := signing.NewLocalSigner(author, s.identity)
 	if err != nil {
