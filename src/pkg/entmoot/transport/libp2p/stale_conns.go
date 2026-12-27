@@ -206,13 +206,13 @@ func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration
 			continue
 		}
 		wg.Go(func() {
-			if connAnswers(ctx, conn, timeout) || connAnswers(ctx, conn, timeout) || ctx.Err() != nil {
+			if connAnswersInTwo(ctx, conn, timeout) || ctx.Err() != nil {
 				return
 			}
 			p := conn.RemotePeer()
 			if !hasPubsubWriter(conn) && slices.ContainsFunc(r.host.Network().ConnsToPeer(p), func(other network.Conn) bool {
 				// One that just closed fails at once, which counts as an answer.
-				return other != conn && !other.Stat().Limited && connAnswers(ctx, other, timeout) && !other.IsClosed()
+				return other != conn && !other.Stat().Limited && connAnswersInTwo(ctx, other, timeout) && !other.IsClosed()
 			}) {
 				slog.Warn("libp2p: a connection no longer answers, closing it beside another", slog.String("peer_id", p.String()))
 				_ = conn.Close()
@@ -223,6 +223,12 @@ func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration
 		})
 	}
 	wg.Wait()
+}
+
+// connAnswersInTwo asks a second time before it calls a connection dead: on a
+// slow link one answer may be late.
+func connAnswersInTwo(ctx context.Context, conn network.Conn, timeout time.Duration) bool {
+	return connAnswers(ctx, conn, timeout) || connAnswers(ctx, conn, timeout)
 }
 
 // connAnswers reports whether the far end answers on conn, be it with a

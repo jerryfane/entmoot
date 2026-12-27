@@ -137,12 +137,7 @@ func (s *announcedSubs) look(p peer.ID, topic string, missing bool) {
 func (s *announcedSubs) forget(p peer.ID, topic string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if topics, ok := s.byPeer[p]; ok {
-		delete(topics, topic)
-		if len(topics) == 0 {
-			delete(s.byPeer, p)
-		}
-	}
+	s.removeLocked(p, topic)
 }
 
 // forgetGuess forgets a subscription guessed at the given time, unless the peer
@@ -151,10 +146,14 @@ func (s *announcedSubs) forgetGuess(p peer.ID, topic string, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sub, noted := s.byPeer[p][topic]; noted && sub.guessed.Equal(at) {
-		delete(s.byPeer[p], topic)
-		if len(s.byPeer[p]) == 0 {
-			delete(s.byPeer, p)
-		}
+		s.removeLocked(p, topic)
+	}
+}
+
+func (s *announcedSubs) removeLocked(p peer.ID, topic string) {
+	delete(s.byPeer[p], topic)
+	if len(s.byPeer[p]) == 0 {
+		delete(s.byPeer, p)
 	}
 }
 
