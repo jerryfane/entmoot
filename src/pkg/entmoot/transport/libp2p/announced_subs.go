@@ -78,6 +78,8 @@ type announcedSubs struct {
 	mu        sync.Mutex
 	byPeer    map[peer.ID]map[string]announcedSub
 	restarted map[peer.ID]sessionRestart
+	// restartWait is sessionRestartInterval, unless a test shortens it.
+	restartWait time.Duration
 }
 
 // sessionRestart is the last restart of the session with a peer and how long
@@ -99,7 +101,11 @@ type announcedSub struct {
 }
 
 func newAnnouncedSubs() *announcedSubs {
-	return &announcedSubs{byPeer: make(map[peer.ID]map[string]announcedSub), restarted: make(map[peer.ID]sessionRestart)}
+	return &announcedSubs{
+		byPeer:      make(map[peer.ID]map[string]announcedSub),
+		restarted:   make(map[peer.ID]sessionRestart),
+		restartWait: sessionRestartInterval,
+	}
 }
 
 // note records an announced subscription; one the filter refused is missing
@@ -181,7 +187,7 @@ func (s *announcedSubs) claimRestart(p peer.ID, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	maps.DeleteFunc(s.restarted, func(_ peer.ID, last sessionRestart) bool { return now.Sub(last.at) >= 2*last.wait })
-	wait := sessionRestartInterval
+	wait := s.restartWait
 	if last, ok := s.restarted[p]; ok {
 		if now.Sub(last.at) < last.wait {
 			return false
@@ -199,7 +205,7 @@ func (s *announcedSubs) resetWait(p peer.ID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if last, ok := s.restarted[p]; ok {
-		last.wait = sessionRestartInterval
+		last.wait = s.restartWait
 		s.restarted[p] = last
 	}
 }
