@@ -55,11 +55,6 @@ type Group struct {
 	db          *sql.DB
 	lease       *writerLease
 	checkpoints map[entmoot.RosterEntryID]Checkpoint
-	// membersAt indexes each retained checkpoint's membership, so asking
-	// whether someone was a member at a cited checkpoint is a lookup rather
-	// than a scan of the member list. Verifying old messages does this for
-	// every message, so it has to be cheap at any group size.
-	membersAt   map[entmoot.RosterEntryID]map[entmoot.MemberID]entmoot.NodeInfo
 	canonicalID entmoot.RosterEntryID
 	records     map[entmoot.RosterEntryID]Record
 	// history holds the records checkpoints have retired. Nothing projects
@@ -308,7 +303,6 @@ func newGroup(dir string, groupID entmoot.GroupID, db *sql.DB) (*Group, error) {
 		db:          db,
 		lease:       &writerLease{path: filepath.Join(dir, lockFileName)},
 		checkpoints: make(map[entmoot.RosterEntryID]Checkpoint, len(stored.checkpoints)),
-		membersAt:   make(map[entmoot.RosterEntryID]map[entmoot.MemberID]entmoot.NodeInfo, len(stored.checkpoints)),
 		canonicalID: stored.canonicalID,
 		records:     make(map[entmoot.RosterEntryID]Record, len(stored.records)),
 		history:     make(map[entmoot.RosterEntryID]Record, len(stored.history)),
@@ -469,11 +463,11 @@ func (g *Group) RemovedAt(ids []entmoot.MemberID, self entmoot.MemberID) map[ent
 	for _, rec := range g.history {
 		covered = append(covered, rec)
 	}
-	// The canonical chain, newest first. A checkpoint's member index is
-	// never changed once stored, so sharing it outside the lock is safe.
-	var chain []chainCheckpoint
+	// The canonical chain, newest first. A checkpoint is never changed once
+	// stored, so sharing it outside the lock is safe.
+	var chain []Checkpoint
 	for cp, ok := g.checkpoints[g.canonicalID]; ok && len(chain) <= len(g.checkpoints); cp, ok = g.checkpoints[cp.Previous] {
-		chain = append(chain, chainCheckpoint{Checkpoint: cp, members: g.membersAt[cp.ID]})
+		chain = append(chain, cp)
 	}
 	appliedAt := maps.Clone(g.removalAppliedAt)
 	departedAt := maps.Clone(g.departedAt)
@@ -497,8 +491,8 @@ func (g *Group) RemovedAt(ids []entmoot.MemberID, self entmoot.MemberID) map[ent
 	}
 	if all {
 		for _, cp := range chain {
-			for id := range cp.members {
-				want(id)
+			for _, member := range cp.Members {
+				want(memberIDOf(member))
 			}
 		}
 	}
@@ -531,7 +525,7 @@ func (g *Group) RemovedAt(ids []entmoot.MemberID, self entmoot.MemberID) map[ent
 	}
 	for _, cp := range chain {
 		for id := range wanted {
-			if _, in := cp.members[id]; in && cp.Timestamp > lastSeen[id] {
+			if _, in := cp.member(id); in && cp.Timestamp > lastSeen[id] {
 				lastSeen[id] = cp.Timestamp
 			}
 		}
@@ -559,7 +553,7 @@ func (g *Group) RemovedAt(ids []entmoot.MemberID, self entmoot.MemberID) map[ent
 			if chain[k].Timestamp <= lastSeen[id] {
 				break
 			}
-			if _, in := chain[k].members[id]; !in {
+			if _, in := chain[k].member(id); !in {
 				where.out, where.previous = k, -1
 				if k+1 < len(chain) {
 					where.previous = k + 1
@@ -704,7 +698,7 @@ type endingsCache struct {
 // checkpoint is the same and that projection began no later, or else a new
 // one, which is kept in its place. applied is g.applied as read with chain,
 // window and covered.
-func (g *Group) endingsFrom(chain []chainCheckpoint, applied uint64, window, covered []Record) *membershipEndings {
+func (g *Group) endingsFrom(chain []Checkpoint, applied uint64, window, covered []Record) *membershipEndings {
 	canonical, start := chain[0].ID, chain[len(chain)-1].Sequence
 	g.endingsMu.Lock()
 	cached := g.endingsCache
@@ -712,7 +706,7 @@ func (g *Group) endingsFrom(chain []chainCheckpoint, applied uint64, window, cov
 	if cached.endings != nil && cached.canonical == canonical && cached.applied == applied && cached.endings.from <= start {
 		return cached.endings
 	}
-	oldestFirst := make([]chainCheckpoint, len(chain))
+	oldestFirst := make([]Checkpoint, len(chain))
 	for k, cp := range chain {
 		oldestFirst[len(chain)-1-k] = cp
 	}
@@ -1173,7 +1167,7 @@ func (g *Group) RewoundMemberInfos() []entmoot.NodeInfo {
 func (g *Group) MemberAt(id entmoot.MemberID, checkpoint entmoot.RosterEntryID, atMS int64) (info entmoot.NodeInfo, active bool, known bool) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	if _, ok := g.membersAt[checkpoint]; !ok {
+	if _, ok := g.checkpoints[checkpoint]; !ok {
 		if g.legacy != nil {
 			return g.legacy.MemberAt(id, checkpoint)
 		}
@@ -1203,8 +1197,8 @@ func (g *Group) MemberAt(id entmoot.MemberID, checkpoint entmoot.RosterEntryID, 
 	}
 	moved := slices.ContainsFunc(window, func(rec Record) bool { return recordMoves(rec, id) })
 	if closed && !isSigned {
-		_, inBase := g.membersAt[base.ID][id]
-		_, inNext := g.membersAt[next.ID][id]
+		_, inBase := base.member(id)
+		_, inNext := next.member(id)
 		if moved || inBase != inNext {
 			if _, complete := windowReproduces(base, next, g.windowLocked(base, next.Timestamp)); !complete {
 				return entmoot.NodeInfo{}, false, true
@@ -1213,12 +1207,11 @@ func (g *Group) MemberAt(id entmoot.MemberID, checkpoint entmoot.RosterEntryID, 
 	}
 	// Only a record that moves the member can change whether it is one, so
 	// the checkpoint alone answers unless such a record falls in the window.
-	members := g.membersAt[base.ID]
+	member, present := base.member(id)
 	if moved {
 		state, _ := Project(base, window)
-		members = state.Members
+		member, present = state.Members[id]
 	}
-	member, present := members[id]
 	if !present {
 		return entmoot.NodeInfo{}, false, true
 	}
@@ -1500,7 +1493,7 @@ func (g *Group) applyCheckpoint(cp Checkpoint) (bool, error) {
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("membership: commit checkpoint: %w", err)
 	}
-	g.retainLocked(cp)
+	g.retainLocked(cloneCheckpoint(cp))
 	if err := g.settleCanonicalLocked(); err != nil {
 		return true, err
 	}
@@ -1935,10 +1928,10 @@ func (g *Group) settleCanonicalLocked() error {
 	// member set only to throw it away.
 	if outgoing, ok := g.checkpoints[g.canonicalID]; ok && best.Timestamp < outgoing.Timestamp {
 		if g.rewoundMembers == nil {
-			g.rewoundMembers = make(map[entmoot.MemberID]entmoot.NodeInfo, len(g.membersAt[outgoing.ID]))
+			g.rewoundMembers = make(map[entmoot.MemberID]entmoot.NodeInfo, len(outgoing.Members))
 		}
-		for id, info := range g.membersAt[outgoing.ID] {
-			g.rewoundMembers[id] = cloneNodeInfo(info)
+		for _, info := range outgoing.Members {
+			g.rewoundMembers[memberIDOf(info)] = cloneNodeInfo(info)
 		}
 		if outgoing.Timestamp > g.rewoundFrom {
 			g.rewoundFrom = outgoing.Timestamp
@@ -1954,7 +1947,6 @@ func (g *Group) settleCanonicalLocked() error {
 	g.canonicalID = best.ID
 	for _, id := range dropped {
 		delete(g.checkpoints, id)
-		delete(g.membersAt, id)
 	}
 	if retireBefore > 0 {
 		for id, rec := range g.records {
@@ -2286,16 +2278,14 @@ func identityInfo(identity *keystore.Identity) (entmoot.NodeInfo, error) {
 	}, nil
 }
 
-// retainLocked stores a checkpoint and indexes its membership.
+// retainLocked stores a verified checkpoint, which the group owns from then on.
+// It shares the member entries that did not change with the one before it:
+// every checkpoint lists every member, so copies of them would take more memory
+// than all else a group holds.
 func (g *Group) retainLocked(cp Checkpoint) {
 	g.applied++
-	stored := cloneCheckpoint(cp)
-	g.checkpoints[stored.ID] = stored
-	index := make(map[entmoot.MemberID]entmoot.NodeInfo, len(stored.Members))
-	for _, member := range stored.Members {
-		index[memberIDOf(member)] = member
-	}
-	g.membersAt[stored.ID] = index
+	shareMembers(g.checkpoints[cp.Previous].Members, cp.Members)
+	g.checkpoints[cp.ID] = cp
 }
 
 // recordCoveredLocked reports whether the canonical checkpoint already accounts
