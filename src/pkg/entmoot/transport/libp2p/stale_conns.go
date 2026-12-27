@@ -1,6 +1,10 @@
 package libp2ptransport
 
 import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -10,6 +14,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
+	"github.com/multiformats/go-multistream"
 )
 
 // staleConns is what closeStaleWebRTCConns keeps for one router.
@@ -24,10 +30,17 @@ type staleConns struct {
 	closeConn func(network.Conn) error
 	// clearTimeout is staleClearTimeout, raised by a test.
 	clearTimeout time.Duration
+	// crossedDials is crossedDialWindow, lowered by a test.
+	crossedDials time.Duration
 }
 
 // staleClearTimeout bounds how long a new page's GossipSub stream is held.
 const staleClearTimeout = 2 * time.Second
+
+// crossedDialWindow is how much older than a peer's new connection our own to
+// it must be to be stale. Two nodes that dial each other at the same moment
+// would otherwise each close the connection the other keeps.
+const crossedDialWindow = 15 * time.Second
 
 // closeStaleWebRTCConns closes an older inbound webrtc-direct connection from
 // a peer as soon as that peer dials in again over webrtc-direct.
@@ -41,21 +54,32 @@ const staleClearTimeout = 2 * time.Second
 // the old connection at once moves that reset to the moment the page
 // reconnects, and pubsubHost holds the page's SUBSCRIBE until it is over.
 //
+// The connection this node itself made to the peer is stale as well: a peer
+// dials only when it has no connection. That happens when a node restarts and
+// its goodbye is lost; see checkDialedConns for why nothing else notices.
+//
 // Only webrtc-direct is touched: browsers reach the node only that way and a
 // page holds one connection, while native peers may keep TCP and WebSocket
 // connections side by side on purpose.
 func closeStaleWebRTCConns(h host.Host) *staleConns {
-	c := &staleConns{clearing: make(map[peer.ID]chan struct{}), closeConn: network.Conn.Close, clearTimeout: staleClearTimeout}
+	c := &staleConns{clearing: make(map[peer.ID]chan struct{}), closeConn: network.Conn.Close, clearTimeout: staleClearTimeout, crossedDials: crossedDialWindow}
 	c.notifiee = &network.NotifyBundle{ConnectedF: func(n network.Network, fresh network.Conn) {
 		if fresh.Stat().Direction != network.DirInbound || !isWebRTCDirect(fresh) {
 			return
 		}
 		for _, old := range n.ConnsToPeer(fresh.RemotePeer()) {
-			if old == fresh || old.Stat().Direction != network.DirInbound || !isWebRTCDirect(old) {
+			if old == fresh || !isWebRTCDirect(old) {
 				continue
 			}
-			if old.Stat().Opened.After(fresh.Stat().Opened) {
+			olderBy := fresh.Stat().Opened.Sub(old.Stat().Opened)
+			if olderBy < 0 {
 				continue
+			}
+			if old.Stat().Direction == network.DirOutbound {
+				if olderBy < c.crossedDials {
+					continue
+				}
+				slog.Warn("libp2p: a node dialled in again, closing the old connection to it", slog.String("peer_id", old.RemotePeer().String()))
 			}
 			// Noted here, before the new connection accepts its first stream.
 			if hasPubsubWriter(old) {
@@ -131,6 +155,68 @@ func (h pubsubHost) SetStreamHandler(id protocol.ID, handler network.StreamHandl
 		h.stale.waitCleared(s.Conn().RemotePeer())
 		handler(s)
 	})
+}
+
+// dialedConnCheckInterval is how often the router checks the webrtc-direct
+// connections it made, and dialedConnAnswerTimeout how long it waits for each
+// of two answers. Variables so tests can shorten them.
+var (
+	dialedConnCheckInterval = 30 * time.Second
+	dialedConnAnswerTimeout = 10 * time.Second
+)
+
+func (r *LiveRouter) checkDialedConnsLoop(ctx context.Context, every, timeout time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.checkDialedConns(ctx, timeout)
+		}
+	}
+}
+
+// checkDialedConns replaces each webrtc-direct connection this node made whose
+// far end no longer answers.
+//
+// WebRTC does not notice when a node is restarted without a goodbye: the
+// keepalive carries all a listener needs to answer it, so the new process on
+// the same address keeps the old connection alive, though it cannot read
+// anything sent on it. A connection the peer made needs no check: the peer's
+// keepalives end with it.
+func (r *LiveRouter) checkDialedConns(ctx context.Context, timeout time.Duration) {
+	var wg sync.WaitGroup
+	for _, conn := range r.host.Network().Conns() {
+		if conn.Stat().Direction != network.DirOutbound || !isWebRTCDirect(conn) {
+			continue
+		}
+		wg.Go(func() {
+			if connAnswers(ctx, conn, timeout) || connAnswers(ctx, conn, timeout) || ctx.Err() != nil {
+				return
+			}
+			slog.Warn("libp2p: a connection no longer answers, replacing it", slog.String("peer_id", conn.RemotePeer().String()))
+			r.restartSession(ctx, conn.RemotePeer())
+		})
+	}
+	wg.Wait()
+}
+
+// connAnswers reports whether the far end answers on conn, be it with a
+// refusal. Only silence counts as no answer: a connection that cannot open
+// another stream is left to openStream.
+func connAnswers(ctx context.Context, conn network.Conn, timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stream, err := conn.NewStream(ctx)
+	if err == nil {
+		defer stream.Reset()
+		deadline, _ := ctx.Deadline()
+		_ = stream.SetDeadline(deadline)
+		err = multistream.SelectProtoOrFail(protocol.ID(ping.ID), stream)
+	}
+	return !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // isWebRTCDirect asks the transport: a webrtc-direct connection's remote

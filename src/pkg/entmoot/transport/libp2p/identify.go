@@ -95,9 +95,17 @@ func trackIdentify(ctx context.Context, h host.Host) (host.Host, error) {
 	return tracked, nil
 }
 
+// Close says goodbye to every peer before it closes the host. libp2p closes
+// the listeners' sockets at the same time as the connections, and a
+// webrtc-direct connection's goodbye is lost when its socket goes first.
 func (h *identifiedHost) Close() error {
 	h.Host.Network().StopNotify(h.notifiee)
 	_ = h.events.Close()
+	var wg sync.WaitGroup
+	for _, conn := range h.Host.Network().Conns() {
+		wg.Go(func() { _ = conn.Close() })
+	}
+	wg.Wait()
 	return h.Host.Close()
 }
 
