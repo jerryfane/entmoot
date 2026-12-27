@@ -26,6 +26,10 @@ const (
 	legacyDBName    = "roster.sqlite"
 	schemaVersion   = 1
 	legacyJSONLName = "roster.jsonl"
+	// deltaSchemaVersion marks a store that holds checkpoints as deltas, which
+	// versions up to v1.5.121 cannot read. This one reads such a store but does
+	// not make one, so that the version that will can be rolled back to it.
+	deltaSchemaVersion = 2
 )
 
 // ErrWriterActive means another process holds this group's writer lease.
@@ -48,6 +52,16 @@ CREATE TABLE IF NOT EXISTS membership_checkpoints (
 );
 CREATE INDEX IF NOT EXISTS idx_membership_checkpoints_seq
   ON membership_checkpoints(group_id, sequence);
+-- Checkpoints stored as what changed since the previous one (CheckpointDelta).
+-- A checkpoint is in this table or in membership_checkpoints, never in both.
+CREATE TABLE IF NOT EXISTS membership_deltas (
+  checkpoint_id BLOB PRIMARY KEY,
+  group_id      BLOB NOT NULL,
+  sequence      INTEGER NOT NULL,
+  delta         BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_membership_deltas_seq
+  ON membership_deltas(group_id, sequence);
 CREATE TABLE IF NOT EXISTS membership_records (
   record_id         BLOB PRIMARY KEY,
   group_id          BLOB NOT NULL,
@@ -246,8 +260,8 @@ func loadStore(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (stored
 	if err != nil {
 		return out, fmt.Errorf("membership: read metadata: %w", err)
 	}
-	if version != schemaVersion {
-		return out, fmt.Errorf("membership: store schema version %d, want %d", version, schemaVersion)
+	if version != schemaVersion && version != deltaSchemaVersion {
+		return out, fmt.Errorf("membership: store schema version %d, want %d or %d", version, schemaVersion, deltaSchemaVersion)
 	}
 	if len(canonicalID) != len(out.canonicalID) {
 		return out, errors.New("membership: stored canonical checkpoint id is malformed")
@@ -257,29 +271,34 @@ func loadStore(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (stored
 
 	out.verified = loadVerifiedRows(ctx, db)
 
-	checkpointRows, err := db.QueryContext(ctx,
-		`SELECT canonical_bytes FROM membership_checkpoints WHERE group_id = ? ORDER BY sequence;`, groupID[:])
+	// In order of sequence, so that a delta comes after the one it builds on.
+	checkpointRows, err := db.QueryContext(ctx, `
+		SELECT sequence, 0, canonical_bytes FROM membership_checkpoints WHERE group_id = ?
+		UNION ALL
+		SELECT sequence, 1, delta FROM membership_deltas WHERE group_id = ?
+		ORDER BY 1;`, groupID[:], groupID[:])
 	if err != nil {
 		return out, fmt.Errorf("membership: read checkpoints: %w", err)
 	}
 	defer checkpointRows.Close()
+	byID := make(map[entmoot.RosterEntryID]Checkpoint)
 	for checkpointRows.Next() {
+		var sequence int64
+		var isDelta bool
 		var raw []byte
-		if err := checkpointRows.Scan(&raw); err != nil {
+		if err := checkpointRows.Scan(&sequence, &isDelta, &raw); err != nil {
 			return out, fmt.Errorf("membership: scan checkpoint: %w", err)
 		}
 		var cp Checkpoint
-		if err := json.Unmarshal(raw, &cp); err != nil {
-			return out, fmt.Errorf("membership: decode checkpoint: %w", err)
+		if isDelta {
+			cp, err = decodeStoredDelta(raw, byID, out.verified)
+		} else {
+			cp, err = decodeStoredCheckpoint(raw, out.verified)
 		}
-		if err := out.verified.check("checkpoint", raw, func() error {
-			if err := verifyStoredBytes(cp, raw); err != nil {
-				return err
-			}
-			return VerifyCheckpoint(cp)
-		}); err != nil {
-			return out, fmt.Errorf("membership: stored checkpoint %s: %w", cp.ID, err)
+		if err != nil {
+			return out, err
 		}
+		byID[cp.ID] = cp
 		out.checkpoints = append(out.checkpoints, cp)
 	}
 	if err := checkpointRows.Err(); err != nil {
@@ -296,6 +315,47 @@ func loadStore(ctx context.Context, db *sql.DB, groupID entmoot.GroupID) (stored
 		return out, err
 	}
 	return out, nil
+}
+
+func decodeStoredCheckpoint(raw []byte, verified *verifiedRows) (Checkpoint, error) {
+	var cp Checkpoint
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return Checkpoint{}, fmt.Errorf("membership: decode checkpoint: %w", err)
+	}
+	if err := verified.check("checkpoint", raw, func() error {
+		if err := verifyStoredBytes(cp, raw); err != nil {
+			return err
+		}
+		return VerifyCheckpoint(cp)
+	}); err != nil {
+		return Checkpoint{}, fmt.Errorf("membership: stored checkpoint %s: %w", cp.ID, err)
+	}
+	return cp, nil
+}
+
+// decodeStoredDelta rebuilds a checkpoint from its delta and the earlier ones.
+// That the delta's own bytes passed before is enough to trust the result: they
+// name the previous checkpoint by the hash of its contents, and that one was
+// verified in its turn.
+func decodeStoredDelta(raw []byte, earlier map[entmoot.RosterEntryID]Checkpoint, verified *verifiedRows) (Checkpoint, error) {
+	var delta CheckpointDelta
+	if err := json.Unmarshal(raw, &delta); err != nil {
+		return Checkpoint{}, fmt.Errorf("membership: decode checkpoint delta: %w", err)
+	}
+	previous, ok := earlier[delta.Checkpoint.Previous]
+	if !ok {
+		return Checkpoint{}, fmt.Errorf("membership: stored checkpoint %s: %w", delta.Checkpoint.ID, ErrUnknownPrevious)
+	}
+	cp := delta.onto(previous)
+	if err := verified.check("checkpoint-delta", raw, func() error {
+		if err := verifyStoredBytes(delta, raw); err != nil {
+			return err
+		}
+		return VerifyCheckpoint(cp)
+	}); err != nil {
+		return Checkpoint{}, fmt.Errorf("membership: stored checkpoint %s: %w", cp.ID, err)
+	}
+	return cp, nil
 }
 
 // loadRecords reads one record table: the live records, or the history of
@@ -396,7 +456,7 @@ func setCanonicalTx(ctx context.Context, tx *sql.Tx, groupID entmoot.GroupID, id
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO membership_meta (group_id, schema_version, canonical_id)
 		VALUES (?, ?, ?)
-		ON CONFLICT(group_id) DO UPDATE SET schema_version = excluded.schema_version, canonical_id = excluded.canonical_id;`,
+		ON CONFLICT(group_id) DO UPDATE SET canonical_id = excluded.canonical_id;`,
 		groupID[:], schemaVersion, id[:],
 	); err != nil {
 		return fmt.Errorf("membership: set canonical checkpoint: %w", err)
@@ -431,10 +491,23 @@ func retireRecordsThroughTx(ctx context.Context, tx *sql.Tx, groupID entmoot.Gro
 }
 
 func deleteCheckpointTx(ctx context.Context, tx *sql.Tx, id entmoot.RosterEntryID) error {
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM membership_checkpoints WHERE checkpoint_id = ?;`, id[:],
-	); err != nil {
-		return fmt.Errorf("membership: delete checkpoint: %w", err)
+	for _, table := range []string{"membership_checkpoints", "membership_deltas"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE checkpoint_id = ?;`, id[:]); err != nil {
+			return fmt.Errorf("membership: delete checkpoint: %w", err)
+		}
 	}
 	return nil
+}
+
+// storeWholeTx replaces a checkpoint's delta, if it is stored as one, by the
+// whole checkpoint: the one it builds on is about to go.
+func storeWholeTx(ctx context.Context, tx *sql.Tx, cp Checkpoint, isCanonical bool) error {
+	result, err := tx.ExecContext(ctx, `DELETE FROM membership_deltas WHERE checkpoint_id = ?;`, cp.ID[:])
+	if err != nil {
+		return fmt.Errorf("membership: replace checkpoint delta: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	return insertCheckpointTx(ctx, tx, cp, isCanonical)
 }

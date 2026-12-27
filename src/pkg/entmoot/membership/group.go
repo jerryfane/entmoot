@@ -1906,6 +1906,14 @@ func (g *Group) settleCanonicalLocked() error {
 			dropped = append(dropped, id)
 		}
 	}
+	for id, cp := range g.checkpoints {
+		if slices.Contains(dropped, cp.Previous) && !slices.Contains(dropped, id) {
+			if err := storeWholeTx(ctx, tx, cp, id == best.ID); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("membership: commit canonical update: %w", err)
 	}
