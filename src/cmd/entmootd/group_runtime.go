@@ -1028,7 +1028,9 @@ func (q *inviteReconciler) close() {
 }
 
 // reconcileInvites is the session's invite worker. It runs a pass whenever
-// one is owed, until the reconciler is closed and nothing is owed.
+// one is owed, until the reconciler is closed and nothing is owed. A pass also
+// releases the messages held for what just changed: a join pushed here brings
+// no membership round with it.
 func (r *groupRuntime) reconcileInvites(session *groupSession) {
 	q := session.reconciler
 	defer close(q.done)
@@ -1037,6 +1039,7 @@ func (r *groupRuntime) reconcileInvites(session *groupSession) {
 		if q.completed < q.requested {
 			target := q.requested
 			q.mu.Unlock()
+			r.drainHeldMessages(context.Background(), session)
 			r.reconcileIssuedInvites(session)
 			q.mu.Lock()
 			q.completed = target

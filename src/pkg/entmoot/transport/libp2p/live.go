@@ -105,8 +105,10 @@ type LiveGroup struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	done         chan struct{}
-	quarantine   *rosterAheadQuarantine
-	closeOnce    sync.Once
+	// quarantine holds messages for unknown heads, newcomers for unknown authors.
+	quarantine *rosterAheadQuarantine
+	newcomers  *rosterAheadQuarantine
+	closeOnce  sync.Once
 
 	// deferred holds messages accepted under CommitWindow and not yet
 	// handed to the store; flushTimer ends the current window.
@@ -182,8 +184,8 @@ func (r *LiveRouter) AddGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, 
 	liveCtx, cancel := context.WithCancel(ctx)
 	group := &LiveGroup{
 		cfg: cfg, router: r, topicName: topicName, ctx: liveCtx, cancel: cancel, done: make(chan struct{}),
-		quarantine: newRosterAheadQuarantine(cfg.Now),
-		feeds:      make(map[*liveFeed]struct{}), feedsPerPeer: make(map[peer.ID]int),
+		quarantine: newHeadQuarantine(cfg.Now), newcomers: newAuthorQuarantine(cfg.Now),
+		feeds: make(map[*liveFeed]struct{}), feedsPerPeer: make(map[peer.ID]int),
 	}
 	if err := r.pubsub.RegisterTopicValidator(topicName, group.validate,
 		pubsub.WithValidatorConcurrency(8)); err != nil {
@@ -321,11 +323,16 @@ func (g *LiveGroup) validate(_ context.Context, _ peer.ID, envelope *pubsub.Mess
 		return pubsub.ValidationReject
 	}
 	if err := VerifyLiveMessage(g.cfg.Group, message, g.now()); err != nil {
-		// A message naming a roster head we have not synchronized yet is a
+		// A message naming a roster head or an author we do not know yet is a
 		// race with a membership change, not a bad message. Hold it, ignore
 		// the envelope so it is neither propagated nor counted against the
-		// sender, and retry after the next roster sync.
-		if errors.Is(err, entmoot.ErrRosterHeadUnknown) && g.quarantine != nil && g.quarantine.hold(message) {
+		// sender, and retry once the membership changes.
+		if g.hold(message, err) {
+			// It may have changed since the check above, with nothing held
+			// yet for that change to release.
+			if g.known(*message.RosterHead) && g.isMember(*message.Author.MemberID) {
+				g.DrainQuarantine(context.Background())
+			}
 			return pubsub.ValidationIgnore
 		}
 		return pubsub.ValidationReject

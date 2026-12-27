@@ -14,9 +14,10 @@ type joinHealthSummary struct {
 	LocalMemberStatus string `json:"local_member_status"`
 	RouteProbe        string `json:"route_probe"`
 	// QuarantinedMessages counts live messages held because they name a
-	// checkpoint this node has not synchronized yet. A non-zero value is a
-	// synchronization gap that resolves itself; a value that stays non-zero is
-	// membership that is not converging.
+	// checkpoint this node has not synchronized yet, or an author it does not
+	// know as a member. A non-zero value is a synchronization gap that resolves
+	// itself; a value that stays non-zero is membership that is not converging,
+	// or somebody who is not a member and keeps publishing.
 	QuarantinedMessages int `json:"quarantined_messages"`
 	// UnknownHeadMessages counts historical messages the last catch-up skipped
 	// for the same reason. Unlike the live buffer these are not held, so the

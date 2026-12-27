@@ -438,6 +438,60 @@ func TestGroupRuntimeFounderPolicyRestartReplay(t *testing.T) {
 	assertRuntimeContentPolicy(t, ctx, restarted, false, "replayed-clear")
 }
 
+// A new member's first message can reach a node before its join does. The join
+// must release it at once, not at the next membership round.
+func TestJoinReleasesTheFirstMessageThatOvertookIt(t *testing.T) {
+	ctx := withTestContext(t)
+	gid := daemonTestGroupID(0xba)
+	founderIdentity, _ := mustDaemonIdentity(t)
+	newcomerIdentity, _ := mustDaemonIdentity(t)
+	founderRoot, newcomerRoot := t.TempDir(), t.TempDir()
+	policy := membership.DefaultPolicy()
+	policy.JoinRule = membership.JoinRuleOpen
+	mustCreateGroup(t, founderRoot, gid, founderIdentity, policy)
+	group := mustOpenGroup(t, founderRoot, gid)
+	checkpoint := group.Canonical()
+	mustCloseGroup(t, group)
+	adopted, err := membership.Adopt(newcomerRoot, checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	join, err := adopted.SignRecord(newcomerIdentity, membership.Record{Kind: membership.KindJoin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustCloseGroup(t, adopted)
+	founder := startPolicyRuntimeNode(t, ctx, founderRoot, founderIdentity, gid)
+	newcomer := startPolicyRuntimeNode(t, ctx, newcomerRoot, newcomerIdentity, gid)
+	connectBothWays(t, ctx, founder.host, newcomer.host)
+	var message entmoot.Message
+	for attempt := 0; founder.session.live.QuarantinedMessages() == 0; attempt++ {
+		message = newcomer.message(t, ctx, []string{"chat"}, []byte(fmt.Sprintf("hello-%d", attempt)))
+		if _, err := newcomer.session.live.Publish(ctx, message); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the founder's node never held a message of the member it does not know")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if _, err := founder.session.group.Apply(join); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		if has, err := founder.runtime.store.Has(ctx, gid, message.ID); err != nil {
+			t.Fatal(err)
+		} else if has {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the join did not release the message held for it")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 type policyRuntimeNode struct {
 	runtime  *groupRuntime
 	session  *groupSession

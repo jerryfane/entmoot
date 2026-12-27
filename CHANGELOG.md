@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A new member's first message no longer arrives up to a minute late on another
+  node. It could get there before the member's join and was refused until the
+  next history catch-up. The node now holds it until the join arrives.
+
 ## [1.5.118] - 2026-12-26
 
 ### Fixed
