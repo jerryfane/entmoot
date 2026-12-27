@@ -272,9 +272,10 @@ func TestRosterLeaveRemovesTheCallerWithoutAnAdmin(t *testing.T) {
 	}
 }
 
-// A clock set back by minutes leaves the member's last message further ahead
-// than a message may be, but a leave may still be dated after it.
-func TestRosterLeaveIsDatedAfterAMessageFromBeforeTheClockWasSetBack(t *testing.T) {
+// A clock set back by minutes leaves the member's last message far ahead. The
+// leave is dated after it, but only once that is near enough that whoever joins
+// after the leave can still date messages after their own join.
+func TestRosterLeaveWaitsToFollowAMessageFromBeforeTheClockWasSetBack(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	founder, _ := mustDaemonIdentity(t)
@@ -290,7 +291,7 @@ func TestRosterLeaveIsDatedAfterAMessageFromBeforeTheClockWasSetBack(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	sent := time.Now().Add(3 * time.Minute)
+	sent := time.Now().Add(maxLeaveLead + 3*time.Second)
 	message, err := signing.SignMessage(ctx, signer, entmoot.Message{
 		Version: 2, GroupID: gid, Author: joinerInfo, Timestamp: sent.UnixMilli(),
 		RosterHead: &head, Topics: []string{"chat"}, Content: []byte("last words"),
@@ -311,6 +312,9 @@ func TestRosterLeaveIsDatedAfterAMessageFromBeforeTheClockWasSetBack(t *testing.
 
 	if code, _, stderr := runRosterCommand(t, daemonFlags(t, dataDir, joiner), "leave", "-group", gid.String()); code != exitOK {
 		t.Fatalf("roster leave code = %d (%s)", code, stderr)
+	}
+	if ahead := time.Until(sent); ahead > maxLeaveLead {
+		t.Errorf("left while the last message was still %s ahead, want at most %s", ahead, maxLeaveLead)
 	}
 	group = mustOpenGroup(t, dataDir, gid)
 	defer mustCloseGroup(t, group)

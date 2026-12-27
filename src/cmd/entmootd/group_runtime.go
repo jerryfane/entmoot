@@ -99,9 +99,11 @@ type groupRuntime struct {
 }
 
 type groupSession struct {
-	groupID       entmoot.GroupID
-	group         *membership.Group
-	live          *libp2ptransport.LiveGroup
+	groupID entmoot.GroupID
+	group   *membership.Group
+	live    *libp2ptransport.LiveGroup
+	// messages is the store live writes to.
+	messages      store.MessageStore
 	legacyHistory *merkle.Tree
 	cancel        context.CancelFunc
 	catchup       sync.Mutex
@@ -169,15 +171,15 @@ func (s *groupSession) messageTime(author entmoot.MemberID, head entmoot.RosterE
 	}
 }
 
-// publish cites, dates and signs a message this node writes, stores it in
-// messages and sends it to the group. One at a time, so that each is dated
-// with the one before it in the store.
-func (s *groupSession) publish(ctx context.Context, messages store.MessageStore, signer signing.Signer, author entmoot.MemberID, msg entmoot.Message) (entmoot.Message, error) {
+// publish cites, dates and signs a message this node writes, stores it and
+// sends it to the group. One at a time, so that each is dated with the one
+// before it in the store.
+func (s *groupSession) publish(ctx context.Context, signer signing.Signer, msg entmoot.Message) (entmoot.Message, error) {
 	s.publishing.Lock()
 	defer s.publishing.Unlock()
 	head := s.group.Canonical().ID
 	msg.RosterHead = &head
-	existing, err := messages.Range(ctx, s.groupID, 0, 0)
+	existing, err := s.messages.Range(ctx, s.groupID, 0, 0)
 	if err != nil {
 		return entmoot.Message{}, fmt.Errorf("read messages: %w", err)
 	}
@@ -186,7 +188,7 @@ func (s *groupSession) publish(ctx context.Context, messages store.MessageStore,
 	for _, e := range existing[max(0, len(existing)-3):] {
 		msg.Parents = append(msg.Parents, e.ID)
 	}
-	msg.Timestamp = s.messageTime(author, head, time.Now().UnixMilli(), existing)
+	msg.Timestamp = s.messageTime(messageAuthorMemberID(msg), head, time.Now().UnixMilli(), existing)
 	msg, err = signing.SignMessage(ctx, signer, msg)
 	if err != nil {
 		return entmoot.Message{}, fmt.Errorf("sign message: %w", err)
@@ -499,7 +501,7 @@ func (r *groupRuntime) AddLocalGroup(ctx context.Context, groupID entmoot.GroupI
 		return nil, false, err
 	}
 	session := &groupSession{
-		groupID: groupID, group: group, live: live, legacyHistory: legacyHistory, cancel: cancel,
+		groupID: groupID, group: group, live: live, messages: policyMessages, legacyHistory: legacyHistory, cancel: cancel,
 		peerRecords: libp2ptransport.NewPeerRecordCache(), reconciler: reconciler,
 		cadence: cadenceState{opened: time.Now()},
 	}
