@@ -24,6 +24,7 @@ package membership
 
 import (
 	"bytes"
+	"slices"
 	"sort"
 
 	"entmoot/pkg/entmoot"
@@ -372,6 +373,42 @@ func cloneRecord(rec Record) Record {
 		out.Invite = &invite
 	}
 	return out
+}
+
+// member returns the entry of id in a verified checkpoint's member list, which
+// is sorted by id. Verifying old messages asks this for every message.
+func (cp Checkpoint) member(id entmoot.MemberID) (entmoot.NodeInfo, bool) {
+	at, ok := slices.BinarySearchFunc(cp.Members, id, func(member entmoot.NodeInfo, id entmoot.MemberID) int {
+		return compareKeys(memberIDOf(member), id)
+	})
+	if !ok {
+		return entmoot.NodeInfo{}, false
+	}
+	return cp.Members[at], true
+}
+
+// shareMembers replaces the entries of next that equal one of previous by it.
+// Both are sorted by member id.
+func shareMembers(previous, next []entmoot.NodeInfo) {
+	for i, member := range next {
+		id := memberIDOf(member)
+		for len(previous) > 0 && compareKeys(memberIDOf(previous[0]), id) < 0 {
+			previous = previous[1:]
+		}
+		if len(previous) > 0 && sameNodeInfo(previous[0], member) {
+			next[i] = previous[0]
+		}
+	}
+}
+
+func sameNodeInfo(a, b entmoot.NodeInfo) bool {
+	if a.PilotNodeID != b.PilotNodeID || a.PeerID != b.PeerID || !bytes.Equal(a.EntmootPubKey, b.EntmootPubKey) {
+		return false
+	}
+	if a.MemberID == nil || b.MemberID == nil {
+		return a.MemberID == b.MemberID
+	}
+	return *a.MemberID == *b.MemberID
 }
 
 func cloneCheckpoint(cp Checkpoint) Checkpoint {

@@ -9,6 +9,31 @@ import (
 	"entmoot/pkg/entmoot/keystore"
 )
 
+// Checkpoints share the member entries that did not change. An entry that did,
+// or that the checkpoint before does not have, stays what was signed.
+func TestShareMembersKeepsWhatTheCheckpointLists(t *testing.T) {
+	entry := func(id byte, peerID string) entmoot.NodeInfo {
+		return entmoot.NodeInfo{MemberID: &entmoot.MemberID{id}, EntmootPubKey: []byte{id}, PeerID: peerID}
+	}
+	list := func() []entmoot.NodeInfo {
+		return []entmoot.NodeInfo{entry(2, "b"), entry(3, "c"), entry(4, "changed"), entry(6, "f")}
+	}
+	previous := []entmoot.NodeInfo{entry(1, "a"), entry(2, "b"), entry(4, "d"), entry(5, "e"), entry(6, "f")}
+	next := list()
+	shareMembers(previous, next)
+	if !reflect.DeepEqual(next, list()) {
+		t.Fatalf("sharing changed the list: %+v", next)
+	}
+	for i, want := range []*entmoot.MemberID{previous[1].MemberID, nil, nil, previous[4].MemberID} {
+		if shared := want != nil && next[i].MemberID == want; shared != (want != nil) {
+			t.Errorf("entry %d is not shared with the checkpoint before", i)
+		}
+	}
+	if next[2].MemberID == previous[2].MemberID {
+		t.Error("a changed entry is shared with the checkpoint before")
+	}
+}
+
 // A node that only ever receives deltas holds the same checkpoints as the one
 // that signed them, whatever moved between them.
 func TestCheckpointDeltasRebuildTheChain(t *testing.T) {

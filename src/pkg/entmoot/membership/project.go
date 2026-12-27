@@ -111,13 +111,6 @@ func orderForProjection(base Checkpoint, records []Record) []Record {
 	return ordered
 }
 
-// chainCheckpoint is a checkpoint on the canonical chain with the index of
-// the members it lists.
-type chainCheckpoint struct {
-	Checkpoint
-	members map[entmoot.MemberID]entmoot.NodeInfo
-}
-
 // endingNote is a record trackEndings noted, with the Sequence of the
 // checkpoint whose segment it was applied in.
 type endingNote struct {
@@ -180,7 +173,7 @@ func (e *membershipEndings) removedSince(id entmoot.MemberID, from uint64) (Reco
 // it; where a checkpoint signed elsewhere folded records this node does not
 // hold, the records after it are read from what that checkpoint says, as the
 // group itself reads them.
-func trackEndings(chain []chainCheckpoint, records []Record) *membershipEndings {
+func trackEndings(chain []Checkpoint, records []Record) *membershipEndings {
 	endings := &membershipEndings{
 		ended:        make(map[entmoot.MemberID]endingNote),
 		removedAfter: make(map[entmoot.MemberID][]endingNote),
@@ -189,17 +182,17 @@ func trackEndings(chain []chainCheckpoint, records []Record) *membershipEndings 
 		return endings
 	}
 	endings.from = chain[0].Sequence
-	ordered := orderForProjection(chain[0].Checkpoint, records)
+	ordered := orderForProjection(chain[0], records)
 	at := 0
-	state := stateFrom(chain[0].Checkpoint)
+	state := stateFrom(chain[0])
 	for _, rec := range ordered {
 		next := at
-		for next+1 < len(chain) && !coveredBy(chain[next+1].Checkpoint, rec) {
+		for next+1 < len(chain) && !coveredBy(chain[next+1], rec) {
 			next++
 		}
 		if next != at {
 			at = next
-			state = stateFrom(chain[at].Checkpoint)
+			state = stateFrom(chain[at])
 		}
 		segment := chain[at].Sequence
 		involved := membersIn(state, rec)
