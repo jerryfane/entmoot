@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Closing a dead webrtc-direct connection no longer cuts off another, living
+  connection to the same node, unless live messages were sent on the dead one.
+- A node that connects after a group was added, and does not run that group,
+  keeps its connection.
+
 ## [1.5.127] - 2026-12-27
 
 ### Fixed
