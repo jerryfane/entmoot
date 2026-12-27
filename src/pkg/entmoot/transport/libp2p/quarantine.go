@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
@@ -171,36 +172,53 @@ func (g *LiveGroup) DrainQuarantine(ctx context.Context) (ingested int, dropped 
 	if g == nil || g.quarantine == nil {
 		return 0, 0
 	}
-	ready := append(g.quarantine.take(g.known), g.newcomers.take(g.isMember)...)
-	for _, message := range ready {
-		// Membership moved on since the message arrived, so re-run the full
-		// check rather than trusting the earlier partial result.
-		if err := g.authorizeDrained(message); err != nil {
-			// The head may have arrived before the author's join. The live rule
-			// tells that wait apart from a message that never becomes valid.
-			if g.hold(message, VerifyLiveMessage(g.cfg.Group, message, g.now())) {
+	for {
+		// Again until nothing is ready: membership may move while a message
+		// is held anew for its author, and that change would find it in
+		// neither buffer.
+		ready := append(g.quarantine.take(g.known), g.newcomers.take(g.isMember)...)
+		if len(ready) == 0 {
+			break
+		}
+		for _, message := range ready {
+			// Membership moved on since the message arrived, so re-run the full
+			// check rather than trusting the earlier partial result.
+			if err := g.authorizeDrained(message); err != nil {
+				// The head may have arrived before the author's join. The live rule
+				// tells that wait apart from a message that never becomes valid.
+				if g.hold(message, VerifyLiveMessage(g.cfg.Group, message, g.now())) {
+					continue
+				}
+				dropped++
 				continue
 			}
-			dropped++
-			continue
+			inserted, err := g.cfg.Store.Put(ctx, g.cfg.GroupID, message)
+			if err != nil {
+				dropped++
+				continue
+			}
+			if !inserted {
+				continue
+			}
+			ingested++
+			// Feeds get it now: the envelope was ignored on arrival, so the
+			// validator never handed it to them.
+			if data, err := json.Marshal(message); err == nil {
+				g.deliverToFeeds(message.Topics, data)
+			}
+			if g.cfg.OnIngest != nil {
+				g.cfg.OnIngest(message)
+			}
 		}
-		inserted, err := g.cfg.Store.Put(ctx, g.cfg.GroupID, message)
-		if err != nil {
-			dropped++
-			continue
-		}
-		if !inserted {
-			continue
-		}
-		ingested++
-		// Feeds get it now: the envelope was ignored on arrival, so the
-		// validator never handed it to them.
-		if data, err := json.Marshal(message); err == nil {
-			g.deliverToFeeds(message.Topics, data)
-		}
-		if g.cfg.OnIngest != nil {
-			g.cfg.OnIngest(message)
-		}
+	}
+	if ingested > 0 {
+		slog.Info("libp2p: held messages ingested",
+			slog.String("group_id", g.cfg.GroupID.String()), slog.Int("messages", ingested))
+	}
+	if dropped > 0 {
+		// Silence would hide a message that never arrives.
+		slog.Warn("libp2p: held messages dropped",
+			slog.String("group_id", g.cfg.GroupID.String()), slog.Int("messages", dropped))
 	}
 	return ingested, dropped
 }
@@ -216,7 +234,8 @@ func (g *LiveGroup) known(head [32]byte) bool {
 func (g *LiveGroup) isMember(id [32]byte) bool { return g.cfg.Group.IsMemberID(id) }
 
 // hold keeps a message that VerifyLiveMessage refused with err for a later
-// drain, if membership this node does not have yet could still allow it.
+// drain, if membership this node does not have yet could still allow it. The
+// caller drains afterwards: that membership may have arrived in between.
 func (g *LiveGroup) hold(message entmoot.Message, err error) bool {
 	switch {
 	case g.quarantine == nil:
@@ -229,18 +248,18 @@ func (g *LiveGroup) hold(message entmoot.Message, err error) bool {
 	return false
 }
 
-// authorizeDrained applies the live rule when the held message still names the
-// canonical checkpoint, and the historical rule once membership has moved on. A
-// message is never accepted on weaker grounds than it would have been at
-// arrival: both paths verify author authority at the named head and the author
-// signature.
+// authorizeDrained applies the historical rule, and the live rule as well while
+// the held message still names the canonical checkpoint. The live rule alone
+// looks at membership now, so it would accept what an author wrote before its
+// join, which every node catching up from here refuses.
 func (g *LiveGroup) authorizeDrained(message entmoot.Message) error {
-	if message.RosterHead != nil && *message.RosterHead != g.cfg.Group.Canonical().ID {
-		if err := VerifyHistoricalMessage(g.cfg.Group, message, g.now()); err != nil {
+	if err := VerifyHistoricalMessage(g.cfg.Group, message, g.now()); err != nil {
+		return err
+	}
+	if *message.RosterHead == g.cfg.Group.Canonical().ID {
+		if err := VerifyLiveMessage(g.cfg.Group, message, g.now()); err != nil {
 			return err
 		}
-	} else if err := VerifyLiveMessage(g.cfg.Group, message, g.now()); err != nil {
-		return err
 	}
 	if g.cfg.Authorize != nil {
 		return g.cfg.Authorize(message)

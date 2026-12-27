@@ -1220,6 +1220,10 @@ func (s *ipcServer) publishLocalMessage(ctx context.Context, gid entmoot.GroupID
 	// Build and sign the message with the same-key application and transport
 	// identity recorded in the roster.
 	now := time.Now().UnixMilli()
+	// Not further ahead than nodes accept: such a message would reach nobody.
+	if at := sess.group.AuthorTime(s.memberID, now); at-now < libp2ptransport.MaxMessageFutureSkew.Milliseconds() {
+		now = at
+	}
 	author := entmoot.NodeInfo{
 		MemberID:      &s.memberID,
 		PeerID:        s.peerID,
