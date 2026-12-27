@@ -50,6 +50,7 @@ const (
 	// sessionRestartInterval is the least time between two restarts of the
 	// session with one peer. It doubles, up to maxSessionRestartInterval, while
 	// restarts do not help: each one cuts off what else the connection carries.
+	// A dead connection carries nothing, so replacing it waits no longer.
 	sessionRestartInterval    = time.Minute
 	maxSessionRestartInterval = 10 * time.Minute
 	sessionRedialTimeout      = 15 * time.Second
@@ -156,14 +157,19 @@ func (s *announcedSubs) snapshot() map[peer.ID]map[string]announcedSub {
 }
 
 // claimRestart reports whether the session with p may restart now, and if so
-// records it and forgets what p announced: it announces that again. A restart
-// helped if no other was wanted for as long again as the next had to wait.
-func (s *announcedSubs) claimRestart(p peer.ID, now time.Time) bool {
+// records it and forgets what p announced: it announces that again. dead is
+// whether its connection no longer answers. A restart helped if the session was
+// seen working after it (see works), or if no other was wanted for as long
+// again as the next had to wait.
+func (s *announcedSubs) claimRestart(p peer.ID, now time.Time, dead bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	maps.DeleteFunc(s.restarted, func(_ peer.ID, last sessionRestart) bool { return now.Sub(last.at) >= 2*last.wait })
 	wait := sessionRestartInterval
 	if last, ok := s.restarted[p]; ok {
+		if dead {
+			last.wait = sessionRestartInterval
+		}
 		if now.Sub(last.at) < last.wait {
 			return false
 		}
@@ -172,6 +178,17 @@ func (s *announcedSubs) claimRestart(p peer.ID, now time.Time) bool {
 	s.restarted[p] = sessionRestart{at: now, wait: wait}
 	delete(s.byPeer, p)
 	return true
+}
+
+// works records that the session with p works, so the next restart need not
+// wait longer than usual.
+func (s *announcedSubs) works(p peer.ID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last, ok := s.restarted[p]; ok {
+		last.wait = sessionRestartInterval
+		s.restarted[p] = last
+	}
 }
 
 // isNative reports whether p is known not to be a browser: it has a connection
@@ -234,7 +251,7 @@ func (r *LiveRouter) resyncAnnounced(ctx context.Context, grace time.Duration) {
 				continue
 			}
 		}
-		restart := false
+		restart, held, lost := false, false, false
 		for topic, sub := range topics {
 			if sub.guessed && !native || !r.filter.peerAllowed(p, topic) {
 				continue
@@ -242,13 +259,20 @@ func (r *LiveRouter) resyncAnnounced(ctx context.Context, grace time.Duration) {
 			missing := !slices.Contains(r.pubsub.ListPeers(topic), p)
 			announced.look(p, topic, missing)
 			restart = restart || missing && sub.missing
+			held, lost = held || !missing, lost || missing
 		}
-		if restart && announced.claimRestart(p, time.Now()) {
-			slog.Warn("libp2p: a peer's subscription was lost or refused, restarting the connection",
-				slog.String("peer_id", p.String()), slog.Bool("known_node", native))
-			go r.restartSession(ctx, p)
+		if restart {
+			go r.restartSession(ctx, p, false, "libp2p: a peer's subscription was lost or refused, restarting the connection")
+		} else if held && !lost && pubsubBothWays(r.host.Network().ConnsToPeer(p)) {
+			announced.works(p)
 		}
 	}
+}
+
+// pubsubBothWays reports whether pubsub has a stream to the peer and one from
+// it on conns.
+func pubsubBothWays(conns []network.Conn) bool {
+	return slices.ContainsFunc(conns, hasPubsubWriter) && slices.ContainsFunc(conns, hasPubsubReader)
 }
 
 // resyncDialled restarts the session with each group member this node dialled
@@ -262,14 +286,13 @@ func (r *LiveRouter) resyncDialled(ctx context.Context, grace time.Duration, bef
 		conns := r.host.Network().ConnsToPeer(p)
 		dialled := slices.ContainsFunc(conns, func(conn network.Conn) bool { return conn.Stat().Direction == network.DirOutbound })
 		if !dialled || r.host.Network().Connectedness(p) != network.Connected ||
-			slices.ContainsFunc(conns, hasPubsubWriter) && slices.ContainsFunc(conns, hasPubsubReader) ||
+			pubsubBothWays(conns) ||
 			!identifyOverdue(r.host, p, grace) || hasNoPubsub(r.host, p) || !r.filter.knowsMember(p) {
 			continue
 		}
 		oneWay[p] = true
-		if before[p] && r.filter.announced.claimRestart(p, time.Now()) {
-			slog.Warn("libp2p: no live messages can pass to or from a node, restarting the connection", slog.String("peer_id", p.String()))
-			go r.restartSession(ctx, p)
+		if before[p] {
+			go r.restartSession(ctx, p, false, "libp2p: no live messages can pass to or from a node, restarting the connection")
 		}
 	}
 	return oneWay
@@ -282,9 +305,9 @@ func hasNoPubsub(h host.Host, p peer.ID) bool {
 
 // resyncNewGroup restarts, after grace, the session with each connected
 // native member of a group just added whose subscription the node does not
-// hold: one it announced before the node had the group was refused. A
-// connected peer that is not a member yet, or not known to be native yet, is
-// noted as refused for the group, so the timer restarts it once it is.
+// hold: one it announced before the node had the group was refused. Each such
+// peer is noted as refused for the group, so the timer restarts it later if it
+// is not a member yet, not known to be native yet, or was restarted just now.
 func (r *LiveRouter) resyncNewGroup(ctx context.Context, topic string, group *membership.Group, grace time.Duration) {
 	select {
 	case <-ctx.Done():
@@ -296,19 +319,21 @@ func (r *LiveRouter) resyncNewGroup(ctx context.Context, topic string, group *me
 		if slices.Contains(held, p) {
 			continue
 		}
-		if !isNative(r.host, p) || !peerIsMember(r.host, group, p) {
-			r.filter.announced.note(p, topic, announcedSub{missing: true, guessed: true})
-			continue
-		}
-		if r.filter.announced.claimRestart(p, time.Now()) {
-			go r.restartSession(ctx, p)
+		r.filter.announced.note(p, topic, announcedSub{missing: true, guessed: true})
+		if isNative(r.host, p) && peerIsMember(r.host, group, p) {
+			go r.restartSession(ctx, p, false, "libp2p: a member's subscription to a new group is missing, restarting the connection")
 		}
 	}
 }
 
-// restartSession redials p. A peer this node cannot dial comes back by itself:
-// nodes dial their group's members for membership sync.
-func (r *LiveRouter) restartSession(ctx context.Context, p peer.ID) {
+// restartSession redials p and logs why, unless its last restart was too short
+// a time ago (see claimRestart). A peer this node cannot dial comes back by
+// itself: nodes dial their group's members for membership sync.
+func (r *LiveRouter) restartSession(ctx context.Context, p peer.ID, dead bool, why string) {
+	if !r.filter.announced.claimRestart(p, time.Now(), dead) {
+		return
+	}
+	slog.Warn(why, slog.String("peer_id", p.String()), slog.Bool("known_node", isNative(r.host, p)))
 	dialCtx, cancel := context.WithTimeout(ctx, sessionRedialTimeout)
 	defer cancel()
 	_ = Redial(dialCtx, r.host, peer.AddrInfo{ID: p, Addrs: r.host.Peerstore().Addrs(p)})
