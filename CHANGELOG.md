@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A node that cannot store the move to a new checkpoint still asks its peers for
+  membership changes, so it learns of removals. 1.5.132 stopped asking.
+- A node that could not read in the rest of a branch that grew meanwhile no
+  longer counts that round as complete.
+
 ## [1.5.132] - 2026-12-28
 
 ### Fixed

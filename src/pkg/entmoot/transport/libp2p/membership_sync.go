@@ -398,9 +398,11 @@ func (u *unplacedCheckpoints) failure(group *membership.Group) error {
 }
 
 // followBranch reads in the branch a peer is on when it left this node's chain
-// at an earlier checkpoint. It returns how many checkpoints it adopted, and
-// whether it read all of the branch it can use. If not, and without an error,
-// it stopped at maxMembershipRounds, and the next pull goes on from there.
+// at an earlier checkpoint, given the canonical checkpoint the peer named. It
+// returns how many checkpoints it adopted, the canonical checkpoint the peer
+// named last, as its branch may grow meanwhile, and whether it read all of the
+// branch it can use. If not, and without an error, it stopped at
+// maxMembershipRounds, and the next pull goes on from there.
 //
 // A peer serves only sequences above the caller's, so a node that is on a
 // sibling is never offered the checkpoint the others chose. This searches for
@@ -412,11 +414,12 @@ func (u *unplacedCheckpoints) failure(group *membership.Group) error {
 //
 // What the group refuses here is no fault of the pull: the peer is then on a
 // branch this node must not follow. The next pull asks again.
-func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, capability *entmoot.BootstrapCapability, peerSequence uint64) (adopted int, finished bool, err error) {
+func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, capability *entmoot.BootstrapCapability, named membership.CheckpointRef) (adopted int, last entmoot.RosterEntryID, finished bool, err error) {
+	last = named.ID
 	chain := group.CanonicalChain()
-	at := slices.IndexFunc(chain, func(ref membership.CheckpointRef) bool { return ref.Sequence < peerSequence })
+	at := slices.IndexFunc(chain, func(ref membership.CheckpointRef) bool { return ref.Sequence < named.Sequence })
 	if at < 0 {
-		return 0, true, nil
+		return 0, last, true, nil
 	}
 	// Of chain, newest first: this node does not hold the peer's checkpoint at
 	// the sequence of chain[missing], and holds the one at chain[held] once
@@ -435,8 +438,9 @@ func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 			Deltas:         true,
 		})
 		if err != nil {
-			return adopted, false, err
+			return adopted, last, false, err
 		}
+		last = response.Canonical
 		first, placed, known, next := true, false, false, have
 		var failed error
 		if err := applyCheckpoints(ctx, group, response, func(cp membership.Checkpoint, applied bool, err error) {
@@ -453,13 +457,13 @@ func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 				failed = err
 			}
 		}); err != nil {
-			return adopted, false, err
+			return adopted, last, false, err
 		}
 		if failed != nil {
-			return adopted, false, failed
+			return adopted, last, false, failed
 		}
-		if first || group.HasCheckpoint(response.Canonical) {
-			return adopted, true, nil
+		if first || group.HasCheckpoint(last) {
+			return adopted, last, true, nil
 		}
 		if !following {
 			if !placed {
@@ -471,7 +475,7 @@ func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 			if following = placed && (!known || held <= missing); !following {
 				switch {
 				case missing >= held:
-					return adopted, true, nil // no checkpoint in common
+					return adopted, last, true, nil // no checkpoint in common
 				case found:
 					at = missing + 1 + (held-missing-1)/2
 				default:
@@ -483,11 +487,11 @@ func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 			}
 		}
 		if !placed || next == have {
-			return adopted, true, nil
+			return adopted, last, true, nil
 		}
 		have = next
 	}
-	return adopted, false, nil
+	return adopted, last, false, nil
 }
 
 // applyCheckpoints offers the group every checkpoint of an answer and tells
@@ -517,10 +521,9 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 	if group == nil {
 		return 0, 0, false, errors.New("libp2p: membership pull requires a local group")
 	}
-	if err := group.Settle(); err != nil {
-		return 0, 0, false, err
-	}
-	var firstErr error
+	// A node that cannot move still asks: it can store records, and so learn of
+	// a removal.
+	firstErr := group.Settle()
 	var cursorTimestamp int64
 	var cursorID entmoot.RosterEntryID
 	followed, branchRead := false, true
@@ -534,7 +537,12 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		followed = true
 		before := group.Canonical().ID
 		var adopted int
-		adopted, branchRead, branchErr = followBranch(ctx, h, remote, group, capability, response.CanonicalSequence)
+		var last entmoot.RosterEntryID
+		adopted, last, branchRead, branchErr = followBranch(ctx, h, remote, group, capability,
+			membership.CheckpointRef{ID: response.Canonical, Sequence: response.CanonicalSequence})
+		if !branchRead {
+			unplaced.canonical = last
+		}
 		if err := group.Settle(); err != nil && firstErr == nil {
 			firstErr = err
 		}

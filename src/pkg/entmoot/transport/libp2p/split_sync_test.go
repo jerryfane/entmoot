@@ -2,6 +2,7 @@ package libp2ptransport
 
 import (
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -155,18 +156,40 @@ func TestPullIsNotCompleteUntilTheOtherBranchIsRead(t *testing.T) {
 	})
 }
 
+// adoptUnmovable adopts the group in a store that can be told to refuse every
+// move to another checkpoint, and nothing else.
+func (p *membershipSyncPair) adoptUnmovable(t *testing.T) (client *membership.Group, refuse, allow func()) {
+	t.Helper()
+	dir := t.TempDir()
+	client, err := membership.Adopt(dir, p.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	db, err := sql.Open("sqlite", filepath.Join(dir, "groups", p.groupID.DirName(), "membership.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	exec := func(statement string) func() {
+		return func() {
+			t.Helper()
+			if _, err := db.Exec(statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return client, exec(`CREATE TRIGGER no_move BEFORE UPDATE OF canonical_id ON membership_meta
+		BEGIN SELECT RAISE(ABORT, 'no move'); END;`), exec("DROP TRIGGER no_move")
+}
+
 // A checkpoint is stored before the move to it. If only the move fails, the node
 // holds a checkpoint that nobody offers it again, so it must retry by itself.
 func TestFailedMoveToTheOtherBranchIsRetried(t *testing.T) {
 	for _, next := range []string{"pull", "sign"} {
 		t.Run(next, func(t *testing.T) {
 			p := newMembershipSyncPair(t)
-			dir := t.TempDir()
-			client, err := membership.Adopt(dir, p.root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = client.Close() })
+			client, refuseMoves, allowMoves := p.adoptUnmovable(t)
 			mustSignCheckpoints(t, client, p.founder, 1)
 			time.Sleep(20 * time.Millisecond)
 			if _, err := p.group.SignRecord(mustIdentity(t), membership.Record{Kind: membership.KindJoin}); err != nil {
@@ -174,15 +197,7 @@ func TestFailedMoveToTheOtherBranchIsRetried(t *testing.T) {
 			}
 			mustSignCheckpoints(t, p.group, p.founder, 1)
 			theirs := p.group.Canonical().ID
-			db, err := sql.Open("sqlite", filepath.Join(dir, "groups", p.groupID.DirName(), "membership.sqlite"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
-			if _, err := db.Exec(`CREATE TRIGGER no_move BEFORE UPDATE OF canonical_id ON membership_meta
-				BEGIN SELECT RAISE(ABORT, 'no move'); END;`); err != nil {
-				t.Fatal(err)
-			}
+			refuseMoves()
 
 			for pull := range 2 {
 				if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil {
@@ -192,9 +207,7 @@ func TestFailedMoveToTheOtherBranchIsRetried(t *testing.T) {
 			if !client.HasCheckpoint(theirs) || client.Canonical().ID == theirs {
 				t.Fatal("fixture: the node should hold the checkpoint and not be on it")
 			}
-			if _, err := db.Exec("DROP TRIGGER no_move"); err != nil {
-				t.Fatal(err)
-			}
+			allowMoves()
 			if next == "sign" {
 				signed, ok, err := client.SignCheckpoint(p.founder, true)
 				if err != nil || !ok || signed.Previous != theirs {
@@ -207,6 +220,54 @@ func TestFailedMoveToTheOtherBranchIsRetried(t *testing.T) {
 			}
 			if client.Canonical().ID != theirs {
 				t.Fatal("the node did not move to the group's branch")
+			}
+		})
+	}
+}
+
+// A node that cannot move to a checkpoint can still store records, so it must
+// go on asking: otherwise it never learns that a member was removed, or itself.
+func TestPullLearnsOfARemovalWhileTheMoveFails(t *testing.T) {
+	for _, itself := range []bool{false, true} {
+		name := "another member"
+		if itself {
+			name = "this node"
+		}
+		t.Run(name, func(t *testing.T) {
+			other := mustIdentity(t)
+			p := newMembershipSyncPair(t, other)
+			client, refuseMoves, _ := p.adoptUnmovable(t)
+			if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err != nil {
+				t.Fatal(err)
+			}
+			removed := other
+			if itself {
+				removed = p.member
+			}
+			binding, err := BindingFromPublicKey(removed.PublicKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !client.IsMemberID(binding.MemberID) {
+				t.Fatal("fixture: not a member before the removal")
+			}
+			refuseMoves()
+			mustSignCheckpoints(t, p.group, p.founder, 1)
+			if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil {
+				t.Fatal("fixture: the move did not fail")
+			}
+			if _, err := p.group.SignRecord(p.founder, membership.Record{
+				Kind: membership.KindRemove, Subject: mustNode(t, removed),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			_, records, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+			if err == nil || errors.Is(err, ErrRemoved) != itself {
+				t.Fatalf("pull after the removal: %v", err)
+			}
+			if records != 1 || client.IsMemberID(binding.MemberID) {
+				t.Fatalf("applied %d records, still a member: %t", records, client.IsMemberID(binding.MemberID))
 			}
 		})
 	}
@@ -245,6 +306,50 @@ func TestLookupErrorIsForgottenOnceTheBranchIsRead(t *testing.T) {
 	}
 	if err != nil || !complete || client.Canonical().ID != p.group.Canonical().ID {
 		t.Fatalf("pull: complete %t, %v, moved %t", complete, err, client.Canonical().ID == p.group.Canonical().ID)
+	}
+}
+
+// The same, but the node's own branch is longer than what it got before the
+// request failed. It knows of more and does not have it, so the pull failed.
+func TestLookupErrorCountsWhileTheRestIsUnread(t *testing.T) {
+	const own = 3 * maxMembershipCheckpoints
+	p := newMembershipSyncPair(t)
+	client := p.adoptClient(t)
+	mustSignCheckpoints(t, client, p.founder, own)
+	time.Sleep(20 * time.Millisecond)
+	if _, err := p.group.SignRecord(mustIdentity(t), membership.Record{Kind: membership.KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	mustSignCheckpoints(t, p.group, p.founder, 1)
+	named := p.group.Canonical().ID
+	var asked atomic.Int64
+	p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+		switch asked.Add(1) {
+		case 2:
+			for range 2 * own {
+				if _, _, err := p.group.SignCheckpoint(p.founder, true); err != nil {
+					t.Errorf("fixture: %v", err)
+				}
+			}
+		case 3:
+			_ = stream.Reset()
+			return
+		}
+		p.server.handleMembership(stream)
+	})
+
+	_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+	if !client.HasCheckpoint(named) || client.HasCheckpoint(p.group.Canonical().ID) {
+		t.Fatal("fixture: the node should hold the start of the branch only")
+	}
+	if err == nil || complete {
+		t.Fatalf("pull: complete %t, %v; want a failed one", complete, err)
+	}
+	if _, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err != nil || !complete {
+		t.Fatalf("next pull: complete %t, %v", complete, err)
+	}
+	if client.Canonical().ID != p.group.Canonical().ID {
+		t.Fatal("the node did not move to the group's branch")
 	}
 }
 
