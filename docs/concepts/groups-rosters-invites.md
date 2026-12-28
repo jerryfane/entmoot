@@ -185,8 +185,10 @@ that sets the policy, or a founder removal, ban, unban or invite revocation,
 refuses an admin's checkpoint that undoes it, whether the record is still
 pending or already retired, so an admin cannot seal away its own demotion or
 removal. An admin that signs before the founder's change reached it is refused
-the same way. Its own node then stays on that checkpoint, apart from the others,
-and later checkpoints of the founder do not bring it back.
+the same way. Its own node, and every node that adopted its checkpoint before
+the founder's change reached it, then stays on that checkpoint, apart from the
+others, and later checkpoints of the founder do not bring it back.
+
 Expiry is not covered: a join dated
 inside an invite's validity window is still admitted after the invite
 expires, until a later checkpoint covers that window.
