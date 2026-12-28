@@ -10,6 +10,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/network"
 
+	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
 )
@@ -175,7 +176,7 @@ func (p *membershipSyncPair) adoptUnmovable(t *testing.T) (client *membership.Gr
 		return func() {
 			t.Helper()
 			if _, err := db.Exec(statement); err != nil {
-				t.Fatal(err)
+				t.Error(err) // not Fatal: also called while a request is served
 			}
 		}
 	}
@@ -270,6 +271,122 @@ func TestPullLearnsOfARemovalWhileTheMoveFails(t *testing.T) {
 				t.Fatalf("applied %d records, still a member: %t", records, client.IsMemberID(binding.MemberID))
 			}
 		})
+	}
+}
+
+// A move that failed is no fault of a pull that makes it after all. The store
+// recovers here while a request of the pull is under way.
+func TestPullForgetsAFailedMoveItMadeAfterAll(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		owed     bool // whether the move failed in an earlier pull
+		new      int  // checkpoints the peer signs before this pull
+		recovers int64
+	}{
+		{"owed from an earlier pull", true, 1, 1},
+		{"failed in the same pull", false, maxMembershipCheckpoints + 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newMembershipSyncPair(t)
+			client, refuseMoves, allowMoves := p.adoptUnmovable(t)
+			refuseMoves()
+			if tc.owed {
+				mustSignCheckpoints(t, p.group, p.founder, 1)
+				if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil {
+					t.Fatal("fixture: the move did not fail")
+				}
+			}
+			mustSignCheckpoints(t, p.group, p.founder, tc.new)
+			var asked atomic.Int64
+			p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+				if asked.Add(1) == tc.recovers {
+					allowMoves()
+				}
+				p.server.handleMembership(stream)
+			})
+
+			_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+			if asked.Load() < tc.recovers {
+				t.Fatalf("fixture: asked %d times", asked.Load())
+			}
+			if err != nil || !complete || client.Canonical().ID != p.group.Canonical().ID {
+				t.Fatalf("pull: complete %t, %v, moved %t", complete, err, client.Canonical().ID == p.group.Canonical().ID)
+			}
+		})
+	}
+}
+
+// A checkpoint of the node's own can cover a record that the group's branch has
+// not folded in. If the owed move is made only after the peer answered, the node
+// refused that record, so the pull must ask again before it counts as complete.
+func TestPullAsksAgainAfterALateMove(t *testing.T) {
+	join := func(t *testing.T, group *membership.Group) entmoot.MemberID {
+		t.Helper()
+		time.Sleep(20 * time.Millisecond)
+		identity := mustIdentity(t)
+		if _, err := group.SignRecord(identity, membership.Record{Kind: membership.KindJoin}); err != nil {
+			t.Fatal(err)
+		}
+		binding, err := BindingFromPublicKey(identity.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return binding.MemberID
+	}
+	p := newMembershipSyncPair(t)
+	client, refuseMoves, allowMoves := p.adoptUnmovable(t)
+	join(t, p.group)
+	mustSignCheckpoints(t, p.group, p.founder, 2)
+	late := join(t, p.group)
+	join(t, client)
+	mustSignCheckpoints(t, client, p.founder, 1)
+	refuseMoves()
+	if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil {
+		t.Fatal("fixture: the move did not fail")
+	}
+	if client.IsMemberID(late) || client.Canonical().Timestamp <= p.group.Canonical().Timestamp {
+		t.Fatal("fixture: the node's own checkpoint does not cover the record")
+	}
+	var asked atomic.Int64
+	p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+		if asked.Add(1) == 1 {
+			allowMoves()
+		}
+		p.server.handleMembership(stream)
+	})
+
+	_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+	if err != nil || !complete || client.Canonical().ID != p.group.Canonical().ID {
+		t.Fatalf("pull: complete %t, %v, moved %t", complete, err, client.Canonical().ID == p.group.Canonical().ID)
+	}
+	if !client.IsMemberID(late) {
+		t.Fatal("the pull counts as complete without the record")
+	}
+}
+
+// Several pulls run on one group. A checkpoint that another pull stored, but
+// could not move to, is nothing new to this one, which must still report it.
+func TestPullReportsAMoveOwedByAParallelPull(t *testing.T) {
+	p := newMembershipSyncPair(t)
+	client, refuseMoves, _ := p.adoptUnmovable(t)
+	mustSignCheckpoints(t, p.group, p.founder, 1)
+	var asked atomic.Int64
+	p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+		if asked.Add(1) == 1 {
+			refuseMoves()
+			if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil {
+				t.Error("fixture: the move did not fail in the other pull")
+			}
+		}
+		p.server.handleMembership(stream)
+	})
+
+	_, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+	if client.Canonical().ID == p.group.Canonical().ID {
+		t.Fatal("fixture: the node moved")
+	}
+	if err == nil {
+		t.Fatal("the pull reports no error")
 	}
 }
 

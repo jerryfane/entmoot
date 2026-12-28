@@ -1474,6 +1474,9 @@ func (g *Group) apply(rec Record) (bool, error) {
 // records inside its window that it does not reflect, with one exception: a
 // checkpoint the founder did not sign may not drop a founder-signed record
 // this node holds (see verifyFounderRecordsKeptLocked).
+//
+// It reports whether it stored the checkpoint. If it did, an error means that
+// only the move to the canonical checkpoint failed (see Settle).
 func (g *Group) ApplyCheckpoint(cp Checkpoint) (bool, error) {
 	applied, err := g.applyCheckpoint(cp)
 	if applied {

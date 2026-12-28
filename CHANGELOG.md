@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A round of membership sync judges a failed move to a checkpoint by how it
+  ended: it no longer fails when the move was made after all, and no longer
+  counts as complete when another round left the move undone.
+
 ## [1.5.133] - 2026-12-28
 
 ### Fixed

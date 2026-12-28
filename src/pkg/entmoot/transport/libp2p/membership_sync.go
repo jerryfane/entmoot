@@ -521,34 +521,33 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 	if group == nil {
 		return 0, 0, false, errors.New("libp2p: membership pull requires a local group")
 	}
-	// A node that cannot move still asks: it can store records, and so learn of
-	// a removal.
-	firstErr := group.Settle()
+	var firstErr error
+	// owed is why this node could not move to the checkpoint the group's rule
+	// chooses, as of the last attempt. It still asks: it can store records, and
+	// so learn of a removal.
+	owed := group.Settle()
 	var cursorTimestamp int64
 	var cursorID entmoot.RosterEntryID
 	followed, branchRead := false, true
 	var branchErr error
-	// follow reads in the branch the peer is on, once per pull, and reports
-	// whether this node moved to it. It then needs the records that count there.
+	// follow reads in the branch the peer is on, once per pull, makes a move
+	// still owed, and reports whether this node moved. It then needs the records
+	// that count there: those it got were judged by the checkpoint it was on.
 	follow := func(response MembershipSyncResponse) (moved bool) {
-		if followed || group.HasCheckpoint(response.Canonical) {
+		before := group.Canonical().ID
+		if !followed && !group.HasCheckpoint(response.Canonical) {
+			followed = true
+			var adopted int
+			adopted, unplaced.canonical, branchRead, branchErr = followBranch(ctx, h, remote, group, capability,
+				membership.CheckpointRef{ID: response.Canonical, Sequence: response.CanonicalSequence})
+			checkpoints += adopted
+		}
+		owed = group.Settle()
+		if group.Canonical().ID == before {
 			return false
 		}
-		followed = true
-		before := group.Canonical().ID
-		var adopted int
-		var last entmoot.RosterEntryID
-		adopted, last, branchRead, branchErr = followBranch(ctx, h, remote, group, capability,
-			membership.CheckpointRef{ID: response.Canonical, Sequence: response.CanonicalSequence})
-		if !branchRead {
-			unplaced.canonical = last
-		}
-		if err := group.Settle(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		checkpoints += adopted
 		cursorTimestamp, cursorID = 0, entmoot.RosterEntryID{}
-		return group.Canonical().ID != before
+		return true
 	}
 	// finish ends the pull. While this node does not know the peer's branch, the
 	// pull is not complete, so the caller does not count the peer as asked.
@@ -561,6 +560,9 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			}
 		} else if firstErr == nil {
 			firstErr = unplaced.failure(group)
+		}
+		if firstErr == nil {
+			firstErr = owed
 		}
 		return checkpoints, records, complete, firstErr
 	}
@@ -607,8 +609,8 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			if applied {
 				checkpoints++
 				progressed = true
-			}
-			if applyErr != nil && !unplaced.skip(applyErr) && firstErr == nil {
+				owed = applyErr // stored, so only the move can have failed
+			} else if applyErr != nil && !unplaced.skip(applyErr) && firstErr == nil {
 				firstErr = applyErr
 			}
 		}); err != nil {
