@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Browsers that follow a whole group get all its live messages. With many
-  browsers on one node, most of them got only about 58%.
+- A node announces live messages to every browser that follows the whole group,
+  not to a random quarter of them. With 80 browsers on one node, they got only
+  about 58% of the messages live.
 - A round of membership sync judges a failed move to a checkpoint by how it
   ended: it no longer fails when the move was made after all, and no longer
   counts as complete when another round left the move undone. After a late move

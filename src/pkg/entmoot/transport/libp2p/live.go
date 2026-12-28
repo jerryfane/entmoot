@@ -154,9 +154,8 @@ func NewLiveRouter(ctx context.Context, h host.Host, unready func() bool) (*Live
 	params.HeartbeatInterval = time.Second
 	// A browser forwards nothing, so one outside the mesh learns of a message
 	// only from this node's announcements. Announce to all of them, not to a
-	// random quarter, and twice, in case one announcement is dropped.
+	// random quarter.
 	params.GossipFactor = 1
-	params.HistoryGossip = 2
 	stale := closeStaleWebRTCConns(h)
 	stats := &gossipStats{}
 	ps, err := pubsub.NewGossipSub(routerCtx, pubsubHost{Host: h, stale: stale},
