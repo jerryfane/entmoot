@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.131] - 2026-12-28
+
 ### Added
 
 - `entmootd info` and `entmootd doctor` show the addresses the running node
