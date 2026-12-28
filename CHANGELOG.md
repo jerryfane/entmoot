@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `entmootd info` and `entmootd doctor` show the addresses the running node
+  listens on (`listen_addresses`), and `doctor` also the ones it advertises
+  (`addresses`). `doctor -redact` leaves both out (#250).
+
 ### Fixed
 
 - Mailbox: messages come in the order the node stored them, no longer by date,

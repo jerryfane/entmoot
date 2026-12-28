@@ -39,7 +39,10 @@ type doctorEntmootReport struct {
 	MemberID   entmoot.MemberID `json:"member_id"`
 	PeerID     string           `json:"peer_id"`
 	ListenPort uint16           `json:"listen_port,omitempty"`
-	DataDir    string           `json:"data_dir"`
+	// Addresses and ListenAddresses are those of ipc.InfoResp.
+	Addresses       []string `json:"addresses,omitempty"`
+	ListenAddresses []string `json:"listen_addresses,omitempty"`
+	DataDir         string   `json:"data_dir"`
 }
 
 type doctorGroupReport struct {
@@ -91,7 +94,7 @@ func cmdDoctor(gf *globalFlags, args []string) int {
 	probe := fs.Bool("probe", false, "ask the running daemon to dial each other member and report which answer")
 	timeout := fs.Duration("timeout", defaultProbeBudget, "budget for the whole probe, not per peer; raised to one peer-slice if smaller")
 	jsonOutput := fs.Bool("json", false, "print JSON")
-	redact := fs.Bool("redact", false, "omit local runtime paths and the data directory, for sharing a report")
+	redact := fs.Bool("redact", false, "omit local runtime paths, the data directory and this node's addresses, for sharing a report")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
@@ -208,6 +211,8 @@ func buildDoctorReport(ctx context.Context, gf *globalFlags, groupFilter *entmoo
 		} else {
 			report.Entmoot.Running = true
 			report.Entmoot.ListenPort = live.ListenPort
+			report.Entmoot.Addresses = live.Addresses
+			report.Entmoot.ListenAddresses = live.ListenAddresses
 			for _, group := range live.Groups {
 				liveByGroup[group.GroupID] = group
 			}
@@ -291,6 +296,12 @@ func printDoctorHuman(report *doctorReport) {
 	} else {
 		fmt.Printf("not_running member=%s peer=%s data=%s\n", report.Entmoot.MemberID.String(), report.Entmoot.PeerID, report.Entmoot.DataDir)
 	}
+	for _, address := range report.Entmoot.Addresses {
+		fmt.Printf("advertised %s\n", address)
+	}
+	for _, address := range report.Entmoot.ListenAddresses {
+		fmt.Printf("listening %s\n", address)
+	}
 	for _, group := range report.Groups {
 		fmt.Printf("group=%s running=%t local_member=%t members=%d messages=%d", group.GroupID.String(), group.Running, group.LocalMember, group.Members, group.Messages)
 		if group.ProbeStatus != "" {
@@ -365,4 +376,7 @@ func redactDoctorReport(report *doctorReport) {
 	}
 	report.Runtime = nil
 	report.Entmoot.DataDir = ""
+	// Both can name addresses of the local network.
+	report.Entmoot.Addresses = nil
+	report.Entmoot.ListenAddresses = nil
 }
