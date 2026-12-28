@@ -11,8 +11,16 @@ import (
 
 // Arrival is a stored message with the number this node gave it on arrival.
 type Arrival struct {
-	Seq     int64
+	ArrivalNumber
 	Message entmoot.Message
+}
+
+// ArrivalNumber is a place in the arrival order of one store. A store that was
+// deleted and filled again numbers from 1 again, so a number counts only
+// together with the store that gave it. The zero value is no number.
+type ArrivalNumber struct {
+	Store string
+	Seq   int64
 }
 
 // ArrivalReader reads messages in the order this node stored them. A message
@@ -28,28 +36,40 @@ type ArrivalReader interface {
 	// a limit.
 	CountArrivalsAfter(ctx context.Context, groupID entmoot.GroupID, seq int64) (int, error)
 
-	// ArrivalPosition returns the number to continue after for a reader whose
-	// last message was id, dated timestampMS. seq is the number it remembers, 0
-	// if none, and counts only once the message is gone. Without a usable number
-	// the date decides, and messages of the same date are read again.
-	ArrivalPosition(ctx context.Context, groupID entmoot.GroupID, id entmoot.MessageID, seq, timestampMS int64) (int64, error)
+	// GetArrival returns one message with its number, or ErrNotFound.
+	GetArrival(ctx context.Context, groupID entmoot.GroupID, id entmoot.MessageID) (Arrival, error)
+
+	// ArrivalPosition returns the seq to continue after for a reader that
+	// remembers number. Without a number of this store it goes by the reader's
+	// last message, id dated timestampMS, and rather gives a message again than
+	// leaves one out.
+	ArrivalPosition(ctx context.Context, groupID entmoot.GroupID, number ArrivalNumber, id entmoot.MessageID, timestampMS int64) (int64, error)
 }
 
 // arrivalSchema numbers the messages. Triggers do it, so an older binary that
 // writes to the same store numbers its messages too. AUTOINCREMENT keeps a
-// number from being used again. Messages from before the table are numbered by
-// date, in the transaction that creates the triggers: one stored in between
-// would get a number below theirs.
+// number from being used again. Messages from before the triggers are numbered
+// by date, in the transaction that creates the triggers: one stored in between
+// would get a number below theirs. upgraded_through is the highest number given
+// that way. A second process that waited for the lock finds the work done.
 const arrivalSchema = `
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS message_arrivals (
   seq        INTEGER PRIMARY KEY AUTOINCREMENT,
   message_id BLOB NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS arrival_store (
+  only_row         INTEGER PRIMARY KEY CHECK (only_row = 1),
+  id               TEXT NOT NULL,
+  upgraded_through INTEGER NOT NULL
+);
 INSERT INTO message_arrivals (message_id)
   SELECT message_id FROM messages
-  WHERE message_id NOT IN (SELECT message_id FROM message_arrivals)
+  WHERE NOT EXISTS (SELECT 1 FROM arrival_store)
   ORDER BY timestamp_ms, author_member_id, message_id;
+INSERT INTO arrival_store (only_row, id, upgraded_through)
+  SELECT 1, lower(hex(randomblob(16))), (SELECT coalesce(max(seq), 0) FROM message_arrivals)
+  WHERE NOT EXISTS (SELECT 1 FROM arrival_store);
 CREATE TRIGGER IF NOT EXISTS messages_arrival_insert
 AFTER INSERT ON messages
 BEGIN
@@ -83,22 +103,14 @@ func ensureArrivals(db *sql.DB) error {
 	return nil
 }
 
-// ArrivalsAfter implements ArrivalReader.
-func (s *SQLite) ArrivalsAfter(ctx context.Context, groupID entmoot.GroupID, seq int64, limit int) ([]Arrival, error) {
-	db, exists, err := s.dbForExisting(groupID)
-	if err != nil || !exists {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = -1
-	}
-	// CROSS JOIN makes SQLite walk the numbers, so a page reads only its rows.
-	rows, err := db.QueryContext(ctx, `
-		SELECT a.seq, m.canonical_bytes
-		FROM message_arrivals a CROSS JOIN messages m ON m.message_id = a.message_id
-		WHERE a.seq > ?
-		ORDER BY a.seq
-		LIMIT ?;`, seq, limit)
+// selectArrivals starts at the numbers: CROSS JOIN keeps SQLite from starting
+// at the messages, so a page reads only its own rows.
+const selectArrivals = `
+	SELECT s.id, a.seq, m.canonical_bytes
+	FROM arrival_store s CROSS JOIN message_arrivals a CROSS JOIN messages m ON m.message_id = a.message_id `
+
+func queryArrivals(ctx context.Context, db *sql.DB, where string, args ...any) ([]Arrival, error) {
+	rows, err := db.QueryContext(ctx, selectArrivals+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: arrivals query: %w", err)
 	}
@@ -107,7 +119,7 @@ func (s *SQLite) ArrivalsAfter(ctx context.Context, groupID entmoot.GroupID, seq
 	for rows.Next() {
 		var arrival Arrival
 		var canonBytes []byte
-		if err := rows.Scan(&arrival.Seq, &canonBytes); err != nil {
+		if err := rows.Scan(&arrival.Store, &arrival.Seq, &canonBytes); err != nil {
 			return nil, fmt.Errorf("store: arrivals scan: %w", err)
 		}
 		if arrival.Message, err = decodeMessage(canonBytes); err != nil {
@@ -119,6 +131,18 @@ func (s *SQLite) ArrivalsAfter(ctx context.Context, groupID entmoot.GroupID, seq
 		return nil, fmt.Errorf("store: arrivals iterate: %w", err)
 	}
 	return out, nil
+}
+
+// ArrivalsAfter implements ArrivalReader.
+func (s *SQLite) ArrivalsAfter(ctx context.Context, groupID entmoot.GroupID, seq int64, limit int) ([]Arrival, error) {
+	db, exists, err := s.dbForExisting(groupID)
+	if err != nil || !exists {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = -1
+	}
+	return queryArrivals(ctx, db, `WHERE a.seq > ? ORDER BY a.seq LIMIT ?;`, seq, limit)
 }
 
 // CountArrivalsAfter implements ArrivalReader.
@@ -134,40 +158,93 @@ func (s *SQLite) CountArrivalsAfter(ctx context.Context, groupID entmoot.GroupID
 	return count, nil
 }
 
+// GetArrival implements ArrivalReader.
+func (s *SQLite) GetArrival(ctx context.Context, groupID entmoot.GroupID, id entmoot.MessageID) (Arrival, error) {
+	db, exists, err := s.dbForExisting(groupID)
+	if err != nil {
+		return Arrival{}, err
+	}
+	if !exists {
+		return Arrival{}, ErrNotFound
+	}
+	found, err := queryArrivals(ctx, db, `WHERE a.message_id = ?;`, id[:])
+	if err != nil {
+		return Arrival{}, err
+	}
+	if len(found) == 0 {
+		return Arrival{}, ErrNotFound
+	}
+	return found[0], nil
+}
+
 // ArrivalPosition implements ArrivalReader.
-func (s *SQLite) ArrivalPosition(ctx context.Context, groupID entmoot.GroupID, id entmoot.MessageID, seq, timestampMS int64) (int64, error) {
+func (s *SQLite) ArrivalPosition(ctx context.Context, groupID entmoot.GroupID, number ArrivalNumber, id entmoot.MessageID, timestampMS int64) (int64, error) {
 	db, exists, err := s.dbForExisting(groupID)
 	if err != nil || !exists {
 		return 0, err
 	}
-	var held int64
-	err = db.QueryRowContext(ctx, `SELECT seq FROM message_arrivals WHERE message_id = ?;`, id[:]).Scan(&held)
+	var storeID string
+	var upgradedThrough, highest int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT id, upgraded_through,
+		       (SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'message_arrivals')
+		FROM arrival_store;`,
+	).Scan(&storeID, &upgradedThrough, &highest); err != nil {
+		return 0, fmt.Errorf("store: arrival numbers: %w", err)
+	}
+	// The number counts even when the message is held under another one: then it
+	// was pruned and came again, maybe after messages the reader has not seen.
+	if number.Store == storeID && number.Seq > 0 && number.Seq <= highest {
+		return number.Seq, nil
+	}
+	_, err = s.GetArrival(ctx, groupID, id)
 	if err == nil {
-		return held, nil
+		return positionInDateOrder(ctx, db, id)
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("store: arrival of message: %w", err)
+	if !errors.Is(err, ErrNotFound) {
+		return 0, err
 	}
-	var highest int64
-	if err := db.QueryRowContext(ctx,
-		`SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'message_arrivals';`,
-	).Scan(&highest); err != nil {
-		return 0, fmt.Errorf("store: highest arrival: %w", err)
-	}
-	// A number this store never gave comes from a store that was replaced.
-	if seq > 0 && seq <= highest {
-		return seq, nil
-	}
+	// The reader cannot have seen the messages dated later. What arrived after
+	// the upgrade it may not have seen, whatever the date.
 	var first sql.NullInt64
 	if err := db.QueryRowContext(ctx, `
 		SELECT min(a.seq)
 		FROM messages m JOIN message_arrivals a ON a.message_id = m.message_id
-		WHERE m.group_id = ? AND m.timestamp_ms >= ?;`, groupID[:], timestampMS,
+		WHERE m.group_id = ? AND (m.timestamp_ms >= ? OR a.seq > ?);`, groupID[:], timestampMS, upgradedThrough,
 	).Scan(&first); err != nil {
 		return 0, fmt.Errorf("store: arrival by date: %w", err)
 	}
 	if first.Valid {
 		return first.Int64 - 1, nil
 	}
-	return highest, nil
+	return min(highest, upgradedThrough), nil
+}
+
+// positionInDateOrder places a reader without a number whose last message is
+// still held. An older version gave it the messages in the order of Range, so
+// it has not seen the ones after id there, whatever their number.
+func positionInDateOrder(ctx context.Context, db *sql.DB, id entmoot.MessageID) (int64, error) {
+	arrivals, err := queryArrivals(ctx, db, `;`)
+	if err != nil {
+		return 0, err
+	}
+	messages := make([]entmoot.Message, len(arrivals))
+	seqs := make(map[entmoot.MessageID]int64, len(arrivals))
+	for i, arrival := range arrivals {
+		messages[i] = arrival.Message
+		seqs[arrival.Message.ID] = arrival.Seq
+	}
+	ordered, err := topoOrder(messages)
+	if err != nil {
+		return 0, err
+	}
+	// 0 if a prune removed the message since the look above: read all again.
+	position, seen := seqs[id], false
+	for _, message := range ordered {
+		if seen {
+			position = min(position, seqs[message.ID]-1)
+		}
+		seen = seen || message.ID == id
+	}
+	return position, nil
 }

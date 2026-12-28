@@ -3,11 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"slices"
 	"testing"
 
 	"entmoot/pkg/entmoot"
+	"entmoot/pkg/entmoot/canonical"
 )
 
 func arrivals(t *testing.T, s *SQLite, gid entmoot.GroupID) (contents []string, seqs []int64) {
@@ -41,26 +43,7 @@ func TestOpenNumbersMessagesOfAnOlderStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	putAll(t, s, gid, mkMsg(t, gid, author, 30, "third"), mkMsg(t, gid, author, 10, "first"), mkMsg(t, gid, author, 20, "second"))
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := sql.Open("sqlite", filepath.Join(root, "groups", gid.DirName(), "messages.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	if _, err := raw.Exec(`
-		DROP TRIGGER messages_arrival_insert;
-		DROP TRIGGER messages_arrival_delete;
-		DROP TABLE message_arrivals;`); err != nil {
-		t.Fatalf("make it an older store: %v", err)
-	}
-
-	s, err = OpenSQLite(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s, raw := upgradeOlderStore(t, s, root, gid)
 	if got, _ := arrivals(t, s, gid); !slices.Equal(got, []string{"first", "second", "third"}) {
 		t.Fatalf("arrivals after the upgrade = %q, want them by date", got)
 	}
@@ -93,27 +76,147 @@ func TestArrivalNumbersAreNotReusedAfterAPrune(t *testing.T) {
 	}
 }
 
+// upgradeOlderStore closes s, takes its arrival numbers away and opens it as
+// this version finds a store of an older one. raw bypasses this version.
+func upgradeOlderStore(t *testing.T, s *SQLite, root string, gid entmoot.GroupID) (upgraded *SQLite, raw *sql.DB) {
+	t.Helper()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(root, "groups", gid.DirName(), "messages.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	if _, err := raw.Exec(`
+		DROP TRIGGER messages_arrival_insert;
+		DROP TRIGGER messages_arrival_delete;
+		DROP TABLE message_arrivals;
+		DROP TABLE arrival_store;`); err != nil {
+		t.Fatalf("make it an older store: %v", err)
+	}
+	upgraded, err = OpenSQLite(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = upgraded.Close() })
+	return upgraded, raw
+}
+
+// wantPosition also checks what a reader at the position gets.
+func wantPosition(t *testing.T, s *SQLite, gid entmoot.GroupID, number ArrivalNumber, id entmoot.MessageID, date, want int64) {
+	t.Helper()
+	got, err := s.ArrivalPosition(context.Background(), gid, number, id, date)
+	if err != nil || got != want {
+		t.Errorf("position = %d, %v, want %d", got, err, want)
+	}
+}
+
 func TestArrivalPosition(t *testing.T) {
-	s, gid, author := mustOpenSQLite(t), randGroupID(t), testAuthor(1, 0xAA)
+	root, gid, author := t.TempDir(), randGroupID(t), testAuthor(1, 0xAA)
+	s, err := OpenSQLite(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	second := mkMsg(t, gid, author, 20, "b")
 	putAll(t, s, gid, mkMsg(t, gid, author, 10, "a"), second, mkMsg(t, gid, author, 30, "c"))
-	gone := entmoot.MessageID{0x99}
+	s, _ = upgradeOlderStore(t, s, root, gid)
+	held, err := s.GetArrival(context.Background(), gid, second.ID)
+	if err != nil || held.Seq != 2 || held.Store == "" || held.Message.ID != second.ID {
+		t.Fatalf("GetArrival = %+v, %v, want number 2", held, err)
+	}
+	if _, err := s.GetArrival(context.Background(), gid, entmoot.MessageID{0x99}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetArrival of an unknown message: %v, want ErrNotFound", err)
+	}
+	number := func(seq int64) ArrivalNumber { return ArrivalNumber{Store: held.Store, Seq: seq} }
+	none, gone := ArrivalNumber{}, entmoot.MessageID{0x99}
 	for _, tc := range []struct {
-		name      string
-		id        entmoot.MessageID
-		seq, date int64
-		want      int64
+		name   string
+		number ArrivalNumber
+		id     entmoot.MessageID
+		date   int64
+		want   int64
 	}{
-		{"held message", second.ID, 0, 20, 2},
-		{"held message, wrong number", second.ID, 3, 20, 2},
-		{"pruned message, its number", gone, 1, 30, 1},
-		{"pruned message, no number: its date again", gone, 0, 20, 1},
-		{"pruned message, no number, newest date", gone, 0, 40, 3},
-		{"number of a replaced store: by date", gone, 500, 20, 1},
+		{"its number", number(2), second.ID, 20, 2},
+		{"its number, held under a later one", number(1), second.ID, 20, 1},
+		{"its number, message pruned", number(1), gone, 30, 1},
+		{"no number, message held", none, second.ID, 20, 2},
+		{"no number, message pruned: its date again", none, gone, 20, 1},
+		{"no number, message pruned, newest date", none, gone, 40, 3},
+		{"number of another store", ArrivalNumber{Store: "other", Seq: 3}, gone, 20, 1},
+		{"number never given", number(500), gone, 20, 1},
 	} {
-		got, err := s.ArrivalPosition(context.Background(), gid, tc.id, tc.seq, tc.date)
-		if err != nil || got != tc.want {
-			t.Errorf("%s: position = %d, %v, want %d", tc.name, got, err, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) { wantPosition(t, s, gid, tc.number, tc.id, tc.date, tc.want) })
+	}
+}
+
+// Nobody knows what an older cursor has seen of the messages stored after the
+// upgrade, so they all come, also with nothing left from before.
+func TestArrivalPositionOfAnOlderCursorIncludesLateMessages(t *testing.T) {
+	ctx := context.Background()
+	root, gid, author := t.TempDir(), randGroupID(t), testAuthor(1, 0xAA)
+	s, err := OpenSQLite(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, kept := mkMsg(t, gid, author, 10, "read"), mkMsg(t, gid, author, 20, "kept")
+	putAll(t, s, gid, read, kept)
+	s, _ = upgradeOlderStore(t, s, root, gid)
+	wantPosition(t, s, gid, ArrivalNumber{}, entmoot.MessageID{0x99}, 100, 2)
+	putAll(t, s, gid, mkMsg(t, gid, author, 5, "late"))
+	wantPosition(t, s, gid, ArrivalNumber{}, entmoot.MessageID{0x99}, 100, 2)
+	if n, err := s.PruneBefore(ctx, gid, 100); err != nil || n != 3 {
+		t.Fatalf("PruneBefore = %d, %v, want 3", n, err)
+	}
+	wantPosition(t, s, gid, ArrivalNumber{}, entmoot.MessageID{0x99}, 100, 2)
+}
+
+// An older version delivered a reply after its parent, whatever the dates.
+func TestArrivalPositionOfAnOlderCursorFollowsItsOrder(t *testing.T) {
+	root, gid, author := t.TempDir(), randGroupID(t), testAuthor(1, 0xAA)
+	s, err := OpenSQLite(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, parent := mkMsg(t, gid, author, 10, "before"), mkMsg(t, gid, author, 100, "parent")
+	reply := mkMsg(t, gid, author, 50, "reply")
+	reply.Parents = []entmoot.MessageID{parent.ID}
+	reply.ID = canonical.MessageID(reply)
+	putAll(t, s, gid, before, parent, reply)
+	s, _ = upgradeOlderStore(t, s, root, gid)
+	if got, _ := arrivals(t, s, gid); !slices.Equal(got, []string{"before", "reply", "parent"}) {
+		t.Fatalf("arrivals = %q, so this does not test the case", got)
+	}
+	wantPosition(t, s, gid, ArrivalNumber{}, before.ID, 10, 1)
+	wantPosition(t, s, gid, ArrivalNumber{}, parent.ID, 100, 1)
+	wantPosition(t, s, gid, ArrivalNumber{}, reply.ID, 50, 2)
+}
+
+// Two processes can both see a store without numbers. The second must not give
+// other numbers or another name.
+func TestSecondUpgradeOfAStoreChangesNothing(t *testing.T) {
+	root, gid, author := t.TempDir(), randGroupID(t), testAuthor(1, 0xAA)
+	s, err := OpenSQLite(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := mkMsg(t, gid, author, 10, "a")
+	putAll(t, s, gid, first)
+	s, raw := upgradeOlderStore(t, s, root, gid)
+	putAll(t, s, gid, mkMsg(t, gid, author, 20, "b"))
+	before, err := s.GetArrival(context.Background(), gid, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(arrivalSchema); err != nil {
+		t.Fatalf("second upgrade: %v", err)
+	}
+	after, err := s.GetArrival(context.Background(), gid, first.ID)
+	if err != nil || after.ArrivalNumber != before.ArrivalNumber {
+		t.Fatalf("number after the second upgrade = %+v, %v, want %+v", after.ArrivalNumber, err, before.ArrivalNumber)
+	}
+	var upgradedThrough int64
+	if err := raw.QueryRow(`SELECT upgraded_through FROM arrival_store;`).Scan(&upgradedThrough); err != nil || upgradedThrough != 1 {
+		t.Fatalf("upgraded_through = %d, %v, want 1", upgradedThrough, err)
 	}
 }

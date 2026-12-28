@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/canonical"
@@ -337,13 +338,103 @@ func TestAckOfAnEarlierMessageKeepsTheCursor(t *testing.T) {
 	m.ack(second)
 	m.ack(second)
 	m.ack(first)
-	if got := m.svc.Cursor(m.gid, "ios-1"); got != (Cursor{MessageID: second.ID, TimestampMS: 100, Sequence: 2}) {
+	if got := m.svc.Cursor(m.gid, "ios-1"); got.MessageID != second.ID || got.TimestampMS != 100 || got.Number.Seq != 2 {
 		t.Fatalf("cursor = %+v, want the second message", got)
 	}
 	m.wantUnread("third")
 }
 
-func TestMessagesSinceFallsBackToTimestampWhenCursorIDMissing(t *testing.T) {
+// Without a tombstone a pruned message can be stored again. Its new number lies
+// after messages the client has not read.
+func TestMailboxContinuesWhenItsLastMessageCameAgain(t *testing.T) {
+	m := newAckedMailbox(t)
+	read := messageWithContent(m.gid, 10, "read", "short/lived")
+	m.put(read, messageWithContent(m.gid, 50, "unread"))
+	m.ack(read)
+	ctx := context.Background()
+	if err := m.st.SetTopicRetention(ctx, m.gid, []store.TopicRetention{{Prefix: "short/", Retention: time.Minute}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := m.st.PruneTopicRetention(ctx, m.gid, time.Now()); err != nil || n != 1 {
+		t.Fatalf("PruneTopicRetention = %d, %v, want 1", n, err)
+	}
+	if err := m.st.SetTopicRetention(ctx, m.gid, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.put(read)
+	m.wantUnread("unread", "read")
+}
+
+// A store that was deleted and filled again gives the same numbers to other
+// messages. Nothing of it was read.
+func TestMailboxStartsAgainOnAReplacedStore(t *testing.T) {
+	old := newAckedMailbox(t)
+	read := messageWithContent(old.gid, 10, "read")
+	old.put(read)
+	old.ack(read)
+
+	m := newAckedMailbox(t)
+	svc, err := NewWithCursorStore(m.st, old.svc.cursors, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.svc = svc
+	m.put(messageWithContent(m.gid, 20, "first"), messageWithContent(m.gid, 30, "second"))
+	m.wantUnread("first", "second")
+}
+
+// raceCursorStore lets another ack in between the read and the write of one.
+type raceCursorStore struct {
+	CursorStore
+	between func()
+}
+
+func (s *raceCursorStore) ReplaceCursor(ctx context.Context, groupID entmoot.GroupID, clientID string, current, next Cursor) (bool, error) {
+	if between := s.between; between != nil {
+		s.between = nil
+		between()
+	}
+	return s.CursorStore.ReplaceCursor(ctx, groupID, clientID, current, next)
+}
+
+func TestAckKeepsALaterAckThatCameInBetween(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		alreadyRead   int
+		slow, between int
+		want          []string
+	}{
+		{"first ack of the client", 0, 1, 2, []string{"d"}},
+		{"later ack comes in between", 1, 1, 2, []string{"d"}},
+		{"earlier ack comes in between", 1, 2, 1, []string{"d"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newAckedMailbox(t)
+			var msgs []entmoot.Message
+			for i, content := range []string{"a", "b", "c", "d"} {
+				msgs = append(msgs, messageWithContent(m.gid, int64(i+1), content))
+			}
+			m.put(msgs...)
+			if tc.alreadyRead > 0 {
+				m.ack(msgs[0])
+			}
+			race := &raceCursorStore{CursorStore: m.svc.cursors}
+			slow, err := NewWithCursorStore(m.st, race, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			race.between = func() { m.ack(msgs[tc.between]) }
+			if _, err := slow.AckMessage(context.Background(), m.gid, "ios-1", msgs[tc.slow].ID); err != nil {
+				t.Fatalf("AckMessage: %v", err)
+			}
+			m.wantUnread(tc.want...)
+		})
+	}
+}
+
+// Nothing says which of these messages the client has read: the store does not
+// hold the cursor's message, and it numbered all of its own on arrival.
+func TestMessagesSinceStartsAgainWhenTheCursorIsUnknown(t *testing.T) {
 	ctx := context.Background()
 	st := storetest.New(t)
 	gid := groupID(1)
@@ -358,11 +449,10 @@ func TestMessagesSinceFallsBackToTimestampWhenCursorIDMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MessagesSince: %v", err)
 	}
-	// Nothing says whether the message dated 2 was read, so it comes again.
-	if len(msgs) != 2 || msgs[0].Timestamp != 2 || msgs[1].Timestamp != 3 {
-		t.Fatalf("MessagesSince = %+v, want timestamps 2 and 3", msgs)
+	if len(msgs) != 3 || msgs[0].Timestamp != 1 || msgs[2].Timestamp != 3 {
+		t.Fatalf("MessagesSince = %+v, want all three", msgs)
 	}
-	if next.MessageID != msgs[1].ID || next.TimestampMS != msgs[1].Timestamp {
+	if next.MessageID != msgs[2].ID || next.TimestampMS != msgs[2].Timestamp {
 		t.Fatalf("next cursor = %+v, want last returned message", next)
 	}
 }
@@ -401,7 +491,7 @@ func groupID(seed byte) entmoot.GroupID {
 
 // newTestService builds a mailbox service whose cursors live in a throwaway
 // SQLite database, which is the cursor store the daemon constructs.
-func newTestService(t *testing.T, st store.SearchableStore, sink events.Sink) *Service {
+func newTestService(t *testing.T, st Store, sink events.Sink) *Service {
 	t.Helper()
 	svc, err := NewWithCursorStore(st, mustCursorStore(t), sink)
 	if err != nil {

@@ -110,15 +110,13 @@ type MessageStore interface {
 }
 
 // SearchableStore is a MessageStore that also answers search and
-// message-context queries from its own index, and reads messages in the order
-// they arrived. SQLite is the only implementation; callers that need those
-// queries take this interface so a store without an index is a compile error
-// rather than a silent full scan.
+// message-context queries from its own index. SQLite is the only
+// implementation; callers that need those queries take this interface so a
+// store without an index is a compile error rather than a silent full scan.
 type SearchableStore interface {
 	MessageStore
 	MessageSearcher
 	MessageContexter
-	ArrivalReader
 }
 
 // RangeCursor is the exclusive keyset boundary for a stable message-id page.

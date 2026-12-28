@@ -24,30 +24,36 @@ var ErrInvalidClient = errors.New("mailbox: invalid client")
 type Cursor struct {
 	MessageID   entmoot.MessageID `json:"message_id"`
 	TimestampMS int64             `json:"timestamp_ms"`
-	// Sequence is the message's arrival number in this node's store. Delivery
-	// goes by it (see store.ArrivalReader), not by the date. It is 0 in cursors
-	// stored by older versions.
-	Sequence int64 `json:"sequence,omitempty"`
+	// Number is the message's arrival number in this node's store. Delivery goes
+	// by it (see store.ArrivalReader), not by the date. Cursors stored by older
+	// versions have none. Clients acknowledge a message id, never a number.
+	Number store.ArrivalNumber `json:"-"`
+}
+
+// Store is what the mailbox reads messages from.
+type Store interface {
+	store.SearchableStore
+	store.ArrivalReader
 }
 
 // CursorStore persists per-client mailbox cursors.
 type CursorStore interface {
 	GetCursor(ctx context.Context, groupID entmoot.GroupID, clientID string) (Cursor, error)
-	// AckCursor replaces the stored cursor if after says that cursor lies after
-	// it, and reports whether it did. No other ack comes in between.
-	AckCursor(ctx context.Context, groupID entmoot.GroupID, clientID string, cursor Cursor, after func(current Cursor) (bool, error)) (bool, error)
+	// ReplaceCursor stores next if the stored cursor still is current, zero for
+	// none, and reports whether it did.
+	ReplaceCursor(ctx context.Context, groupID entmoot.GroupID, clientID string, current, next Cursor) (bool, error)
 	Close() error
 }
 
 // Service tracks per-client cursors over an existing MessageStore.
 type Service struct {
-	store   store.SearchableStore
+	store   Store
 	cursors CursorStore
 	sink    events.Sink
 }
 
 // NewWithCursorStore returns a mailbox service backed by st and cursors.
-func NewWithCursorStore(st store.SearchableStore, cursors CursorStore, sink events.Sink) (*Service, error) {
+func NewWithCursorStore(st Store, cursors CursorStore, sink events.Sink) (*Service, error) {
 	if st == nil {
 		return nil, errors.New("mailbox: nil store")
 	}
@@ -72,7 +78,11 @@ func (s *Service) MessagesSince(ctx context.Context, groupID entmoot.GroupID, cl
 	if err != nil {
 		return nil, Cursor{}, err
 	}
-	return messagesOf(arrivals), cursorFromArrivals(cursor, arrivals), nil
+	messages := make([]entmoot.Message, len(arrivals))
+	for i, arrival := range arrivals {
+		messages[i] = arrival.Message
+	}
+	return messages, cursorFromArrivals(cursor, arrivals), nil
 }
 
 // arrivalsSince returns what arrived after cursor, or after the stored one when
@@ -104,7 +114,7 @@ func (s *Service) position(ctx context.Context, groupID entmoot.GroupID, cursor 
 	if cursor == (Cursor{}) {
 		return 0, nil
 	}
-	position, err := s.store.ArrivalPosition(ctx, groupID, cursor.MessageID, cursor.Sequence, cursor.TimestampMS)
+	position, err := s.store.ArrivalPosition(ctx, groupID, cursor.Number, cursor.MessageID, cursor.TimestampMS)
 	if err != nil {
 		return 0, fmt.Errorf("mailbox: place cursor: %w", err)
 	}
@@ -130,26 +140,36 @@ func (s *Service) AckCursorContext(ctx context.Context, groupID entmoot.GroupID,
 	if err != nil {
 		return err
 	}
-	cursor.Sequence = position
-	advanced, err := s.cursors.AckCursor(ctx, groupID, clientID, cursor, func(current Cursor) (bool, error) {
-		if current == (Cursor{}) {
-			return true, nil
+	// Each round that does not store means that another ack did.
+	for {
+		current, err := s.CursorContext(ctx, groupID, clientID)
+		if err != nil {
+			return err
 		}
-		currentPosition, err := s.position(ctx, groupID, current)
-		return position > currentPosition, err
+		if current != (Cursor{}) {
+			currentPosition, err := s.position(ctx, groupID, current)
+			if err != nil {
+				return err
+			}
+			if position <= currentPosition {
+				return nil
+			}
+		}
+		replaced, err := s.cursors.ReplaceCursor(ctx, groupID, clientID, current, cursor)
+		if err != nil {
+			return err
+		}
+		if replaced {
+			break
+		}
+	}
+	s.sink.Emit(events.Event{
+		Type:      events.TypeMailboxCursorAdvanced,
+		GroupID:   groupID,
+		MessageID: cursor.MessageID,
+		ClientID:  clientID,
+		At:        time.Now(),
 	})
-	if err != nil {
-		return err
-	}
-	if advanced {
-		s.sink.Emit(events.Event{
-			Type:      events.TypeMailboxCursorAdvanced,
-			GroupID:   groupID,
-			MessageID: cursor.MessageID,
-			ClientID:  clientID,
-			At:        time.Now(),
-		})
-	}
 	return nil
 }
 
@@ -185,18 +205,13 @@ func (s *Service) UnreadCount(ctx context.Context, groupID entmoot.GroupID, clie
 	return count, nil
 }
 
-func messagesOf(arrivals []store.Arrival) []entmoot.Message {
-	out := make([]entmoot.Message, len(arrivals))
-	for i, arrival := range arrivals {
-		out[i] = arrival.Message
-	}
-	return out
-}
-
 func cursorFromArrivals(fallback Cursor, arrivals []store.Arrival) Cursor {
 	if len(arrivals) == 0 {
 		return fallback
 	}
-	last := arrivals[len(arrivals)-1]
-	return Cursor{MessageID: last.Message.ID, TimestampMS: last.Message.Timestamp, Sequence: last.Seq}
+	return cursorAt(arrivals[len(arrivals)-1])
+}
+
+func cursorAt(arrival store.Arrival) Cursor {
+	return Cursor{MessageID: arrival.Message.ID, TimestampMS: arrival.Message.Timestamp, Number: arrival.ArrivalNumber}
 }

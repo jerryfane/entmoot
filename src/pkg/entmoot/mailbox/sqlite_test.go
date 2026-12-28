@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"entmoot/pkg/entmoot/store"
 	"entmoot/pkg/entmoot/store/storetest"
 )
 
@@ -47,6 +48,9 @@ CREATE TABLE mailbox_cursors (
 		t.Fatalf("open an older cursor store: %v", err)
 	}
 	defer cursors.Close()
+	if got, err := cursors.GetCursor(ctx, gid, "ios-1"); err != nil || got != (Cursor{MessageID: read.ID, TimestampMS: 2}) {
+		t.Fatalf("older cursor = %+v, %v, want it without a number", got, err)
+	}
 	svc, err := NewWithCursorStore(st, cursors, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -64,21 +68,15 @@ func TestSQLiteCursorStorePersistsAcrossReopen(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	gid := groupID(1)
-	newer := Cursor{MessageID: messageID(2), TimestampMS: 2, Sequence: 7}
-	older := Cursor{MessageID: messageID(1), TimestampMS: 1, Sequence: 3}
-	accept := func(Cursor) (bool, error) { return true, nil }
-	refuse := func(Cursor) (bool, error) { return false, nil }
+	first := Cursor{MessageID: messageID(1), TimestampMS: 1, Number: store.ArrivalNumber{Store: "s", Seq: 3}}
+	second := Cursor{MessageID: messageID(2), TimestampMS: 2, Number: store.ArrivalNumber{Store: "s", Seq: 7}}
 
 	cursors, err := OpenSQLiteCursorStore(dir)
 	if err != nil {
 		t.Fatalf("OpenSQLiteCursorStore: %v", err)
 	}
-	advanced, err := cursors.AckCursor(ctx, gid, "ios-1", newer, accept)
-	if err != nil {
-		t.Fatalf("AckCursor newer: %v", err)
-	}
-	if !advanced {
-		t.Fatalf("AckCursor newer did not advance")
+	if replaced, err := cursors.ReplaceCursor(ctx, gid, "ios-1", Cursor{}, first); err != nil || !replaced {
+		t.Fatalf("store the first cursor = %t, %v, want true", replaced, err)
 	}
 	if err := cursors.Close(); err != nil {
 		t.Fatalf("Close first: %v", err)
@@ -93,21 +91,57 @@ func TestSQLiteCursorStorePersistsAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCursor: %v", err)
 	}
-	if got != newer {
-		t.Fatalf("cursor after reopen = %+v, want %+v", got, newer)
+	if got != first {
+		t.Fatalf("cursor after reopen = %+v, want %+v", got, first)
 	}
-	advanced, err = cursors.AckCursor(ctx, gid, "ios-1", older, refuse)
+	otherNumber := first
+	otherNumber.Number.Seq++
+	otherStore := first
+	otherStore.Number.Store = "other"
+	for _, stale := range []Cursor{{}, second, otherNumber, otherStore} {
+		if replaced, err := cursors.ReplaceCursor(ctx, gid, "ios-1", stale, second); err != nil || replaced {
+			t.Fatalf("replace %+v, which is not stored = %t, %v, want false", stale, replaced, err)
+		}
+	}
+	if replaced, err := cursors.ReplaceCursor(ctx, gid, "ios-1", first, second); err != nil || !replaced {
+		t.Fatalf("replace the stored cursor = %t, %v, want true", replaced, err)
+	}
+	if got, err = cursors.GetCursor(ctx, gid, "ios-1"); err != nil || got != second {
+		t.Fatalf("cursor = %+v, %v, want %+v", got, err, second)
+	}
+}
+
+// An older version on the same database moves the cursor and leaves the number
+// of the message before.
+func TestCursorMovedByAnOlderVersionHasNoNumber(t *testing.T) {
+	ctx := context.Background()
+	dir, gid := t.TempDir(), groupID(1)
+	cursors, err := OpenSQLiteCursorStore(dir)
 	if err != nil {
-		t.Fatalf("AckCursor older: %v", err)
+		t.Fatal(err)
 	}
-	if advanced {
-		t.Fatalf("AckCursor older advanced")
+	defer cursors.Close()
+	numbered := Cursor{MessageID: messageID(1), TimestampMS: 1, Number: store.ArrivalNumber{Store: "s", Seq: 1}}
+	if _, err := cursors.ReplaceCursor(ctx, gid, "ios-1", Cursor{}, numbered); err != nil {
+		t.Fatal(err)
 	}
-	got, err = cursors.GetCursor(ctx, gid, "ios-1")
-	if err != nil {
-		t.Fatalf("GetCursor after older ack: %v", err)
+	moved := Cursor{MessageID: messageID(2), TimestampMS: 2}
+	if _, err := cursors.db.Exec(`
+INSERT INTO mailbox_cursors (group_id, client_id, message_id, timestamp_ms, updated_at_ms)
+VALUES (?, 'ios-1', ?, 2, 2)
+ON CONFLICT(group_id, client_id) DO UPDATE SET
+  message_id = excluded.message_id, timestamp_ms = excluded.timestamp_ms, updated_at_ms = excluded.updated_at_ms`,
+		gid[:], moved.MessageID[:]); err != nil {
+		t.Fatal(err)
 	}
-	if got != newer {
-		t.Fatalf("cursor after older ack = %+v, want %+v", got, newer)
+	if got, err := cursors.GetCursor(ctx, gid, "ios-1"); err != nil || got != moved {
+		t.Fatalf("cursor = %+v, %v, want %+v", got, err, moved)
+	}
+	next := Cursor{MessageID: messageID(3), TimestampMS: 3, Number: store.ArrivalNumber{Store: "s", Seq: 3}}
+	if replaced, err := cursors.ReplaceCursor(ctx, gid, "ios-1", moved, next); err != nil || !replaced {
+		t.Fatalf("replace the moved cursor = %t, %v, want true", replaced, err)
+	}
+	if got, err := cursors.GetCursor(ctx, gid, "ios-1"); err != nil || got != next {
+		t.Fatalf("cursor = %+v, %v, want %+v", got, err, next)
 	}
 }

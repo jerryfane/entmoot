@@ -15,6 +15,8 @@ import (
 	"entmoot/pkg/entmoot"
 )
 
+// An older version that shares the database changes message_id and leaves the
+// arrival columns as they are, so they count only for arrival_message_id.
 const sqliteCursorSchema = `
 CREATE TABLE IF NOT EXISTS mailbox_cursors (
   group_id      BLOB NOT NULL,
@@ -23,6 +25,8 @@ CREATE TABLE IF NOT EXISTS mailbox_cursors (
   timestamp_ms  INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL,
   arrival_seq   INTEGER NOT NULL DEFAULT 0,
+  arrival_store TEXT NOT NULL DEFAULT '',
+  arrival_message_id BLOB,
   PRIMARY KEY (group_id, client_id)
 );
 
@@ -74,29 +78,35 @@ func OpenSQLiteCursorStore(dataDir string) (*SQLiteCursorStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("mailbox: apply schema: %w", err)
 	}
-	if err := addArrivalColumn(db); err != nil {
-		_ = db.Close()
-		return nil, err
+	for _, column := range []struct{ name, definition string }{
+		{"arrival_seq", "INTEGER NOT NULL DEFAULT 0"},
+		{"arrival_store", "TEXT NOT NULL DEFAULT ''"},
+		{"arrival_message_id", "BLOB"},
+	} {
+		if err := addCursorColumn(db, column.name, column.definition); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	return &SQLiteCursorStore{db: db}, nil
 }
 
-// addArrivalColumn upgrades a database from before cursors had a number.
-func addArrivalColumn(db *sql.DB) error {
-	const count = `SELECT count(*) FROM pragma_table_info('mailbox_cursors') WHERE name = 'arrival_seq'`
+// addCursorColumn upgrades a database from before cursors had the column.
+func addCursorColumn(db *sql.DB, name, definition string) error {
+	const count = `SELECT count(*) FROM pragma_table_info('mailbox_cursors') WHERE name = ?`
 	var present int
-	if err := db.QueryRow(count).Scan(&present); err != nil {
+	if err := db.QueryRow(count, name).Scan(&present); err != nil {
 		return fmt.Errorf("mailbox: inspect cursors: %w", err)
 	}
 	if present > 0 {
 		return nil
 	}
-	if _, err := db.Exec(`ALTER TABLE mailbox_cursors ADD COLUMN arrival_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+	if _, err := db.Exec(`ALTER TABLE mailbox_cursors ADD COLUMN ` + name + ` ` + definition); err != nil {
 		// Another process may have added it since the look above.
-		if again := db.QueryRow(count).Scan(&present); again == nil && present > 0 {
+		if again := db.QueryRow(count, name).Scan(&present); again == nil && present > 0 {
 			return nil
 		}
-		return fmt.Errorf("mailbox: add arrival number to cursors: %w", err)
+		return fmt.Errorf("mailbox: add %s to cursors: %w", name, err)
 	}
 	return nil
 }
@@ -109,42 +119,39 @@ func (s *SQLiteCursorStore) GetCursor(ctx context.Context, groupID entmoot.Group
 	return scanCursor(s.db.QueryRowContext(ctx, selectCursor, groupID[:], clientID))
 }
 
-// AckCursor implements CursorStore.
-func (s *SQLiteCursorStore) AckCursor(ctx context.Context, groupID entmoot.GroupID, clientID string, cursor Cursor, after func(current Cursor) (bool, error)) (bool, error) {
+// ReplaceCursor implements CursorStore in one statement, so nothing is held
+// while the caller compares positions.
+func (s *SQLiteCursorStore) ReplaceCursor(ctx context.Context, groupID entmoot.GroupID, clientID string, current, next Cursor) (bool, error) {
 	if clientID == "" {
 		return false, ErrInvalidClient
 	}
-	if cursor == (Cursor{}) {
-		return false, nil
+	args := []any{
+		next.MessageID[:], next.TimestampMS, time.Now().UnixMilli(), next.Number.Seq, next.Number.Store, next.MessageID[:],
+		groupID[:], clientID,
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	query := `
+INSERT INTO mailbox_cursors
+  (message_id, timestamp_ms, updated_at_ms, arrival_seq, arrival_store, arrival_message_id, group_id, client_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(group_id, client_id) DO NOTHING`
+	if current != (Cursor{}) {
+		query = `
+UPDATE mailbox_cursors SET
+  message_id = ?, timestamp_ms = ?, updated_at_ms = ?,
+  arrival_seq = ?, arrival_store = ?, arrival_message_id = ?
+WHERE group_id = ? AND client_id = ?
+  AND message_id = ? AND timestamp_ms = ? AND ` + cursorSeq + ` = ? AND ` + cursorStoreID + ` = ?`
+		args = append(args, current.MessageID[:], current.TimestampMS, current.Number.Seq, current.Number.Store)
+	}
+	result, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
-		return false, fmt.Errorf("mailbox: begin cursor tx: %w", err)
+		return false, fmt.Errorf("mailbox: replace cursor: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	current, err := scanCursor(tx.QueryRowContext(ctx, selectCursor, groupID[:], clientID))
+	changed, err := result.RowsAffected()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("mailbox: replace cursor: %w", err)
 	}
-	if ok, err := after(current); err != nil || !ok {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-INSERT INTO mailbox_cursors (group_id, client_id, message_id, timestamp_ms, updated_at_ms, arrival_seq)
-VALUES (?, ?, ?, ?, ?, ?)
-ON CONFLICT(group_id, client_id) DO UPDATE SET
-  message_id = excluded.message_id,
-  timestamp_ms = excluded.timestamp_ms,
-  updated_at_ms = excluded.updated_at_ms,
-  arrival_seq = excluded.arrival_seq`,
-		groupID[:], clientID, cursor.MessageID[:], cursor.TimestampMS, time.Now().UnixMilli(), cursor.Sequence); err != nil {
-		return false, fmt.Errorf("mailbox: upsert cursor: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("mailbox: commit cursor tx: %w", err)
-	}
-	return true, nil
+	return changed == 1, nil
 }
 
 // Close implements CursorStore.
@@ -162,8 +169,13 @@ func (s *SQLiteCursorStore) Close() error {
 	return err
 }
 
+const (
+	cursorSeq     = `CASE WHEN arrival_message_id = message_id THEN arrival_seq ELSE 0 END`
+	cursorStoreID = `CASE WHEN arrival_message_id = message_id THEN arrival_store ELSE '' END`
+)
+
 const selectCursor = `
-SELECT message_id, timestamp_ms, arrival_seq
+SELECT message_id, timestamp_ms, ` + cursorSeq + `, ` + cursorStoreID + `
 FROM mailbox_cursors
 WHERE group_id = ? AND client_id = ?`
 
@@ -171,7 +183,7 @@ WHERE group_id = ? AND client_id = ?`
 func scanCursor(row *sql.Row) (Cursor, error) {
 	var messageID []byte
 	var cursor Cursor
-	if err := row.Scan(&messageID, &cursor.TimestampMS, &cursor.Sequence); errors.Is(err, sql.ErrNoRows) {
+	if err := row.Scan(&messageID, &cursor.TimestampMS, &cursor.Number.Seq, &cursor.Number.Store); errors.Is(err, sql.ErrNoRows) {
 		return Cursor{}, nil
 	} else if err != nil {
 		return Cursor{}, fmt.Errorf("mailbox: get cursor: %w", err)
