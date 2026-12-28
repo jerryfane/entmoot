@@ -494,7 +494,7 @@ func (r *groupRuntime) AddLocalGroup(ctx context.Context, groupID entmoot.GroupI
 		_ = group.Close()
 		return nil, false, fmt.Errorf("load legacy history commitment: %w", err)
 	}
-	if err := r.reconcilePolicyFromHistory(ctx, groupID, group); err != nil {
+	if err := r.reconcilePolicyFromHistory(ctx, groupID, group, legacyHistory); err != nil {
 		_ = group.Close()
 		return nil, false, fmt.Errorf("reconcile founder policy: %w", err)
 	}
@@ -1779,7 +1779,10 @@ func (r *groupRuntime) ListenAddresses() []string {
 	bound := r.host.Network().ListenAddresses()
 	addresses := make([]string, 0, len(bound))
 	for _, address := range bound {
-		addresses = append(addresses, address.String())
+		// The relay client's listener stands for no socket of this host.
+		if text := address.String(); text != "/p2p-circuit" {
+			addresses = append(addresses, text)
+		}
 	}
 	return addresses
 }

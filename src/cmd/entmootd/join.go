@@ -123,7 +123,7 @@ func adoptInviteRelays(gf *globalFlags, inputs []joinInput, serve bool) []string
 			adopted = append(adopted, input.capability.Relays...)
 		}
 	}
-	adopted, _ = validateRelayHints(adopted)
+	adopted = validateRelayHints(adopted)
 	if len(adopted) == 0 {
 		return nil
 	}

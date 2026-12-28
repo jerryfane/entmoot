@@ -10,6 +10,7 @@ import (
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
+	"entmoot/pkg/entmoot/merkle"
 	entpolicy "entmoot/pkg/entmoot/policy"
 	"entmoot/pkg/entmoot/store"
 	libp2ptransport "entmoot/pkg/entmoot/transport/libp2p"
@@ -116,7 +117,8 @@ func policyUndo(ctx context.Context, policies *entpolicy.FileStore, groupID entm
 // Replay before live traffic or pruning starts. This also upgrades nodes that
 // already stored policy messages while the runtime lacked a consumer. Select by
 // revision, not message time or traversal order; only one store write is needed.
-func (r *groupRuntime) reconcilePolicyFromHistory(ctx context.Context, groupID entmoot.GroupID, group *membership.Group) error {
+// legacy proves the messages converted from version 0; nil when there are none.
+func (r *groupRuntime) reconcilePolicyFromHistory(ctx context.Context, groupID entmoot.GroupID, group *membership.Group, legacy *merkle.Tree) error {
 	var boundary *store.PageBoundary
 	var newest entpolicy.Update
 	var newestRevision entpolicy.Revision
@@ -126,7 +128,15 @@ func (r *groupRuntime) reconcilePolicyFromHistory(ctx context.Context, groupID e
 			return err
 		}
 		for _, message := range messages {
-			if err := libp2ptransport.VerifyHistoricalMessage(group, message, time.Now()); err != nil {
+			var proof *merkle.Proof
+			if message.Version == 0 && legacy != nil {
+				included, err := legacy.Proof(message.ID)
+				if err != nil {
+					continue
+				}
+				proof = &included
+			}
+			if err := libp2ptransport.VerifyHistoricalMessageWithProof(group, message, time.Now(), proof); err != nil {
 				continue
 			}
 			update, err := founderPolicyUpdate(group, groupID, message)
