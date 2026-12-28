@@ -1334,6 +1334,9 @@ func (g *Group) ClaimWriter() error {
 			g.logger.Warn(message, slog.String("group_id", g.groupID.String()), slog.String("err", err.Error()))
 		}
 	}
+	// An earlier version may have chosen by other rules. The choice must depend
+	// only on the checkpoints held, not on when the next one arrives.
+	warn("membership: canonical checkpoint not chosen again", g.settleCanonicalLocked())
 	warn("membership: checkpoints not converted to deltas", storeAsDeltas(ctx, g.db, g.checkpoints, g.verified))
 	warn("membership: verified rows not remembered", g.verified.save(ctx, g.db))
 	warn("membership: store not shrunk", shrinkStore(ctx, g.db))
@@ -2022,7 +2025,7 @@ func (g *Group) furthestFromLocked(root Checkpoint) Checkpoint {
 			continue
 		}
 		reach := g.furthestFromLocked(cp)
-		if g.policyOverruledLocked(cp, root) && !g.founderBuiltOnLocked(cp, reach) {
+		if g.policyOverruledLocked(cp, root) && !g.founderBuiltOnLocked(cp) {
 			continue
 		}
 		if best.ID == root.ID && root.Sequence < reach.Sequence {

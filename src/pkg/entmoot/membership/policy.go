@@ -96,14 +96,14 @@ func (g *Group) policyOverruledLocked(cp, previous Checkpoint) bool {
 		(cp.FounderPolicy == nil || coveredBy(newest, *cp.FounderPolicy))
 }
 
-// founderBuiltOnLocked reports whether the founder signed a checkpoint on the
-// chain from cp up to head, and so took cp over.
-func (g *Group) founderBuiltOnLocked(cp, head Checkpoint) bool {
-	for head.ID != cp.ID {
-		if founderSigned(head) {
+// founderBuiltOnLocked reports whether the founder signed a checkpoint that
+// descends from cp, which the founder did not sign, and so took cp over. Any
+// such checkpoint counts, also when an admin's sibling of it wins.
+func (g *Group) founderBuiltOnLocked(cp Checkpoint) bool {
+	for _, held := range g.checkpoints {
+		if held.Sequence > cp.Sequence && founderSigned(held) && g.onChainLocked(cp, held) {
 			return true
 		}
-		head = g.checkpoints[head.Previous]
 	}
 	return false
 }

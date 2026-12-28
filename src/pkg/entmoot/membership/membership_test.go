@@ -2,6 +2,7 @@ package membership
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"math/big"
@@ -1826,25 +1827,13 @@ func TestFoundersCheckpointOverrulesAnAdminsOldPolicy(t *testing.T) {
 	f.tick(10)
 	second := f.grantAdmin(f.memberID(admin), f.memberID(other))
 
-	sign := func(by *keystore.Identity, previous Checkpoint, policy Policy, proof *Record) Checkpoint {
-		t.Helper()
-		f.tick(10)
-		state, _ := Project(previous, nil)
-		state.Policy = policy
-		body := state.Checkpoint(f.groupID, previous.Sequence+1, previous.ID, 0, f.clockMS)
-		body.FounderPolicy = proof
-		cp, err := SignCheckpoint(by, f.info(by), body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return cp
-	}
-	old := sign(admin, base, base.Policy, nil)
-	longer := sign(admin, old, base.Policy, nil)
-	takenOver := sign(f.founder, longer, base.Policy, nil)
-	between := sign(admin, base, policyOf(replaced, f.memberID(f.founder)), &replaced)
-	newer := sign(admin, base, policyOf(second, f.memberID(f.founder)), &second)
-	afterNewer := sign(admin, newer, newer.Policy, nil)
+	old := f.signOn(t, admin, base, base.Policy, nil)
+	longer := f.signOn(t, admin, old, base.Policy, nil)
+	takenOver := f.signOn(t, f.founder, longer, base.Policy, nil)
+	besideIt := f.signOn(t, admin, longer, base.Policy, nil)
+	between := f.signOn(t, admin, base, policyOf(replaced, f.memberID(f.founder)), &replaced)
+	newer := f.signOn(t, admin, base, policyOf(second, f.memberID(f.founder)), &second)
+	afterNewer := f.signOn(t, admin, newer, newer.Policy, nil)
 	if !coveredBy(sealed, replaced) || !coveredBy(sealed, first) || coveredBy(sealed, second) {
 		t.Fatal("fixture: the founder's checkpoint does not lie between its two policies")
 	}
@@ -1858,6 +1847,7 @@ func TestFoundersCheckpointOverrulesAnAdminsOldPolicy(t *testing.T) {
 		{"a longer branch with the old policy", []Checkpoint{old, longer}, sealed},
 		{"a sibling with a record the founder replaced before sealing", []Checkpoint{between}, sealed},
 		{"a branch the founder signed on top of", []Checkpoint{old, longer, takenOver}, takenOver},
+		{"an admin's later sibling of what the founder signed on top", []Checkpoint{old, longer, takenOver, besideIt}, besideIt},
 		{"a sibling with a newer record of the founder", []Checkpoint{newer}, newer},
 		{"a branch that goes on from a newer record", []Checkpoint{newer, afterNewer}, afterNewer},
 	} {
@@ -1880,6 +1870,81 @@ func TestFoundersCheckpointOverrulesAnAdminsOldPolicy(t *testing.T) {
 			})
 		}
 	}
+}
+
+// signOn signs a checkpoint after previous with a policy of the caller's
+// choice, whatever this node's own group holds.
+func (f *fixture) signOn(t *testing.T, by *keystore.Identity, previous Checkpoint, policy Policy, proof *Record) Checkpoint {
+	t.Helper()
+	f.tick(10)
+	state, _ := Project(previous, nil)
+	state.Policy = policy
+	body := state.Checkpoint(f.groupID, previous.Sequence+1, previous.ID, 0, f.clockMS)
+	body.FounderPolicy = proof
+	cp, err := SignCheckpoint(by, f.info(by), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cp
+}
+
+// A store of an earlier version can follow a branch that no longer counts. The
+// writer chooses again when it opens the store, as a new node would, and not
+// only when the next checkpoint arrives.
+func TestWriterLeavesAnOverruledBranchOfAnEarlierVersion(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin, other := mustIdentity(t), mustIdentity(t)
+	f.join(admin)
+	f.join(other)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+	f.tick(10)
+	f.grantAdmin(f.memberID(admin), f.memberID(other))
+	sealed := f.signCheckpoint(t)
+	old := f.signOn(t, admin, base, base.Policy, nil)
+	longer := f.signOn(t, admin, old, base.Policy, nil)
+
+	root := t.TempDir()
+	node, err := Adopt(root, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cp := range []Checkpoint{sealed, old, longer} {
+		if _, err := node.ApplyCheckpoint(cp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := node.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setCanonicalTx(context.Background(), tx, f.groupID, longer.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	reopen := func(want Checkpoint) {
+		t.Helper()
+		if err := node.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if node, err = Open(root, f.groupID); err != nil {
+			t.Fatal(err)
+		}
+		if got := node.Canonical(); got.ID != want.ID {
+			t.Fatalf("the store names checkpoint %d by the founder=%t, want %d", got.Sequence, founderSigned(got), want.Sequence)
+		}
+	}
+	reopen(longer)
+	if err := node.ClaimWriter(); err != nil {
+		t.Fatal(err)
+	}
+	if got := node.Canonical(); got.ID != sealed.ID {
+		t.Fatalf("the writer stays on checkpoint %d, want the founder's", got.Sequence)
+	}
+	reopen(sealed)
+	_ = node.Close()
 }
 
 // An admin whose own branch reaches further than the founder's checkpoint does
