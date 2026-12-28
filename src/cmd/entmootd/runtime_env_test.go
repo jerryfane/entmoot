@@ -534,7 +534,11 @@ func TestRedactDoctorReportOmitsRuntime(t *testing.T) {
 				ControlSocketViaPID: "/proc/12345/root/data/.entmoot/control.sock",
 			},
 		},
-		Entmoot: doctorEntmootReport{DataDir: "/data/.entmoot"},
+		Entmoot: doctorEntmootReport{
+			DataDir:         "/data/.entmoot",
+			Addresses:       []string{"/ip4/192.168.7.7/tcp/1004/p2p/12D3KooWExample"},
+			ListenAddresses: []string{"/ip4/192.168.7.7/tcp/1004"},
+		},
 	}
 	redactDoctorReport(report)
 	data, err := json.Marshal(report)
@@ -547,5 +551,8 @@ func TestRedactDoctorReportOmitsRuntime(t *testing.T) {
 	}
 	if strings.Contains(out, "/data/.entmoot") {
 		t.Fatalf("redacted doctor report leaked entmoot data dir: %s", out)
+	}
+	if strings.Contains(out, "192.168.7.7") {
+		t.Fatalf("redacted doctor report leaked a local address: %s", out)
 	}
 }

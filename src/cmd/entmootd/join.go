@@ -2096,14 +2096,15 @@ func (s *ipcServer) handleInfo(ctx context.Context, c net.Conn) {
 	}
 
 	resp := &ipc.InfoResp{
-		MemberID:      s.memberID,
-		PeerID:        s.peerID,
-		EntmootPubKey: pub,
-		ListenPort:    s.listenPort,
-		Addresses:     s.runtime.Addresses(),
-		DataDir:       s.dataDir,
-		Groups:        groups,
-		Running:       true,
+		MemberID:        s.memberID,
+		PeerID:          s.peerID,
+		EntmootPubKey:   pub,
+		ListenPort:      s.listenPort,
+		Addresses:       s.runtime.Addresses(),
+		ListenAddresses: s.runtime.ListenAddresses(),
+		DataDir:         s.dataDir,
+		Groups:          groups,
+		Running:         true,
 	}
 	_ = ipc.EncodeAndWrite(c, resp)
 }

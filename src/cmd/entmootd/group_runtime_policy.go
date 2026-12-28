@@ -66,9 +66,10 @@ func (s *policyMessageStore) Put(ctx context.Context, groupID entmoot.GroupID, m
 	if err != nil {
 		return false, err
 	}
-	// ApplyUpdate arbitrates concurrent writers by sequence. Stale history is
-	// still valid history, but never rolls back a newer policy (including clear).
-	if _, err := s.policies.ApplyUpdate(ctx, update); err != nil {
+	// ApplyUpdate arbitrates concurrent writers by sequence, then message id.
+	// Stale history is still valid history, but never rolls back a newer policy
+	// (including clear).
+	if _, err := s.policies.ApplyUpdate(ctx, update, message.ID); err != nil {
 		return inserted, fmt.Errorf("apply stored founder policy: %w", err)
 	}
 	return inserted, nil
@@ -114,10 +115,11 @@ func policyUndo(ctx context.Context, policies *entpolicy.FileStore, groupID entm
 
 // Replay before live traffic or pruning starts. This also upgrades nodes that
 // already stored policy messages while the runtime lacked a consumer. Select by
-// sequence, not message time or traversal order; only one store write is needed.
+// revision, not message time or traversal order; only one store write is needed.
 func (r *groupRuntime) reconcilePolicyFromHistory(ctx context.Context, groupID entmoot.GroupID, group *membership.Group) error {
 	var boundary *store.PageBoundary
 	var newest entpolicy.Update
+	var newestRevision entpolicy.Revision
 	for {
 		messages, err := r.store.LatestByTopicBefore(ctx, groupID, entpolicy.UpdateTopic, 128, boundary)
 		if err != nil {
@@ -128,8 +130,12 @@ func (r *groupRuntime) reconcilePolicyFromHistory(ctx context.Context, groupID e
 				continue
 			}
 			update, err := founderPolicyUpdate(group, groupID, message)
-			if err == nil && update.Sequence > newest.Sequence {
-				newest = update
+			if err != nil {
+				continue
+			}
+			revision := entpolicy.Revision{Sequence: update.Sequence, MessageID: message.ID}
+			if revision.After(newestRevision) {
+				newest, newestRevision = update, revision
 			}
 		}
 		if len(messages) < 128 {
@@ -140,6 +146,6 @@ func (r *groupRuntime) reconcilePolicyFromHistory(ctx context.Context, groupID e
 	if newest.Sequence == 0 {
 		return nil
 	}
-	_, err := r.policyStore.ApplyUpdate(ctx, newest)
+	_, err := r.policyStore.ApplyUpdate(ctx, newest, newestRevision.MessageID)
 	return err
 }

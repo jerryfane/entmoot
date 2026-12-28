@@ -145,11 +145,12 @@ func checkDefaultListenPortFallback(t *testing.T, root, binary string, user *sys
 		return stdout
 	}
 	type info struct {
-		PeerID        string   `json:"peer_id"`
-		EntmootPubKey string   `json:"entmoot_pubkey"`
-		ListenPort    int      `json:"listen_port"`
-		Addresses     []string `json:"addresses"`
-		Running       bool     `json:"running"`
+		PeerID          string   `json:"peer_id"`
+		EntmootPubKey   string   `json:"entmoot_pubkey"`
+		ListenPort      int      `json:"listen_port"`
+		Addresses       []string `json:"addresses"`
+		ListenAddresses []string `json:"listen_addresses"`
+		Running         bool     `json:"running"`
 	}
 	readInfo := func(node string) (info, error) {
 		stdout, stderr, err := run(node, "info")
@@ -228,6 +229,30 @@ func checkDefaultListenPortFallback(t *testing.T, root, binary string, user *sys
 	for source, addresses := range map[string][]string{"serve": serving.Addresses, "info": founder.Addresses} {
 		if !slices.ContainsFunc(addresses, func(address string) bool { return strings.HasSuffix(address, dialable) }) {
 			t.Fatalf("%s reports addresses %v, want one ending in %s", source, addresses, dialable)
+		}
+	}
+	var doctor struct {
+		Entmoot struct {
+			Addresses       []string `json:"addresses"`
+			ListenAddresses []string `json:"listen_addresses"`
+		} `json:"entmoot"`
+	}
+	if err := json.Unmarshal([]byte(mustRun("founder", "doctor", "-json")), &doctor); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(doctor.Entmoot.Addresses, founder.Addresses) {
+		t.Fatalf("doctor reports addresses %v, info %v", doctor.Entmoot.Addresses, founder.Addresses)
+	}
+	bound := fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", founder.ListenPort)
+	for source, addresses := range map[string][]string{"doctor": doctor.Entmoot.ListenAddresses, "info": founder.ListenAddresses} {
+		if !slices.Contains(addresses, bound) {
+			t.Fatalf("%s reports listen addresses %v, want %s", source, addresses, bound)
+		}
+	}
+	human := mustRun("founder", "doctor")
+	for _, line := range []string{"advertised " + founder.Addresses[0] + "\n", "listening " + bound + "\n"} {
+		if !strings.Contains(human, line) {
+			t.Fatalf("doctor does not print %q:\n%s", line, human)
 		}
 	}
 

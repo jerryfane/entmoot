@@ -73,7 +73,8 @@ entmootd group policy clear -group <GROUP_ID> --json
 possible. The daemon stores the message before applying its policy locally;
 connected peers apply it on receipt and offline peers through history catch-up.
 Startup replays stored updates, including messages saved by older daemons that
-did not apply them. Only a newer sequence replaces an accepted policy.
+did not apply them. Only a newer sequence replaces an accepted policy. If two
+updates carry the same sequence, the one with the higher message id wins.
 
 `runtime_applied: true` confirms the requested policy in the local durable
 store, not acceptance by every peer. A publication acknowledgement from an

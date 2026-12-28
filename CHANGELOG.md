@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `entmootd info` and `entmootd doctor` show the addresses the running node
+  listens on (`listen_addresses`), and `doctor` also the ones it advertises
+  (`addresses`). `doctor -redact` leaves both out (#250).
+
 ### Fixed
 
+- Two policy updates of the founder with the same sequence, for example from two
+  machines at once, no longer leave members on different policies. The update
+  with the higher message id wins everywhere. Nodes that already differ agree
+  after they are updated and restarted (#292).
 - A group keeps making checkpoints after its founder left, removed itself or
   moved to a new identity. Before, every later checkpoint was refused, so old
   records stayed and a revoked invite never became final. Nodes on an older
