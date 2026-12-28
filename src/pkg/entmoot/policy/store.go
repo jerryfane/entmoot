@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -156,6 +157,25 @@ type storeData struct {
 	Version   int               `json:"version"`
 	Policies  map[string]Policy `json:"policies"`
 	Sequences map[string]uint64 `json:"sequences,omitempty"`
+	// MessageIDs names the message each sequence came from. It is missing for
+	// local overrides and for sequences an older version wrote.
+	MessageIDs map[string]entmoot.MessageID `json:"message_ids,omitempty"`
+}
+
+// Revision orders the founder's policy updates. Two updates may carry the same
+// sequence; the higher message id then wins, so that every node that holds both
+// ends with the same policy.
+type Revision struct {
+	Sequence  uint64
+	MessageID entmoot.MessageID
+}
+
+// After reports whether r replaces other.
+func (r Revision) After(other Revision) bool {
+	if r.Sequence != other.Sequence {
+		return r.Sequence > other.Sequence
+	}
+	return bytes.Compare(r.MessageID[:], other.MessageID[:]) > 0
 }
 
 type UpdateSnapshot struct {
@@ -163,6 +183,8 @@ type UpdateSnapshot struct {
 	HasPolicy   bool
 	Sequence    uint64
 	HasSequence bool
+	// MessageID is zero when no message is known for Sequence.
+	MessageID entmoot.MessageID
 }
 
 type UpdateApplyResult struct {
@@ -188,6 +210,7 @@ func (s *FileStore) SnapshotUpdate(ctx context.Context, groupID entmoot.GroupID)
 		encoded := groupID.String()
 		snap.Policy, snap.HasPolicy = data.Policies[encoded]
 		snap.Sequence, snap.HasSequence = data.Sequences[encoded]
+		snap.MessageID = data.MessageIDs[encoded]
 		return nil
 	}); err != nil {
 		return UpdateSnapshot{}, err
@@ -230,6 +253,7 @@ func (s *FileStore) RestoreUpdateSnapshot(ctx context.Context, groupID entmoot.G
 		} else {
 			delete(data.Sequences, encoded)
 		}
+		data.setMessageID(encoded, snap.MessageID)
 		restored = true
 		return s.saveLocked(data)
 	}); err != nil {
@@ -265,8 +289,10 @@ func (s *FileStore) Sequence(ctx context.Context, groupID entmoot.GroupID) (uint
 
 // ApplyUpdate atomically accepts a newer founder policy update and returns the
 // exact prior state captured under the same file lock as the mutation. Accepted
-// is false with no mutation when update.Sequence is not newer than the stored one.
-func (s *FileStore) ApplyUpdate(ctx context.Context, update Update) (UpdateApplyResult, error) {
+// is false with no mutation when the update does not come after the stored one,
+// see Revision. messageID is the message that carried the update, zero for a
+// local override.
+func (s *FileStore) ApplyUpdate(ctx context.Context, update Update, messageID entmoot.MessageID) (UpdateApplyResult, error) {
 	if err := validateStoreCall(ctx, s, update.GroupID); err != nil {
 		return UpdateApplyResult{}, err
 	}
@@ -285,7 +311,9 @@ func (s *FileStore) ApplyUpdate(ctx context.Context, update Update) (UpdateApply
 		encoded := update.GroupID.String()
 		result.Snapshot.Policy, result.Snapshot.HasPolicy = data.Policies[encoded]
 		result.Snapshot.Sequence, result.Snapshot.HasSequence = data.Sequences[encoded]
-		if current := data.Sequences[encoded]; current >= update.Sequence {
+		result.Snapshot.MessageID = data.MessageIDs[encoded]
+		current := Revision{Sequence: result.Snapshot.Sequence, MessageID: result.Snapshot.MessageID}
+		if !(Revision{Sequence: update.Sequence, MessageID: messageID}).After(current) {
 			return nil
 		}
 		if update.Policy == nil {
@@ -294,12 +322,24 @@ func (s *FileStore) ApplyUpdate(ctx context.Context, update Update) (UpdateApply
 			data.Policies[encoded] = *update.Policy
 		}
 		data.Sequences[encoded] = update.Sequence
+		data.setMessageID(encoded, messageID)
 		result.Accepted = true
 		return s.saveLocked(data)
 	}); err != nil {
 		return UpdateApplyResult{}, err
 	}
 	return result, nil
+}
+
+func (d *storeData) setMessageID(encoded string, id entmoot.MessageID) {
+	if id == (entmoot.MessageID{}) {
+		delete(d.MessageIDs, encoded)
+		return
+	}
+	if d.MessageIDs == nil {
+		d.MessageIDs = make(map[string]entmoot.MessageID)
+	}
+	d.MessageIDs[encoded] = id
 }
 
 func (s *FileStore) loadLocked() (storeData, error) {

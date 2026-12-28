@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Two policy updates of the founder with the same sequence, for example from two
+  machines at once, no longer leave members on different policies. The update
+  with the higher message id wins everywhere. Nodes that already differ agree
+  after they are updated and restarted (#292).
+
 ## [1.5.130] - 2026-12-28
 
 ### Fixed
