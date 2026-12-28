@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -21,6 +22,7 @@ import (
 
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/keystore"
+	"entmoot/pkg/entmoot/membership"
 	"entmoot/pkg/entmoot/transport/libp2p"
 )
 
@@ -170,6 +172,39 @@ func TestGroupCreateWhileServingActivatesGroup(t *testing.T) {
 		"-target-pubkey", joiner.EntmootPubKey, "-bootstrap", bootstrap, "-no-fallback-peers")), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	secondID, err := decodeGroupID(second.GroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdID, err := decodeGroupID(third.GroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An older group that cannot be opened stops the command before it uses the
+	// invite, so the same invite works once that is repaired (#469).
+	setSchemaVersion := func(version int) (previous int) {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(groupDirPath(filepath.Join(dir, "joiner"), secondID), "membership.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.QueryRow(`SELECT schema_version FROM membership_meta`).Scan(&previous); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE membership_meta SET schema_version = ?`, version); err != nil {
+			t.Fatal(err)
+		}
+		return previous
+	}
+	readable := setSchemaVersion(1 << 20)
+	if stdout, stderr, err := run("joiner", "join", "--serve", invite); err == nil {
+		t.Fatalf("join --serve ran without a group it cannot open\n%s%s", stdout, stderr)
+	}
+	if membership.Exists(filepath.Join(dir, "joiner"), thirdID) {
+		t.Fatal("join --serve used the invite although it could not start")
+	}
+	setSchemaVersion(readable)
 	joinLogPath := filepath.Join(dir, "join-serve.log")
 	joinLog, err := os.Create(joinLogPath)
 	if err != nil {
@@ -208,10 +243,6 @@ func TestGroupCreateWhileServingActivatesGroup(t *testing.T) {
 		t.Fatal("join --serve reports no address")
 	}
 	address, err := peer.AddrInfoFromString(serving.Addresses[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	secondID, err := decodeGroupID(second.GroupID)
 	if err != nil {
 		t.Fatal(err)
 	}

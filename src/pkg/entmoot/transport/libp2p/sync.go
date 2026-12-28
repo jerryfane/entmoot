@@ -179,7 +179,20 @@ func (s *SyncServer) Install() error {
 // look up now.
 var errGroupsUnready = errors.New("libp2p: this node's groups are not available now")
 
-func (s *SyncServer) unready() bool { return s.Unready != nil && s.Unready() }
+// lookUpGroup finds the group a request names. unready, which may be nil, is
+// asked on both sides of the lookup: the node may finish starting, or begin to
+// stop, in between.
+func lookUpGroup[T any](groupID entmoot.GroupID, lookup func(entmoot.GroupID) (T, bool), unready func() bool) (T, error) {
+	before := unready != nil && unready()
+	group, ok := lookup(groupID)
+	if ok {
+		return group, nil
+	}
+	if before || unready != nil && unready() {
+		return group, errGroupsUnready
+	}
+	return group, errors.New("unknown group")
+}
 
 // refusalCode is what a caller is told that authorize refused. A browser that
 // reads SyncUnauthorized takes it that it was removed, and stops for good, so a
@@ -208,7 +221,8 @@ func (s *SyncServer) handlePeerRecords(stream network.Stream) {
 		return
 	}
 	if _, ok := s.Group(request.GroupID); !ok {
-		s.writePeerRecords(stream, PeerRecordResponse{Version: 1, Error: SyncUnauthorized})
+		// authorize found it: the node is stopping, or just left the group.
+		s.writePeerRecords(stream, PeerRecordResponse{Version: 1, Error: SyncInternal})
 		return
 	}
 	remote := stream.Conn().RemotePeer()
@@ -241,15 +255,9 @@ func (s *SyncServer) now() time.Time {
 }
 
 func (s *SyncServer) authorize(stream network.Stream, groupID entmoot.GroupID, capability *entmoot.BootstrapCapability, requested protocol.ID) error {
-	// Asked on both sides of the lookup: the node may finish starting, or begin
-	// to stop, in between.
-	unready := s.unready()
-	group, ok := s.Group(groupID)
-	if !ok {
-		if unready || s.unready() {
-			return errGroupsUnready
-		}
-		return errors.New("unknown group")
+	group, err := lookUpGroup(groupID, s.Group, s.Unready)
+	if err != nil {
+		return err
 	}
 	remote := stream.Conn().RemotePeer()
 	if peerIsMember(s.Host, group, remote) {

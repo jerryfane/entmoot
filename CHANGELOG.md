@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `entmootd join --serve` no longer uses up the invite when a group joined before
+  cannot be opened. It opens those groups first.
+- `entmootd join --serve` keeps the relays adopted with earlier invites, so
+  members of the older groups still reach the node through them.
+
 ## [1.5.129] - 2026-12-28
 
 ### Fixed

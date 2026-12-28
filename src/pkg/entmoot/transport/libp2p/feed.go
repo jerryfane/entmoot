@@ -196,10 +196,11 @@ func (g *LiveGroup) removeFeed(feed *liveFeed) {
 	}
 }
 
-func (r *LiveRouter) liveGroup(groupID entmoot.GroupID) *LiveGroup {
+func (r *LiveRouter) liveGroup(groupID entmoot.GroupID) (*LiveGroup, bool) {
 	r.groupsMu.RLock()
 	defer r.groupsMu.RUnlock()
-	return r.groups[groupID]
+	group, ok := r.groups[groupID]
+	return group, ok
 }
 
 // handleFeed serves one feed. Only a current member may open one, as only a
@@ -219,14 +220,12 @@ func (r *LiveRouter) handleFeed(stream network.Stream) {
 		refuse(SyncMalformed)
 		return
 	}
-	// Asked on both sides of the lookup, as in SyncServer.authorize.
-	unready := r.unready != nil && r.unready()
-	group := r.liveGroup(request.GroupID)
-	if group == nil && (unready || r.unready != nil && r.unready()) {
-		refuse(SyncInternal)
+	group, err := lookUpGroup(request.GroupID, r.liveGroup, r.unready)
+	if err != nil {
+		refuse(refusalCode(err))
 		return
 	}
-	if group == nil || !peerIsMember(r.host, group.cfg.Group, remote) {
+	if !peerIsMember(r.host, group.cfg.Group, remote) {
 		refuse(SyncUnauthorized)
 		return
 	}
