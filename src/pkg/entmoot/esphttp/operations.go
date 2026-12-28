@@ -8,7 +8,9 @@ import (
 )
 
 // OperationExecutor runs phone-approved ESP operations after the sign request
-// signature has been verified by the HTTP layer.
+// signature has been verified by the HTTP layer. ExecuteSignRequest must limit
+// its own time: its context does not end with the client, and the sign request
+// stays locked until it returns.
 type OperationExecutor interface {
 	ExecuteSignRequest(context.Context, SignRequest, []byte) (json.RawMessage, error)
 }

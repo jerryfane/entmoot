@@ -458,6 +458,8 @@ func cloneDevice(d Device) Device {
 }
 
 // Publisher submits already-signed messages to the running Entmoot daemon.
+// PublishSigned must limit its own time: when it completes a sign request, its
+// context does not end with the client and the request stays locked until then.
 type Publisher interface {
 	PublishSigned(context.Context, entmoot.Message) (PublishResult, error)
 }
@@ -1712,7 +1714,13 @@ func (h *Handler) handleCompleteSignRequest(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "bad_request", "signature is required")
 		return
 	}
-	defer h.signRequestLocks.Lock(id)()
+	answerLocked(w, &h.signRequestLocks, id, func(w *captureResponseWriter) {
+		h.completeSignRequest(w, r, id, signatureText, strings.TrimSpace(body.SigningPayloadSHA256))
+	})
+}
+
+// completeSignRequest runs with the sign request's lock held.
+func (h *Handler) completeSignRequest(w http.ResponseWriter, r *http.Request, id, signatureText, gotDigest string) {
 	req, ok, err := h.state.GetSignRequest(r.Context(), id)
 	if err != nil {
 		h.writeSignRequestMutation(w, r, SignRequest{}, err)
@@ -1728,7 +1736,6 @@ func (h *Handler) handleCompleteSignRequest(w http.ResponseWriter, r *http.Reque
 	if !h.checkSignRequestPending(w, req) {
 		return
 	}
-	gotDigest := strings.TrimSpace(body.SigningPayloadSHA256)
 	executeOperation := executableOperationKind(req.Kind)
 	if signRequestRequiresPayloadDigest(req.Kind) && gotDigest == "" {
 		writeError(w, http.StatusBadRequest, "bad_request", "signing_payload_sha256 is required")
@@ -1775,7 +1782,13 @@ func signRequestRequiresPayloadDigest(kind string) bool {
 }
 
 func (h *Handler) handleRejectSignRequest(w http.ResponseWriter, r *http.Request, id string) {
-	defer h.signRequestLocks.Lock(id)()
+	answerLocked(w, &h.signRequestLocks, id, func(w *captureResponseWriter) {
+		h.rejectSignRequest(w, r, id)
+	})
+}
+
+// rejectSignRequest runs with the sign request's lock held.
+func (h *Handler) rejectSignRequest(w http.ResponseWriter, r *http.Request, id string) {
 	req, ok, err := h.state.GetSignRequest(r.Context(), id)
 	if err != nil {
 		h.writeSignRequestMutation(w, r, SignRequest{}, err)
@@ -2904,7 +2917,14 @@ func (h *Handler) withIdempotency(w http.ResponseWriter, r *http.Request, routeS
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	requestHash := idempotencyRequestHash(r, body)
 	// A retry that overtakes the first attempt waits for its answer.
-	defer h.idempotencyLocks.Lock(scope + "\x00" + key)()
+	answerLocked(w, &h.idempotencyLocks, scope+"\x00"+key, func(w *captureResponseWriter) {
+		h.answerOnce(w, r, scope, key, requestHash, next)
+	})
+}
+
+// answerOnce replays the answer stored for key, or runs next and stores its
+// answer. It runs with the key's lock held.
+func (h *Handler) answerOnce(w *captureResponseWriter, r *http.Request, scope, key, requestHash string, next func(http.ResponseWriter, *http.Request)) {
 	rec, found, err := h.state.GetIdempotencyRecord(r.Context(), scope, key)
 	if err != nil {
 		h.logger.Error("esphttp: idempotency lookup", slog.String("err", err.Error()))
@@ -2919,10 +2939,9 @@ func (h *Handler) withIdempotency(w http.ResponseWriter, r *http.Request, routeS
 		writeStoredJSON(w, rec.StatusCode, rec.Response)
 		return
 	}
-	recorder := newCaptureResponseWriter()
-	next(recorder, r)
-	status := recorder.statusCode()
-	response := recorder.body.Bytes()
+	next(w, r)
+	status := w.statusCode()
+	response := w.body.Bytes()
 	if len(response) == 0 {
 		response = []byte("{}")
 	}
@@ -2938,7 +2957,6 @@ func (h *Handler) withIdempotency(w http.ResponseWriter, r *http.Request, routeS
 			h.logger.Warn("esphttp: idempotency save failed", slog.String("err", err.Error()))
 		}
 	}
-	copyCapturedResponse(w, recorder)
 }
 
 func (h *Handler) principalIdempotencyScope(r *http.Request, routeScope string) (string, bool) {
@@ -3094,6 +3112,17 @@ func (w *captureResponseWriter) statusCode() int {
 		return http.StatusOK
 	}
 	return w.status
+}
+
+// answerLocked builds an answer while it holds key, and sends it after: a
+// client that stops reading must not keep the next caller waiting.
+func answerLocked(w http.ResponseWriter, locks *keylock.Map, key string, answer func(*captureResponseWriter)) {
+	recorder := newCaptureResponseWriter()
+	func() {
+		defer locks.Lock(key)()
+		answer(recorder)
+	}()
+	copyCapturedResponse(w, recorder)
 }
 
 func copyCapturedResponse(dst http.ResponseWriter, src *captureResponseWriter) {

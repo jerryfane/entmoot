@@ -188,6 +188,54 @@ func TestConcurrentRetryWithTheSameIdempotencyKeyIsReplayed(t *testing.T) {
 	}
 }
 
+// stalledWriter is a client that does not read its answer until resume closes.
+type stalledWriter struct {
+	*httptest.ResponseRecorder
+	writing, resume chan struct{}
+}
+
+func (w stalledWriter) Write(data []byte) (int, error) {
+	close(w.writing)
+	<-w.resume
+	return w.ResponseRecorder.Write(data)
+}
+
+// A client that stops reading its answer must not keep the next caller waiting.
+func TestClientThatStopsReadingDoesNotBlockTheNextCall(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, key string
+		status            int
+	}{
+		{"complete", "complete", "", http.StatusConflict},
+		{"complete with a key", "complete", "key", http.StatusOK},
+		{"reject", "reject", "", http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSignRequestRace(t)
+			f.op.during = func(context.Context, int32) error { return nil }
+			first, second := f.call(tc.action, tc.key), f.call(tc.action, tc.key)
+			stalled := stalledWriter{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				f.handler.ServeHTTP(stalled, first)
+			}()
+			<-stalled.writing
+			answer := make(chan *httptest.ResponseRecorder, 1)
+			go func() { answer <- f.serve(second) }()
+			select {
+			case resp := <-answer:
+				wantAnswer(t, "the second call", resp, tc.status, "")
+			case <-time.After(5 * time.Second):
+				t.Error("the second call waits for the client of the first")
+			}
+			close(stalled.resume)
+			<-finished
+			wantAnswer(t, "the first call", stalled.ResponseRecorder, http.StatusOK, f.req.ID)
+		})
+	}
+}
+
 // A phone that loses its connection while the operation runs sends the request
 // again. The operation must finish, be recorded, and not run a second time.
 func TestSignRequestIsRecordedWhenTheClientHangsUp(t *testing.T) {
