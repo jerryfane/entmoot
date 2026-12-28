@@ -343,6 +343,8 @@ Only the founder signs a `policy` record.
 
 Removal is an authority record. A delegated admin may remove an ordinary
 member; only the founder may remove an admin; any authority may remove itself.
+A founder that left or removed itself is no longer a member but keeps its
+authority, and the group's checkpoints go on.
 A `remove` that bans additionally bars the subject from rejoining, and only the
 founder may `unban`.
 

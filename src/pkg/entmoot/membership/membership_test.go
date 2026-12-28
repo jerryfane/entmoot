@@ -1957,6 +1957,88 @@ func TestFounderIssuesAfterLeavingWhileADemotedAdminCannot(t *testing.T) {
 	}
 }
 
+// A founder that is no longer a member must not stop the group's checkpoints:
+// without them history is never retired and a revoked invite is never final.
+func TestCheckpointsContinueAfterTheFounderDeparts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		depart func(f *fixture) Record
+	}{
+		{"leave", func(*fixture) Record { return Record{Kind: KindLeave} }},
+		{"rekey", func(f *fixture) Record { return Record{Kind: KindRekey, Subject: f.info(mustIdentity(f.t))} }},
+		{"remove", func(f *fixture) Record { return Record{Kind: KindRemove, Subject: f.info(f.founder)} }},
+		{"ban", func(f *fixture) Record { return Record{Kind: KindRemove, Subject: f.info(f.founder), Banned: true} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, DefaultPolicy())
+			admin := mustIdentity(t)
+			f.join(admin)
+			policy := f.group.Policy()
+			policy.Admins = []entmoot.MemberID{f.memberID(admin)}
+			f.apply(f.sign(f.founder, Record{Kind: KindPolicy, Policy: &policy}))
+			if _, signed, err := f.group.SignCheckpoint(f.founder, true); err != nil || !signed {
+				t.Fatalf("checkpoint before the founder departs: signed=%t err=%v", signed, err)
+			}
+			peer := mustAdoptedCopy(t, f.group.Canonical(), nil)
+
+			f.apply(f.sign(f.founder, tc.depart(f)))
+			if f.group.IsMemberID(f.memberID(f.founder)) {
+				t.Fatal("the founder is still a member, so this does not test the case")
+			}
+			follow := func(what string, cp Checkpoint, signed bool, err error) {
+				t.Helper()
+				if err != nil || !signed {
+					t.Fatalf("%s: signed=%t err=%v", what, signed, err)
+				}
+				if _, err := peer.ApplyCheckpoint(cp); err != nil {
+					t.Fatalf("%s: another node refuses it: %v", what, err)
+				}
+				if peer.Canonical().ID != cp.ID || peer.IsMemberID(f.memberID(f.founder)) {
+					t.Fatalf("%s: another node did not follow it", what)
+				}
+			}
+			cp, signed, err := f.group.SignCheckpoint(admin, true)
+			follow("the admin's checkpoint", cp, signed, err)
+
+			invite := f.invite(f.founder, nil, 1)
+			revoke := f.sign(f.founder, Record{Kind: KindRevokeInvite, InviteNonce: invite.Nonce})
+			f.apply(revoke)
+			cp, signed, err = f.group.SealThrough(f.founder, revoke.Timestamp)
+			follow("the founder's seal", cp, signed, err)
+
+			// A newcomer starts from the founder's checkpoint, and a restart
+			// reads it from the store.
+			if newcomer := mustAdoptedCopy(t, cp, nil); !newcomer.IsMemberID(f.memberID(admin)) {
+				t.Fatal("a newcomer lost the admin")
+			}
+			if err := f.group.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(f.root, f.groupID)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer reopened.Close()
+			if reopened.Canonical().ID != cp.ID {
+				t.Fatal("the reopened group is not at the founder's seal")
+			}
+		})
+	}
+}
+
+func TestFirstCheckpointMustListTheFounder(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	first := f.group.Canonical()
+	first.Members = []entmoot.NodeInfo{f.info(mustIdentity(t))}
+	signed, err := SignCheckpoint(f.founder, f.info(f.founder), first)
+	if err == nil {
+		err = VerifyCheckpoint(signed)
+	}
+	if !errors.Is(err, entmoot.ErrRosterReject) {
+		t.Fatalf("a first checkpoint without the founder: %v", err)
+	}
+}
+
 // Retirement is irreversible, so the coverage bound may not move backwards AT
 // ONE SEQUENCE. A second chain dated behind one whose records were already
 // deleted used to win the sequence - the sibling rule preferred the earlier
