@@ -45,6 +45,10 @@ const (
 	// durable in the sense that every applied record is, so the next round
 	// resumes from what landed.
 	maxMembershipRounds = 32
+	// maxBranchStep bounds how far followBranch steps back at once. It is less
+	// than one pull reads of a branch, or the next pull could step over all of
+	// that and read the same part again.
+	maxBranchStep = maxMembershipRounds * maxMembershipCheckpoints / 2
 	// maxJoinRounds bounds a join's pages. A join cannot stop halfway and resume
 	// later, so this only has to stop a peer that never finishes.
 	maxJoinRounds = 4096
@@ -398,19 +402,23 @@ func (u *unplacedCheckpoints) failure(group *membership.Group) error {
 }
 
 // followBranch reads in the branch a peer is on when it left this node's chain
-// at an earlier checkpoint, and returns how many checkpoints it adopted. A peer
-// serves only sequences above the caller's, so a node that is on a sibling is
-// never offered the checkpoint the others chose. This asks from older and older
-// checkpoints of this node's own chain until the peer's first answer fits, then
-// follows it upwards. The group decides between the branches as always.
+// at an earlier checkpoint. It returns how many checkpoints it adopted, and
+// whether it read all of the branch it can use. If not, and without an error,
+// it stopped at maxMembershipRounds, and the next pull goes on from there.
+//
+// A peer serves only sequences above the caller's, so a node that is on a
+// sibling is never offered the checkpoint the others chose. This asks from
+// older and older checkpoints of this node's own chain until the peer's first
+// answer fits, then follows it upwards. The group decides between the branches
+// as always.
 //
 // What the group refuses here is no fault of the pull: the peer is then on a
 // branch this node must not follow. The next pull asks again.
-func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, capability *entmoot.BootstrapCapability, peerSequence uint64) (adopted int) {
+func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group *membership.Group, capability *entmoot.BootstrapCapability, peerSequence uint64) (adopted int, finished bool, err error) {
 	chain := group.CanonicalChain()
 	at := slices.IndexFunc(chain, func(ref membership.CheckpointRef) bool { return ref.Sequence < peerSequence })
 	if at < 0 {
-		return 0
+		return 0, true, nil
 	}
 	have, step, following := chain[at], 1, false
 	for round := range maxMembershipRounds {
@@ -425,11 +433,11 @@ func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 			Deltas:         true,
 		})
 		if err != nil {
-			return adopted
+			return adopted, false, err
 		}
 		// The first checkpoint of an answer is on the peer's chain.
 		first, placed, next := true, false, have
-		took := func(cp membership.Checkpoint, applied bool, err error) {
+		if err := applyCheckpoints(ctx, group, response, func(cp membership.Checkpoint, applied bool, err error) {
 			if applied {
 				adopted++
 			}
@@ -439,29 +447,43 @@ func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 			if err == nil && cp.Sequence > next.Sequence {
 				next = membership.CheckpointRef{ID: cp.ID, Sequence: cp.Sequence}
 			}
-		}
-		for _, checkpoint := range response.Checkpoints {
-			applied, err := group.ApplyCheckpoint(checkpoint)
-			took(checkpoint, applied, err)
-		}
-		for _, delta := range response.Deltas {
-			applied, err := group.ApplyCheckpointDelta(delta)
-			took(delta.Checkpoint, applied, err)
+		}); err != nil {
+			return adopted, false, err
 		}
 		switch {
 		case first || group.HasCheckpoint(response.Canonical):
-			return adopted
+			return adopted, true, nil
 		case placed && next != have:
 			have, following = next, true
 		case !placed && !following && at < len(chain)-1:
 			at = min(at+step, len(chain)-1)
-			step *= 2
+			step = min(2*step, maxBranchStep)
 			have = chain[at]
 		default:
-			return adopted
+			return adopted, true, nil
 		}
 	}
-	return adopted
+	return adopted, false, nil
+}
+
+// applyCheckpoints offers the group every checkpoint of an answer and tells
+// took what became of each. Its own error is only that of an ended context.
+func applyCheckpoints(ctx context.Context, group *membership.Group, response MembershipSyncResponse, took func(cp membership.Checkpoint, applied bool, err error)) error {
+	for _, checkpoint := range response.Checkpoints {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		applied, err := group.ApplyCheckpoint(checkpoint)
+		took(checkpoint, applied, err)
+	}
+	for _, delta := range response.Deltas {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		applied, err := group.ApplyCheckpointDelta(delta)
+		took(delta.Checkpoint, applied, err)
+	}
+	return nil
 }
 
 // fetchMembership is FetchMembership with the invite a caller that is not a
@@ -474,24 +496,35 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 	var firstErr error
 	var cursorTimestamp int64
 	var cursorID entmoot.RosterEntryID
-	followed := false
-	// switched reports whether this node moved to the branch the peer is on. It
-	// then needs the records that count there.
-	switched := func(response MembershipSyncResponse) bool {
+	followed, branchRead := false, true
+	var branchErr error
+	// follow reads in the branch the peer is on, once per pull, and reports
+	// whether this node moved to it. It then needs the records that count there.
+	follow := func(response MembershipSyncResponse) (moved bool) {
 		if followed || group.HasCheckpoint(response.Canonical) {
 			return false
 		}
 		followed = true
 		before := group.Canonical().ID
-		checkpoints += followBranch(ctx, h, remote, group, capability, response.CanonicalSequence)
+		var adopted int
+		adopted, branchRead, branchErr = followBranch(ctx, h, remote, group, capability, response.CanonicalSequence)
+		checkpoints += adopted
 		cursorTimestamp, cursorID = 0, entmoot.RosterEntryID{}
 		return group.Canonical().ID != before
 	}
-	finishErr := func() error {
-		if firstErr != nil {
-			return firstErr
+	// finish ends the pull. While this node does not know the peer's branch, the
+	// pull is not complete: the caller must not sign on its own branch then.
+	finish := func(complete bool) (int, int, bool, error) {
+		if !branchRead && !group.HasCheckpoint(unplaced.canonical) {
+			// This also explains what was left unplaced.
+			complete = false
+			if firstErr == nil {
+				firstErr = branchErr
+			}
+		} else if firstErr == nil {
+			firstErr = unplaced.failure(group)
 		}
-		return unplaced.failure(group)
+		return checkpoints, records, complete, firstErr
 	}
 	for round := 0; round < rounds; round++ {
 		canonical := group.Canonical()
@@ -532,7 +565,7 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		}
 		unplaced.canonical = response.Canonical
 		progressed := false
-		took := func(applied bool, applyErr error) {
+		if err := applyCheckpoints(ctx, group, response, func(_ membership.Checkpoint, applied bool, applyErr error) {
 			if applied {
 				checkpoints++
 				progressed = true
@@ -540,18 +573,8 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			if applyErr != nil && !unplaced.skip(applyErr) && firstErr == nil {
 				firstErr = applyErr
 			}
-		}
-		for _, checkpoint := range response.Checkpoints {
-			if ctx.Err() != nil {
-				return checkpoints, records, false, ctx.Err()
-			}
-			took(group.ApplyCheckpoint(checkpoint))
-		}
-		for _, delta := range response.Deltas {
-			if ctx.Err() != nil {
-				return checkpoints, records, false, ctx.Err()
-			}
-			took(group.ApplyCheckpointDelta(delta))
+		}); err != nil {
+			return checkpoints, records, false, err
 		}
 		for _, record := range response.Records {
 			applied, applyErr := group.Apply(record)
@@ -570,11 +593,11 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 				progressed = true
 			}
 		}
-		if (response.Complete || !progressed) && switched(response) {
+		if (response.Complete || !progressed) && follow(response) {
 			continue
 		}
 		if response.Complete {
-			return checkpoints, records, true, finishErr()
+			return finish(true)
 		}
 		// The page was cut short, so continue from where it stopped. A page
 		// that neither advanced the cursor nor applied anything would repeat
@@ -582,14 +605,14 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		advanced := (response.NextTimestamp != 0 || response.NextID != (entmoot.RosterEntryID{})) &&
 			(response.NextTimestamp != cursorTimestamp || response.NextID != cursorID)
 		if !advanced && !progressed {
-			return checkpoints, records, false, finishErr()
+			return finish(false)
 		}
 		if advanced {
 			cursorTimestamp = response.NextTimestamp
 			cursorID = response.NextID
 		}
 	}
-	return checkpoints, records, false, finishErr()
+	return finish(false)
 }
 
 // FetchWindow asks a peer for the signed window that closing ends and
