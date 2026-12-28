@@ -1614,9 +1614,8 @@ func openSQLiteDB(dbPath string) (*sql.DB, error) {
 	q.Set("mode", "rw")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	dsn := "file:" + dbPath + "?" + q.Encode()
 
-	db, err := sqlitewal.Open(dsn)
+	db, err := sqlitewal.Open(dbPath, q)
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite %q: %w", dbPath, err)
 	}
