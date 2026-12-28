@@ -2,7 +2,6 @@ package membership
 
 import (
 	"bytes"
-	"cmp"
 	"fmt"
 	"slices"
 
@@ -73,41 +72,38 @@ func verifyPolicyFromFounder(cp, previous Checkpoint) error {
 	return nil
 }
 
-// retiredRecord places one record of Group.history in time.
-type retiredRecord struct {
-	timestamp int64
-	id        entmoot.RosterEntryID
+// policyOverruledLocked reports whether cp, which follows previous and which
+// the founder did not sign, seals another policy than the founder's newest
+// checkpoint dated between the two. That checkpoint is the founder's word on
+// the policy for a node that never held the record behind it. Only a founder
+// record that is newer still outweighs it.
+//
+// It is asked when a branch is chosen, not when a checkpoint arrives, so that
+// the order of arrival cannot matter.
+func (g *Group) policyOverruledLocked(cp, previous Checkpoint) bool {
+	if founderSigned(cp) {
+		return false
+	}
+	var newest Checkpoint
+	found := false
+	for _, held := range g.checkpoints {
+		if held.Timestamp > previous.Timestamp && held.Timestamp <= cp.Timestamp && founderSigned(held) &&
+			(!found || checkpointBeats(held, newest)) {
+			newest, found = held, true
+		}
+	}
+	return found && !samePolicy(newest.Policy, cp.Policy) &&
+		(cp.FounderPolicy == nil || coveredBy(newest, *cp.FounderPolicy))
 }
 
-// retireLocked moves records into history. retired stays sorted by time, so a
-// window is found without walking everything the group ever retired; a
-// checkpoint retires what is newer than the last one did, so sorting again is
-// the exception.
-func (g *Group) retireLocked(records []Record) {
-	for _, rec := range records {
-		if _, held := g.history[rec.ID]; !held {
-			g.retired = append(g.retired, retiredRecord{rec.Timestamp, rec.ID})
+// founderBuiltOnLocked reports whether the founder signed a checkpoint on the
+// chain from cp up to head, and so took cp over.
+func (g *Group) founderBuiltOnLocked(cp, head Checkpoint) bool {
+	for head.ID != cp.ID {
+		if founderSigned(head) {
+			return true
 		}
-		g.history[rec.ID] = rec
+		head = g.checkpoints[head.Previous]
 	}
-	byTime := func(left, right retiredRecord) int { return cmp.Compare(left.timestamp, right.timestamp) }
-	if !slices.IsSortedFunc(g.retired[max(0, len(g.retired)-len(records)-1):], byTime) {
-		slices.SortFunc(g.retired, byTime)
-	}
-}
-
-// retiredBetweenLocked returns the retired records dated from first to last,
-// both included.
-func (g *Group) retiredBetweenLocked(first, last int64) []Record {
-	from, _ := slices.BinarySearchFunc(g.retired, first, func(entry retiredRecord, at int64) int {
-		return cmp.Compare(entry.timestamp, at)
-	})
-	var out []Record
-	for _, entry := range g.retired[from:] {
-		if entry.timestamp > last {
-			break
-		}
-		out = append(out, g.history[entry.id])
-	}
-	return out
+	return false
 }

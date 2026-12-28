@@ -1807,12 +1807,129 @@ func TestAdminCheckpointNeedsTheFoundersOwnPolicy(t *testing.T) {
 	}
 }
 
+// A node that knows the founder's policy only from the founder's checkpoint
+// must not go back to an admin's later sibling with the old one, whatever
+// arrives first and however far the admin's branch reaches.
+func TestFoundersCheckpointOverrulesAnAdminsOldPolicy(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin, other := mustIdentity(t), mustIdentity(t)
+	f.join(admin)
+	f.join(other)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+	f.tick(10)
+	replaced := f.grantAdmin(f.memberID(admin), f.memberID(other))
+	f.tick(10)
+	first := f.grantAdmin(f.memberID(other))
+	sealed := f.signCheckpoint(t)
+	f.tick(10)
+	second := f.grantAdmin(f.memberID(admin), f.memberID(other))
+
+	sign := func(by *keystore.Identity, previous Checkpoint, policy Policy, proof *Record) Checkpoint {
+		t.Helper()
+		f.tick(10)
+		state, _ := Project(previous, nil)
+		state.Policy = policy
+		body := state.Checkpoint(f.groupID, previous.Sequence+1, previous.ID, 0, f.clockMS)
+		body.FounderPolicy = proof
+		cp, err := SignCheckpoint(by, f.info(by), body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+	old := sign(admin, base, base.Policy, nil)
+	longer := sign(admin, old, base.Policy, nil)
+	takenOver := sign(f.founder, longer, base.Policy, nil)
+	between := sign(admin, base, policyOf(replaced, f.memberID(f.founder)), &replaced)
+	newer := sign(admin, base, policyOf(second, f.memberID(f.founder)), &second)
+	afterNewer := sign(admin, newer, newer.Policy, nil)
+	if !coveredBy(sealed, replaced) || !coveredBy(sealed, first) || coveredBy(sealed, second) {
+		t.Fatal("fixture: the founder's checkpoint does not lie between its two policies")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		branch []Checkpoint
+		want   Checkpoint
+	}{
+		{"a later sibling with the old policy", []Checkpoint{old}, sealed},
+		{"a longer branch with the old policy", []Checkpoint{old, longer}, sealed},
+		{"a sibling with a record the founder replaced before sealing", []Checkpoint{between}, sealed},
+		{"a branch the founder signed on top of", []Checkpoint{old, longer, takenOver}, takenOver},
+		{"a sibling with a newer record of the founder", []Checkpoint{newer}, newer},
+		{"a branch that goes on from a newer record", []Checkpoint{newer, afterNewer}, afterNewer},
+	} {
+		for order, checkpoints := range map[string][]Checkpoint{
+			"founder first": append([]Checkpoint{sealed}, tc.branch...),
+			"founder last":  append(slices.Clone(tc.branch), sealed),
+		} {
+			t.Run(tc.name+", "+order, func(t *testing.T) {
+				peer := mustAdoptedCopy(t, base, nil)
+				defer peer.Close()
+				for _, cp := range checkpoints {
+					if _, err := peer.ApplyCheckpoint(cp); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got := peer.Canonical(); got.ID != tc.want.ID {
+					t.Fatalf("canonical is checkpoint %d by the founder=%t, want %d by the founder=%t",
+						got.Sequence, founderSigned(got), tc.want.Sequence, founderSigned(tc.want))
+				}
+			})
+		}
+	}
+}
+
+// An admin whose own branch reaches further than the founder's checkpoint does
+// not go on signing a policy the founder has replaced: no node would follow.
+func TestAdminDoesNotSignAPolicyTheFounderReplaced(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin, other := mustIdentity(t), mustIdentity(t)
+	f.join(admin)
+	f.join(other)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+	node := mustAdoptedCopy(t, base, nil)
+	t.Cleanup(func() { _ = node.Close() })
+	for range 2 {
+		if _, signed, err := node.SignCheckpoint(admin, true); err != nil || !signed {
+			t.Fatalf("admin checkpoint: signed=%t err=%v", signed, err)
+		}
+	}
+	ahead := node.Canonical()
+
+	f.tick(10)
+	f.grantAdmin(f.memberID(admin), f.memberID(other))
+	sealed := f.signCheckpoint(t)
+	if _, err := node.ApplyCheckpoint(sealed); err != nil {
+		t.Fatal(err)
+	}
+	if sealed.Timestamp <= ahead.Timestamp || node.Canonical().ID != ahead.ID {
+		t.Fatal("fixture: the admin's branch is not ahead of an otherwise newer founder checkpoint")
+	}
+	f.tick(10)
+	join := f.sign(mustIdentity(t), Record{Kind: KindJoin, Invite: new(f.invite(f.founder, nil, 1))})
+	if _, err := node.Apply(join); err != nil {
+		t.Fatal(err)
+	}
+	if _, signed, err := node.SignCheckpoint(admin, true); signed || !errors.Is(err, ErrNotAuthorised) {
+		t.Fatalf("admin checkpoint: signed=%t err=%v, want a refusal", signed, err)
+	}
+	if node.Canonical().ID != ahead.ID {
+		t.Fatal("the refused checkpoint changed the canonical one")
+	}
+}
+
 // Records retired by earlier checkpoints are found by time, also when a late
 // record or a restart brings them in out of order.
 func TestRetiredRecordsAreFoundByTime(t *testing.T) {
 	g := &Group{history: map[entmoot.RosterEntryID]Record{}}
 	at := func(ms int64, id byte) Record { return Record{ID: entmoot.RosterEntryID{id}, Timestamp: ms} }
 	g.retireLocked([]Record{at(30, 3), at(10, 1), at(20, 2)})
+	if got := g.retiredBetweenLocked(10, 20); len(got) != 2 || got[0].ID[0] != 1 || got[1].ID[0] != 2 {
+		t.Fatalf("records from 10 to 20: %v, want 1 and 2", got)
+	}
 	g.retireLocked([]Record{at(40, 4), at(50, 5)})
 	g.retireLocked([]Record{at(20, 6), at(40, 4)})
 	var got []byte

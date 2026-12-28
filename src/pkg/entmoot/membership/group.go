@@ -2,7 +2,6 @@ package membership
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -1978,7 +1977,6 @@ func (g *Group) settleCanonicalLocked() error {
 				delete(g.records, id)
 			}
 		}
-		slices.SortFunc(retired, func(left, right Record) int { return cmp.Compare(left.Timestamp, right.Timestamp) })
 		g.retireLocked(retired)
 	}
 	g.reproject()
@@ -1996,6 +1994,9 @@ func (g *Group) settleCanonicalLocked() error {
 // and the walk then stopped there because nothing chained onto it. The
 // canonical checkpoint moved BACKWARDS, and membership the later checkpoints
 // carried was retired and gone.
+//
+// A branch that seals another policy than the founder has sealed since does not
+// count, however far it reaches (see policyOverruledLocked).
 func (g *Group) furthestFromLocked(root Checkpoint) Checkpoint {
 	best := root
 	for id, cp := range g.checkpoints {
@@ -2003,6 +2004,9 @@ func (g *Group) furthestFromLocked(root Checkpoint) Checkpoint {
 			continue
 		}
 		reach := g.furthestFromLocked(cp)
+		if g.policyOverruledLocked(cp, root) && !g.founderBuiltOnLocked(cp, reach) {
+			continue
+		}
 		if best.ID == root.ID && root.Sequence < reach.Sequence {
 			best = reach
 			continue
@@ -2277,6 +2281,12 @@ func (g *Group) signCheckpoint(identity *keystore.Identity, through int64, due f
 	signed, err := SignCheckpoint(identity, signer, body)
 	if err != nil {
 		return Checkpoint{}, false, err
+	}
+	g.mu.RLock()
+	overruled := g.policyOverruledLocked(signed, base)
+	g.mu.RUnlock()
+	if overruled {
+		return Checkpoint{}, false, fmt.Errorf("%w: the founder has sealed another policy, and this node lacks the founder's record of it", ErrNotAuthorised)
 	}
 	if _, err := g.ApplyCheckpoint(signed); err != nil {
 		return Checkpoint{}, false, err
