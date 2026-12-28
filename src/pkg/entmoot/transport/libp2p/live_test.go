@@ -104,6 +104,60 @@ func TestThreePeerGossipSubPersistsAndEmitsOnce(t *testing.T) {
 	}
 }
 
+// Browsers connect to a node and not to each other, so those outside its mesh
+// get a message only if the node announces it to them.
+func TestEveryPeerOutsideTheMeshGetsTheMessage(t *testing.T) {
+	setLateSubscriptionGrace(t, time.Hour) // the test waits for the subscriptions itself
+	// GossipSub neither sends nor announces a message to a peer that enters the
+	// mesh between its publication and the next heartbeat. So the browsers never
+	// ask to enter, and the node publishes once it needs no more peers.
+	params := pubsub.DefaultGossipSubParams()
+	params.HeartbeatInitialDelay = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	nodeID := mustIdentity(t)
+	browsers := make([]*keystore.Identity, 24)
+	for i := range browsers {
+		browsers[i] = mustIdentity(t)
+	}
+	groupID, group := mustOpenGroup(t, nodeID, browsers...)
+	node := mustHost(t, ctx, nodeID)
+	live, err := NewLiveGroup(ctx, LiveConfig{Host: node, GroupID: groupID, Group: group, Store: storetest.New(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	var got atomic.Int32
+	for _, identity := range browsers {
+		browser := mustHost(t, ctx, identity)
+		gossip, err := pubsub.NewGossipSub(ctx, browser, pubsub.WithMessageSignaturePolicy(pubsub.StrictSign), pubsub.WithMessageIdFn(envelopeMessageID), pubsub.WithGossipSubParams(params))
+		if err != nil {
+			t.Fatal(err)
+		}
+		topic, err := gossip.Join(GroupTopic(groupID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscription, err := topic.Subscribe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			if _, err := subscription.Next(ctx); err == nil {
+				got.Add(1)
+			}
+		}()
+		connect(t, ctx, browser, node)
+	}
+	waitUntil(t, "the node knows every subscription", func() bool { return len(live.topic.ListPeers()) == len(browsers) })
+	stats := live.router.stats
+	waitUntil(t, "the node's mesh is full", func() bool { return stats.grafts.Load() >= stats.prunes.Load()+2 })
+	if _, err := live.Publish(ctx, signedLiveMessage(t, nodeID, group, groupID, time.Now().UnixMilli(), "for everyone")); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "every browser has the message", func() bool { return int(got.Load()) == len(browsers) })
+}
+
 func TestUnauthorizedPeerCannotJoinAuthorizedTopic(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
