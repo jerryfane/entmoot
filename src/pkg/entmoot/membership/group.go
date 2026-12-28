@@ -114,8 +114,8 @@ type Group struct {
 	noticed   map[entmoot.MemberID]struct{}
 	noticeAll bool
 	logger    *slog.Logger
-	// onChanged, if set, is called after Apply or ApplyCheckpoint stores
-	// something (see SetChangeHook).
+	// onChanged, if set, is called after the group stored a change (see
+	// SetChangeHook).
 	onChanged func()
 	closeOnce sync.Once
 }
@@ -372,9 +372,9 @@ func (g *Group) SetLogger(logger *slog.Logger) {
 	}
 }
 
-// SetChangeHook sets a function called whenever Apply (so also SignRecord) or
-// ApplyCheckpoint stores something, once the group's lock is released and
-// before they return. It says only that the group may have changed - not
+// SetChangeHook sets a function called whenever a method of the group stored a
+// record, a checkpoint or a move to one, once the group's lock is released and
+// before that method returns. It says only that the group may have changed - not
 // what changed, or why - so a caller acting on it must look at the group as it
 // is then (see RemovedAt), which gives the same answer whatever order the
 // records arrived in. The hook runs on whatever goroutine applied the record;
