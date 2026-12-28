@@ -168,6 +168,10 @@ func TestGroupCreateWhileServingActivatesGroup(t *testing.T) {
 	// `join --serve` into a third group serves the second one as well, and
 	// once it runs it refuses only those who are no member (#463, #464).
 	third := createGroup("third")
+	usedInvite := invite + ".used"
+	if err := os.Rename(invite, usedInvite); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(invite, []byte(mustRun("founder", "invite", "create", "-group", third.GroupID,
 		"-target-pubkey", joiner.EntmootPubKey, "-bootstrap", bootstrap, "-no-fallback-peers")), 0o600); err != nil {
 		t.Fatal(err)
@@ -205,6 +209,10 @@ func TestGroupCreateWhileServingActivatesGroup(t *testing.T) {
 		t.Fatal("join --serve used the invite although it could not start")
 	}
 	setSchemaVersion(readable)
+	// Repeating the command that joined a group names the real reason.
+	if stdout, stderr, err := run("joiner", "join", "--serve", usedInvite); err == nil || !strings.Contains(stderr, membership.ErrExists.Error()) {
+		t.Fatalf("join --serve into a group already joined: %v, want %q\n%s%s", err, membership.ErrExists, stdout, stderr)
+	}
 	joinLogPath := filepath.Join(dir, "join-serve.log")
 	joinLog, err := os.Create(joinLogPath)
 	if err != nil {

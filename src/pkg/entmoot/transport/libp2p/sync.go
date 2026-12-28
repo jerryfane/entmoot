@@ -220,11 +220,6 @@ func (s *SyncServer) handlePeerRecords(stream network.Stream) {
 		s.writePeerRecords(stream, PeerRecordResponse{Version: 1, Error: refusalCode(err)})
 		return
 	}
-	if _, ok := s.Group(request.GroupID); !ok {
-		// authorize found it: the node is stopping, or just left the group.
-		s.writePeerRecords(stream, PeerRecordResponse{Version: 1, Error: SyncInternal})
-		return
-	}
 	remote := stream.Conn().RemotePeer()
 	response := PeerRecordResponse{Version: 1}
 	if certified, ok := peerstore.GetCertifiedAddrBook(s.Host.Peerstore()); ok {

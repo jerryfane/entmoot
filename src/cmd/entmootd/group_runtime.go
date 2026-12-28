@@ -545,6 +545,11 @@ func (r *groupRuntime) AddCapability(ctx context.Context, capability entmoot.Boo
 		(capability.TargetMemberID != r.binding.MemberID || capability.TargetPeerID != r.binding.PeerID.String() || !bytes.Equal(capability.TargetPublicKey, r.identity.PublicKey)) {
 		return nil, false, errors.New("bootstrap capability is for a different local identity")
 	}
+	// The open group holds its writer lock, so the join would report another
+	// writer instead of the group that is already here.
+	if _, ok := r.Get(capability.GroupID); ok {
+		return nil, false, fmt.Errorf("%w: group %s", membership.ErrExists, capability.GroupID.String())
+	}
 	var lastErr error
 	var candidates []peer.AddrInfo
 	for _, raw := range capability.AllowedMultiaddrs {

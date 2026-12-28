@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"entmoot/pkg/entmoot"
@@ -105,6 +106,34 @@ func TestJoinServeKeepsTheRelaysAdoptedBefore(t *testing.T) {
 				t.Errorf("%s: relay %d is %v, want %v", tc.name, i, config.ControlledRelays[i], want[i])
 			}
 		}
+	}
+}
+
+// With a full list the relay of the new invite must stay, and the next `serve`
+// must use the same relays as the `join --serve` that adopted it.
+func TestNewRelayStaysWhenTheListIsFull(t *testing.T) {
+	dir := t.TempDir()
+	var full []string
+	for i := range maxRelayHints {
+		full = append(full, "/ip4/198.51.100.7/tcp/"+itoa(5000+i)+"/p2p/12D3KooWPXb5rMPAHKYBc5Cwx9dbDhjm2Dsqwt8gFkGe6kGNCDSp")
+	}
+	if err := saveRelayHints(dir, full); err != nil {
+		t.Fatal(err)
+	}
+	gf := &globalFlags{data: dir}
+	adopted := adoptInviteRelays(gf, []joinInput{{capability: &entmoot.BootstrapCapability{Relays: []string{testRelayB}}}}, true)
+	if err := saveRelayHints(dir, adopted); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := loadRelayHints(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != maxRelayHints || !slices.Contains(stored, testRelayB) {
+		t.Errorf("stored relays %v, want %d with the new one", stored, maxRelayHints)
+	}
+	if !slices.Equal(stored, []string(gf.controlledRelays)) {
+		t.Errorf("join --serve uses %v, the next serve %v", gf.controlledRelays, stored)
 	}
 }
 
