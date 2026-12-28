@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.133] - 2026-12-28
+
 ### Fixed
 
 - A node that cannot store the move to a new checkpoint still asks its peers for
