@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Mailbox: messages come in the order the node stored them, no longer by date,
+  and an acknowledgement covers everything up to that message. Before, a reply
+  dated before its parent came back after it was acknowledged, and an older
+  message that sync stored late was never delivered. After the update a client
+  can get some messages again that it already has (#290).
 - Two policy updates of the founder with the same sequence, for example from two
   machines at once, no longer leave members on different policies. The update
   with the higher message id wins everywhere. Nodes that already differ agree

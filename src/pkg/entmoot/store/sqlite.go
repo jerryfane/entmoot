@@ -1648,6 +1648,10 @@ func openSQLiteDB(dbPath string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: restore busy_timeout: %w", err)
 	}
+	if err := ensureArrivals(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := backfillMessageSearchDocs(context.Background(), db); err != nil {
 		_ = db.Close()
 		return nil, err

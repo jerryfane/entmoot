@@ -3,7 +3,6 @@ package mailbox
 import (
 	"bytes"
 	"context"
-	"errors"
 	"sort"
 
 	"entmoot/pkg/entmoot"
@@ -121,23 +120,26 @@ func (s *Service) Pull(ctx context.Context, groupID entmoot.GroupID, clientID st
 	if fetchLimit > 0 {
 		fetchLimit++
 	}
-	msgs, next, err := s.MessagesSince(ctx, groupID, clientID, Cursor{}, fetchLimit)
+	arrivals, cursor, err := s.unread(ctx, groupID, clientID, fetchLimit)
 	if err != nil {
 		return PullResult{}, err
 	}
 	hasMore := false
-	if limit > 0 && len(msgs) > limit {
+	if limit > 0 && len(arrivals) > limit {
 		hasMore = true
-		msgs = msgs[:limit]
-		next = cursorFromMessages(s.currentCursor(ctx, groupID, clientID), msgs)
+		arrivals = arrivals[:limit]
+	}
+	messages := make([]SyncMessage, len(arrivals))
+	for i, arrival := range arrivals {
+		messages[i] = MessageView(arrival.Message)
 	}
 	return PullResult{
 		ClientID:   clientID,
 		GroupID:    groupID,
-		Count:      len(msgs),
+		Count:      len(arrivals),
 		HasMore:    hasMore,
-		NextCursor: next,
-		Messages:   MessagesView(msgs),
+		NextCursor: cursorFromArrivals(cursor, arrivals),
+		Messages:   messages,
 	}, nil
 }
 
@@ -360,22 +362,19 @@ func (s *Service) AckMessage(ctx context.Context, groupID entmoot.GroupID, clien
 	if clientID == "" {
 		return AckResult{}, ErrInvalidClient
 	}
-	msg, err := s.store.Get(ctx, groupID, messageID)
+	arrival, err := s.store.GetArrival(ctx, groupID, messageID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return AckResult{}, store.ErrNotFound
-		}
 		return AckResult{}, err
 	}
-	cursor := Cursor{MessageID: msg.ID, TimestampMS: msg.Timestamp}
+	cursor := cursorAt(arrival)
 	if err := s.AckCursorContext(ctx, groupID, clientID, cursor); err != nil {
 		return AckResult{}, err
 	}
 	return AckResult{
 		ClientID:    clientID,
 		GroupID:     groupID,
-		MessageID:   msg.ID,
-		TimestampMS: msg.Timestamp,
+		MessageID:   cursor.MessageID,
+		TimestampMS: cursor.TimestampMS,
 		Cursor:      cursor,
 	}, nil
 }
@@ -425,14 +424,6 @@ func MessageView(m entmoot.Message) SyncMessage {
 		MessageID: m.ID, GroupID: m.GroupID, AuthorMemberID: memberID,
 		Topics: normTopics(m.Topics), Content: string(m.Content), TimestampMS: m.Timestamp,
 	}
-}
-
-func (s *Service) currentCursor(ctx context.Context, groupID entmoot.GroupID, clientID string) Cursor {
-	cursor, err := s.CursorContext(ctx, groupID, clientID)
-	if err != nil {
-		return Cursor{}
-	}
-	return cursor
 }
 
 func normTopics(t []string) []string {
