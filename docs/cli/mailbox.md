@@ -11,3 +11,7 @@ entmootd mailbox cursor -client ios-1 -group <GROUP_ID>
 Mailbox cursors are local ESP service state in `<data>/mailbox.sqlite`. They
 do not mutate Entmoot consensus state.
 
+Messages are delivered in the order this node stored them, not by date: an older
+message that sync brings later comes after the ones already read. Acknowledging
+a message acknowledges every message delivered before it.
+

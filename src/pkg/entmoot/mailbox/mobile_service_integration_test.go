@@ -96,14 +96,14 @@ func TestMobileServiceMailboxFlowForANonDaemonAuthor(t *testing.T) {
 		t.Fatalf("UnreadCount before ack = %d, want 1", unread)
 	}
 
-	msgs, next, err := mbox.MessagesSince(ctx, gid, clientID, mailbox.Cursor{}, 10)
+	page, err := mbox.Pull(ctx, gid, clientID, 10)
 	if err != nil {
-		t.Fatalf("MessagesSince: %v", err)
+		t.Fatalf("Pull: %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].ID != msg.ID {
-		t.Fatalf("MessagesSince returned %+v, want only %s", msgs, msg.ID)
+	if page.Count != 1 || page.Messages[0].MessageID != msg.ID {
+		t.Fatalf("Pull returned %+v, want only %s", page.Messages, msg.ID)
 	}
-	if err := mbox.AckCursor(gid, clientID, next); err != nil {
+	if err := mbox.AckCursor(gid, clientID, page.NextCursor); err != nil {
 		t.Fatalf("AckCursor: %v", err)
 	}
 	unread, err = mbox.UnreadCount(ctx, gid, clientID)
