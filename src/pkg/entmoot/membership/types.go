@@ -215,9 +215,12 @@ type Checkpoint struct {
 	LegacyHead *entmoot.RosterEntryID `json:"legacy_head,omitempty"`
 	// FounderDeparture is the founder's own leave, rekey or removal of itself,
 	// in a checkpoint somebody else signed that drops or bans the founder.
-	FounderDeparture *Record          `json:"founder_departure,omitempty"`
-	Signer           entmoot.NodeInfo `json:"signer"`
-	Signature        []byte           `json:"signature,omitempty"`
+	FounderDeparture *Record `json:"founder_departure,omitempty"`
+	// FounderPolicy is the founder's own record of Policy, in a checkpoint
+	// somebody else signed over a window in which the founder set it.
+	FounderPolicy *Record          `json:"founder_policy,omitempty"`
+	Signer        entmoot.NodeInfo `json:"signer"`
+	Signature     []byte           `json:"signature,omitempty"`
 }
 
 // State is the membership a checkpoint plus a set of records projects to.
@@ -421,6 +424,10 @@ func cloneCheckpoint(cp Checkpoint) Checkpoint {
 	if cp.FounderDeparture != nil {
 		departure := cloneRecord(*cp.FounderDeparture)
 		out.FounderDeparture = &departure
+	}
+	if cp.FounderPolicy != nil {
+		policy := cloneRecord(*cp.FounderPolicy)
+		out.FounderPolicy = &policy
 	}
 	return out
 }

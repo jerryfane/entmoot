@@ -65,12 +65,15 @@ func verifyFounderDeparture(cp Checkpoint) error {
 // verifyFounderDeparted refuses a checkpoint the founder did not sign that drops
 // or bans the founder without its own word for it. A departure from before
 // previous proves nothing: previous lists the founder because it came back.
+//
+// A checkpoint that needs no proof may not carry one, so that no record goes
+// along unjudged.
 func verifyFounderDeparted(cp, previous Checkpoint) error {
-	if founderSigned(cp) {
-		return nil
-	}
 	dropped, banned := founderChange(previous, cp)
-	if !dropped && !banned {
+	if founderSigned(cp) || !dropped && !banned {
+		if cp.FounderDeparture != nil {
+			return fmt.Errorf("%w: checkpoint %d carries a founder departure it does not need", entmoot.ErrRosterReject, cp.Sequence)
+		}
 		return nil
 	}
 	if cp.FounderDeparture == nil || !provesDeparture(previous, *cp.FounderDeparture, dropped, banned) {
