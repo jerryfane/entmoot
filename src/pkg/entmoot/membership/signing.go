@@ -388,8 +388,14 @@ func VerifyCheckpoint(cp Checkpoint) error {
 			founderPresent = true
 		}
 	}
-	if !founderPresent {
-		return fmt.Errorf("%w: checkpoint omits the founder", entmoot.ErrRosterReject)
+	// A founder may leave, rekey or remove itself, and keeps its authority when
+	// it does. Only the checkpoint that creates the group must list it; whether
+	// a later one may omit it depends on the one before (verifyFounderDeparted).
+	if cp.Sequence == 0 && !founderPresent {
+		return fmt.Errorf("%w: the first checkpoint omits the founder", entmoot.ErrRosterReject)
+	}
+	if err := verifyFounderDeparture(cp); err != nil {
+		return err
 	}
 	if err := sortedUnique("banned member ids", len(cp.Banned), func(i int) []byte { return cp.Banned[i][:] }); err != nil {
 		return err

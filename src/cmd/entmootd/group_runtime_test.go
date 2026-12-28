@@ -47,43 +47,15 @@ func TestGroupRuntimeServesConvertedLegacyHistory(t *testing.T) {
 	}
 	// This ID exercises padding and the alphabet differences in directory names.
 	groupID := entmoot.GroupID{0xfb, 0xff, 0xff}
-	groupDir := filepath.Join(root, "groups", base64.RawURLEncoding.EncodeToString(groupID[:]))
-	if err := os.MkdirAll(groupDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	legacyFounder := entmoot.NodeInfo{PilotNodeID: 45981, EntmootPubKey: founder.PublicKey}
-	entry := entmoot.RosterEntry{Op: "add", Subject: legacyFounder, Actor: 45981, Timestamp: 1_700_000_000_000}
-	entry.ID = canonical.RosterEntryID(entry)
-	payload, err := canonical.RosterEntrySigningBytes(entry)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry.Signature = founder.Sign(payload)
-	encoded, err := canonical.Encode(entry)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(groupDir, "roster.jsonl"), append(encoded, '\n'), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	message := entmoot.Message{
-		GroupID: groupID, Author: legacyFounder, Timestamp: 1_700_000_000_100,
+	message := signLegacyMessage(t, founder, entmoot.Message{
+		GroupID: groupID, Timestamp: 1_700_000_000_100,
 		Topics: []string{"legacy/history"}, Content: []byte("converted private history"),
-	}
-	message.ID = canonical.MessageID(message)
-	payload, err = canonical.MessageSigningBytes(message)
+	})
+	encoded, err := canonical.Encode(message)
 	if err != nil {
 		t.Fatal(err)
 	}
-	message.Signature = founder.Sign(payload)
-	encoded, err = canonical.Encode(message)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seedRuntimeLegacyMessage(t, filepath.Join(groupDir, "messages.sqlite"), message, encoded)
-	if err := conversion.Run(root, founder); err != nil {
-		t.Fatal(err)
-	}
+	mustConvertLegacyGroup(t, root, groupID, founder, message)
 	serverHost, serverBinding, err := libp2ptransport.NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	if err != nil {
 		t.Fatal(err)
@@ -560,21 +532,77 @@ func waitConnected(ctx context.Context, t *testing.T, h host.Host, id peer.ID) [
 	}
 }
 
-func seedRuntimeLegacyMessage(t *testing.T, path string, message entmoot.Message, encoded []byte) {
+// signLegacyMessage signs a version-0 message of the founder of the group
+// mustConvertLegacyGroup makes.
+func signLegacyMessage(t *testing.T, founder *keystore.Identity, message entmoot.Message) entmoot.Message {
+	t.Helper()
+	message.Author = entmoot.NodeInfo{PilotNodeID: 45981, EntmootPubKey: founder.PublicKey}
+	message.ID = canonical.MessageID(message)
+	payload, err := canonical.MessageSigningBytes(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message.Signature = founder.Sign(payload)
+	return message
+}
+
+// mustConvertLegacyGroup stores a Pilot-era group of just its founder, with
+// these messages, and converts it. It has no checkpoint yet.
+func mustConvertLegacyGroup(t *testing.T, root string, groupID entmoot.GroupID, founder *keystore.Identity, messages ...entmoot.Message) {
+	t.Helper()
+	groupDir := filepath.Join(root, "groups", base64.RawURLEncoding.EncodeToString(groupID[:]))
+	if err := os.MkdirAll(groupDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entry := entmoot.RosterEntry{
+		Op: "add", Subject: entmoot.NodeInfo{PilotNodeID: 45981, EntmootPubKey: founder.PublicKey},
+		Actor: 45981, Timestamp: 1_700_000_000_000,
+	}
+	entry.ID = canonical.RosterEntryID(entry)
+	payload, err := canonical.RosterEntrySigningBytes(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Signature = founder.Sign(payload)
+	encoded, err := canonical.Encode(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(groupDir, "roster.jsonl"), append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seedRuntimeLegacyMessages(t, filepath.Join(groupDir, "messages.sqlite"), messages)
+	if err := conversion.Run(root, founder); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedRuntimeLegacyMessages(t *testing.T, path string, messages []entmoot.Message) {
 	t.Helper()
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE messages(message_id BLOB PRIMARY KEY,group_id BLOB NOT NULL,author_node_id INTEGER NOT NULL,timestamp_ms INTEGER NOT NULL,content BLOB NOT NULL,parents BLOB NOT NULL,signature BLOB NOT NULL,canonical_bytes BLOB NOT NULL); CREATE INDEX idx_messages_group_author ON messages(group_id,author_node_id,timestamp_ms DESC);`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE messages(message_id BLOB PRIMARY KEY,group_id BLOB NOT NULL,author_node_id INTEGER NOT NULL,timestamp_ms INTEGER NOT NULL,content BLOB NOT NULL,parents BLOB NOT NULL,signature BLOB NOT NULL,canonical_bytes BLOB NOT NULL); CREATE INDEX idx_messages_group_author ON messages(group_id,author_node_id,timestamp_ms DESC); CREATE TABLE message_topics(message_id BLOB NOT NULL,topic TEXT NOT NULL,PRIMARY KEY(message_id,topic));`); err != nil {
 		t.Fatal(err)
 	}
-	parents, err := json.Marshal(message.Parents)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)`, message.ID[:], message.GroupID[:], int64(message.Author.PilotNodeID), message.Timestamp, message.Content, parents, message.Signature, encoded); err != nil {
-		t.Fatal(err)
+	for _, message := range messages {
+		encoded, err := canonical.Encode(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parents, err := json.Marshal(message.Parents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)`, message.ID[:], message.GroupID[:], int64(message.Author.PilotNodeID), message.Timestamp, message.Content, parents, message.Signature, encoded); err != nil {
+			t.Fatal(err)
+		}
+		for _, topic := range message.Topics {
+			if _, err := db.Exec(`INSERT INTO message_topics VALUES(?,?)`, message.ID[:], topic); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

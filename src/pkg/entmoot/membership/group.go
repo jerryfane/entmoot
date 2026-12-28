@@ -1619,7 +1619,7 @@ func (g *Group) verifyCheckpointAuthorityLocked(cp, previous Checkpoint) error {
 		founder != mustMemberID(previous.Founder) || !bytes.Equal(cp.Founder.EntmootPubKey, previous.Founder.EntmootPubKey) {
 		return fmt.Errorf("%w: checkpoint changes the group's founder", entmoot.ErrRosterReject)
 	}
-	return nil
+	return verifyFounderDeparted(cp, previous)
 }
 
 // A checkpoint is final even where it differs from records this node holds in
@@ -2266,6 +2266,14 @@ func (g *Group) signCheckpoint(identity *keystore.Identity, through int64, due f
 		timestamp = base.Timestamp + 1
 	}
 	body := state.Checkpoint(g.groupID, base.Sequence+1, base.ID, uint64(len(effective)), timestamp)
+	if !state.IsFounder(signerID) {
+		if dropped, banned := founderChange(base, body); dropped || banned {
+			body.FounderDeparture = founderDeparture(base, effective, dropped, banned)
+			if body.FounderDeparture == nil {
+				return Checkpoint{}, false, fmt.Errorf("%w: the founder must sign this checkpoint: it moved to an identity that only became free after the last one", ErrNotAuthorised)
+			}
+		}
+	}
 	signed, err := SignCheckpoint(identity, signer, body)
 	if err != nil {
 		return Checkpoint{}, false, err

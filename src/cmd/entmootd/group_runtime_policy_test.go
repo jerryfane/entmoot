@@ -539,6 +539,42 @@ func testSameSequencePoliciesConverge(t *testing.T, winnerStepMS int64) {
 	assertRuntimePolicy(t, ctx, node, 7, &p)
 }
 
+// The replay at start also counts policy updates from before the group was
+// converted: catch-up accepts them with the proof from the conversion.
+func TestGroupRuntimeReplaysConvertedPolicies(t *testing.T) {
+	ctx := withTestContext(t)
+	root := t.TempDir()
+	gid := daemonTestGroupID(0xbc)
+	founder, _ := mustDaemonIdentity(t)
+	p := restrictiveRuntimePolicy()
+	policyMessage := func(set *entpolicy.Policy, timestamp int64) entmoot.Message {
+		raw, err := json.Marshal(entpolicy.NewUpdate(gid, set, 1_700_000_000_100, 7))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signLegacyMessage(t, founder, entmoot.Message{
+			GroupID: gid, Timestamp: timestamp, Topics: []string{entpolicy.UpdateTopic}, Content: raw,
+		})
+	}
+	loser := policyMessage(nil, 1_700_000_000_100)
+	winner := loser
+	for at := loser.Timestamp + 1; bytes.Compare(winner.ID[:], loser.ID[:]) <= 0; at++ {
+		winner = policyMessage(&p, at)
+	}
+	mustConvertLegacyGroup(t, root, gid, founder, loser, winner)
+	mustAdoptCheckpointZero(t, root, gid, founder)
+
+	policies, err := entpolicy.OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.ApplyUpdate(ctx, entpolicy.NewUpdate(gid, nil, loser.Timestamp, 7), loser.ID); err != nil {
+		t.Fatal(err)
+	}
+	node := startPolicyRuntimeNode(t, ctx, root, founder, gid)
+	assertRuntimePolicy(t, ctx, node, 7, &p)
+}
+
 // A new member's first message can reach a node before its join does. The join
 // must release it at once, not at the next membership round.
 func TestJoinReleasesTheFirstMessageThatOvertookIt(t *testing.T) {
