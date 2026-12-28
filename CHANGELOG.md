@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot be opened. It opens those groups first.
 - `entmootd join --serve` keeps the relays adopted with earlier invites, so
   members of the older groups still reach the node through them.
+- A node that already remembers eight relays now keeps the relays of a new invite
+  and drops the oldest ones. Before, the new relay could be the one dropped.
 
 ## [1.5.129] - 2026-12-28
 

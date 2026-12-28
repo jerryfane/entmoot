@@ -133,11 +133,10 @@ func adoptInviteRelays(gf *globalFlags, inputs []joinInput, serve bool) []string
 	}
 	relays := adopted
 	if serve {
-		stored, err := loadRelayHints(gf.data)
-		if err != nil {
+		var err error
+		if relays, err = mergeRelayHints(gf.data, adopted); err != nil {
 			slog.Warn("join: read adopted relays", slog.String("err", err.Error()))
 		}
-		relays, _ = validateRelayHints(slices.Concat(adopted, stored))
 	}
 	gf.controlledRelays = append(gf.controlledRelays, relays...)
 	return adopted

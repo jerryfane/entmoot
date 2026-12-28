@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 
 	libpeer "github.com/libp2p/go-libp2p/core/peer"
 	multiaddr "github.com/multiformats/go-multiaddr"
@@ -51,28 +51,21 @@ func loadRelayHints(dataDir string) ([]string, error) {
 	return validateRelayHints(stored.Relays)
 }
 
+// mergeRelayHints returns relays followed by the ones stored before, so that
+// the newest stay when there are more than maxRelayHints. An error says that the
+// stored ones could not be read; the result is then relays alone.
+func mergeRelayHints(dataDir string, relays []string) ([]string, error) {
+	stored, readErr := loadRelayHints(dataDir)
+	merged, err := validateRelayHints(slices.Concat(relays, stored))
+	return merged, errors.Join(readErr, err)
+}
+
 // saveRelayHints replaces the adopted relay set, merging with what is already
 // stored so joining a second group does not drop the first group's relay.
 func saveRelayHints(dataDir string, relays []string) error {
-	existing, err := loadRelayHints(dataDir)
-	if err != nil {
-		// A corrupt or unreadable file must not block adopting a working
-		// relay; it is a cache of operator-visible hints, not signed state.
-		existing = nil
-	}
-	merged := make([]string, 0, len(existing)+len(relays))
-	seen := make(map[string]struct{}, len(existing)+len(relays))
-	for _, address := range append(existing, relays...) {
-		if _, duplicate := seen[address]; duplicate {
-			continue
-		}
-		seen[address] = struct{}{}
-		merged = append(merged, address)
-	}
-	sort.Strings(merged)
-	if len(merged) > maxRelayHints {
-		merged = merged[:maxRelayHints]
-	}
+	// A corrupt or unreadable file must not block adopting a working relay; it
+	// is a cache of operator-visible hints, not signed state.
+	merged, _ := mergeRelayHints(dataDir, relays)
 	data, err := json.Marshal(relayHintsFile{Version: 1, Relays: merged})
 	if err != nil {
 		return err
