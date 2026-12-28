@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -2335,6 +2336,56 @@ func TestAdminCheckpointNeedsTheFoundersOwnDeparture(t *testing.T) {
 				t.Fatalf("founder is a member = %t", got)
 			}
 		})
+	}
+
+	// A checkpoint that needs no proof carries none: nothing would judge it.
+	for name, by := range map[string]*keystore.Identity{"an admin": admin, "the founder": f.founder} {
+		t.Run("a departure that "+name+" does not need", func(t *testing.T) {
+			state, _ := Project(base, nil)
+			dropped := by == f.founder
+			if dropped {
+				delete(state.Members, founderID)
+			}
+			body := state.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, checkpointMS)
+			body.FounderDeparture = &leave
+			cp, err := SignCheckpoint(by, f.info(by), body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := mustAdoptedCopy(t, base, nil)
+			defer peer.Close()
+			if _, err := peer.ApplyCheckpoint(cp); !errors.Is(err, entmoot.ErrRosterReject) {
+				t.Fatalf("not refused: %v", err)
+			}
+		})
+	}
+}
+
+// Nothing in the last checkpoint shows that the founder could move to an
+// identity that was still a member there. An admin is told that the founder
+// must sign, and the founder's checkpoint is followed.
+func TestFounderSignsItsMoveToAnIdentityFreedSince(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin, destination := mustIdentity(t), mustIdentity(t)
+	f.join(admin)
+	f.join(destination)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+	peer := mustAdoptedCopy(t, base, nil)
+	t.Cleanup(func() { _ = peer.Close() })
+
+	f.apply(f.sign(destination, Record{Kind: KindLeave}))
+	f.apply(f.sign(f.founder, Record{Kind: KindRekey, Subject: f.info(destination)}))
+	if f.group.IsMemberID(f.memberID(f.founder)) {
+		t.Fatal("the founder did not move, so this does not test the case")
+	}
+	_, signed, err := f.group.SignCheckpoint(admin, true)
+	if signed || !errors.Is(err, ErrNotAuthorised) || !strings.Contains(err.Error(), "the founder must sign") {
+		t.Fatalf("admin checkpoint: signed=%t err=%v, want to be told that the founder must sign", signed, err)
+	}
+	cp := f.signCheckpoint(t)
+	if _, err := peer.ApplyCheckpoint(cp); err != nil {
+		t.Fatalf("another node refuses the founder's checkpoint: %v", err)
 	}
 }
 

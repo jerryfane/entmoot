@@ -2272,7 +2272,10 @@ func (g *Group) signCheckpoint(identity *keystore.Identity, through int64, due f
 	body := state.Checkpoint(g.groupID, base.Sequence+1, base.ID, uint64(len(effective)), timestamp)
 	if !state.IsFounder(signerID) {
 		if dropped, banned := founderChange(base, body); dropped || banned {
-			body.FounderDeparture = founderDeparture(base, effective)
+			body.FounderDeparture = founderDeparture(base, effective, dropped, banned)
+			if body.FounderDeparture == nil {
+				return Checkpoint{}, false, fmt.Errorf("%w: the founder must sign this checkpoint: it moved to an identity that only became free after the last one", ErrNotAuthorised)
+			}
 		}
 		// Also when the policy ends up as it was: a node that holds only an
 		// earlier change of the window could not tell otherwise.
