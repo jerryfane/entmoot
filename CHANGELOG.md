@@ -41,9 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuse a policy change in a checkpoint that an older node signed for an admin.
   A node that follows admin checkpoints with an older policy than the one the
   founder sealed goes back to the founder's checkpoint when it is updated, and
-  members admitted since then have to join again. To keep them, the founder
-  signs a checkpoint before the update (`entmootd roster checkpoint`) and then
-  sets the policy again.
+  members admitted since then have to join again, each after moving the group's
+  old store on their node out of the way. To keep them, the founder signs a
+  checkpoint before the update (`entmootd roster checkpoint`) and then sets the
+  policy again. Update a node only after it has that checkpoint.
 
 ## [1.5.130] - 2026-12-28
 
