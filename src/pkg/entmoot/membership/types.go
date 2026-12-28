@@ -197,8 +197,8 @@ type Checkpoint struct {
 	// verify a newer one without re-downloading anything.
 	Previous entmoot.RosterEntryID `json:"previous"`
 	Founder  entmoot.NodeInfo      `json:"founder"`
-	// Members is the complete membership, sorted by member id, founder
-	// included.
+	// Members is the complete membership, sorted by member id. The first
+	// checkpoint lists the founder; later ones do not once it departed.
 	Members        []entmoot.NodeInfo `json:"members"`
 	Policy         Policy             `json:"policy"`
 	Banned         []entmoot.MemberID `json:"banned,omitempty"`
@@ -213,8 +213,11 @@ type Checkpoint struct {
 	// LegacyHead records the head of the linear roster chain that checkpoint 0
 	// replaced, so a node can tell a genuine upgrade from a fabricated one.
 	LegacyHead *entmoot.RosterEntryID `json:"legacy_head,omitempty"`
-	Signer     entmoot.NodeInfo       `json:"signer"`
-	Signature  []byte                 `json:"signature,omitempty"`
+	// FounderDeparture is the founder's own leave, rekey or removal of itself,
+	// in a checkpoint somebody else signed that drops or bans the founder.
+	FounderDeparture *Record          `json:"founder_departure,omitempty"`
+	Signer           entmoot.NodeInfo `json:"signer"`
+	Signature        []byte           `json:"signature,omitempty"`
 }
 
 // State is the membership a checkpoint plus a set of records projects to.
@@ -414,6 +417,10 @@ func cloneCheckpoint(cp Checkpoint) Checkpoint {
 	if cp.LegacyHead != nil {
 		head := *cp.LegacyHead
 		out.LegacyHead = &head
+	}
+	if cp.FounderDeparture != nil {
+		departure := cloneRecord(*cp.FounderDeparture)
+		out.FounderDeparture = &departure
 	}
 	return out
 }

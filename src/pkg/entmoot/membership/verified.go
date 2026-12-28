@@ -26,8 +26,8 @@ type verifiedRows struct {
 // VerifyCheckpoint, VerifyRecord and verifyWindowLocked, the projection rules
 // (Project) that a window is checked with, how CheckpointDelta.onto rebuilds a
 // checkpoint, and the fields the types encode. Change it with any of them, so
-// that every stored row is verified once more. A rule that only accepts more
-// than before needs no change: the rows that passed still pass.
+// that every stored row is verified once more. A change under which every row
+// that passed still passes, such as a new optional field, does not need it.
 const verifiedDomain = "entmoot/membership-verified/v1\x00"
 
 // deltaRow is the kind of a checkpoint stored as a delta.
