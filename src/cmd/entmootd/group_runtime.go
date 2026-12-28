@@ -1774,6 +1774,16 @@ func (r *groupRuntime) Addresses() []string {
 	return addresses
 }
 
+// ListenAddresses returns the multiaddrs the node's sockets are bound to.
+func (r *groupRuntime) ListenAddresses() []string {
+	bound := r.host.Network().ListenAddresses()
+	addresses := make([]string, 0, len(bound))
+	for _, address := range bound {
+		addresses = append(addresses, address.String())
+	}
+	return addresses
+}
+
 func (r *groupRuntime) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
