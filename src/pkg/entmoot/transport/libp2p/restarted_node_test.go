@@ -291,7 +291,7 @@ func mustKilledPair(t *testing.T, ctx context.Context, prepare func(*livePair)) 
 	_ = pair.routers[0].Close()
 	_ = pair.hosts[0].Close()
 	pair.mustStart(t, ctx, 0, fmt.Sprintf("/ip4/127.0.0.1/udp/%d/webrtc-direct", port))
-	link.restore()
+	link.restore(t)
 	if old.IsClosed() {
 		t.Fatal("the goodbye arrived")
 	}
@@ -328,6 +328,8 @@ type udpLink struct {
 	mu     sync.Mutex
 	client *net.UDPAddr
 	isCut  bool
+
+	drained chan struct{} // one value for each socket that read its own packet
 }
 
 func newUDPLink(t *testing.T, port int) *udpLink {
@@ -343,7 +345,7 @@ func newUDPLink(t *testing.T, port int) *udpLink {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = back.Close() })
-	l := &udpLink{front: front, back: back}
+	l := &udpLink{front: front, back: back, drained: make(chan struct{}, 2)}
 	node := &net.UDPAddr{IP: loopback, Port: port}
 	go func() {
 		buf := make([]byte, 1<<16)
@@ -351,6 +353,10 @@ func newUDPLink(t *testing.T, port int) *udpLink {
 			n, from, err := front.ReadFromUDP(buf)
 			if err != nil {
 				return
+			}
+			if from.Port == l.port() {
+				l.drained <- struct{}{}
+				continue
 			}
 			l.mu.Lock()
 			l.client = from
@@ -364,9 +370,13 @@ func newUDPLink(t *testing.T, port int) *udpLink {
 	go func() {
 		buf := make([]byte, 1<<16)
 		for {
-			n, _, err := back.ReadFromUDP(buf)
+			n, from, err := back.ReadFromUDP(buf)
 			if err != nil {
 				return
+			}
+			if from.Port != port {
+				l.drained <- struct{}{}
+				continue
 			}
 			l.mu.Lock()
 			client, pass := l.client, !l.isCut
@@ -381,8 +391,27 @@ func newUDPLink(t *testing.T, port int) *udpLink {
 
 func (l *udpLink) port() int { return l.front.LocalAddr().(*net.UDPAddr).Port }
 
-func (l *udpLink) cut()     { l.setCut(true) }
-func (l *udpLink) restore() { l.setCut(false) }
+func (l *udpLink) cut() { l.setCut(true) }
+
+// restore passes packets again, but none sent while the link was cut: those may
+// still wait in a socket. Each socket sends itself a packet and so learns when
+// it has read all that came before.
+func (l *udpLink) restore(t *testing.T) {
+	t.Helper()
+	for _, socket := range []*net.UDPConn{l.front, l.back} {
+		if _, err := socket.WriteTo(nil, socket.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		select {
+		case <-l.drained:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the link did not read what was sent while it was cut")
+		}
+	}
+	l.setCut(false)
+}
 
 func (l *udpLink) setCut(cut bool) {
 	l.mu.Lock()
