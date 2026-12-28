@@ -1,6 +1,8 @@
 package libp2ptransport
 
 import (
+	"database/sql"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,11 +42,7 @@ func TestPullFindsBackFromABranchOfItsOwn(t *testing.T) {
 			p := newMembershipSyncPair(t)
 			client := p.adoptClient(t)
 			mustSignCheckpoints(t, p.group, p.founder, tc.shared)
-			for _, cp := range p.group.CheckpointsSince(0) {
-				if _, err := client.ApplyCheckpoint(cp); err != nil {
-					t.Fatal(err)
-				}
-			}
+			mustCopyCheckpoints(t, p.group, client)
 			if client.Canonical().ID != p.group.Canonical().ID {
 				t.Fatal("fixture: the two do not start together")
 			}
@@ -111,26 +109,112 @@ func TestPullIsNotCompleteUntilTheOtherBranchIsRead(t *testing.T) {
 			t.Fatal("the node did not move to the group's branch")
 		}
 	})
-	t.Run("the branch is longer than one pull reads", func(t *testing.T) {
+	t.Run("the branch cannot be stored", func(t *testing.T) {
 		p := newMembershipSyncPair(t)
-		client := p.adoptClient(t)
-		length := 2 * maxMembershipRounds * maxMembershipCheckpoints
-		mustSignCheckpoints(t, client, p.founder, length)
-		mustSignCheckpoints(t, p.group, p.founder, length+1)
-
-		complete, err, pulls := false, error(nil), 0
-		for ; !complete && pulls < 5; pulls++ {
-			if _, _, complete, err = FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err != nil {
-				t.Fatalf("pull %d: %v", pulls+1, err)
-			}
-			if moved := client.Canonical().ID == p.group.Canonical().ID; moved != complete {
-				t.Fatalf("pull %d: complete %t, moved %t", pulls+1, complete, moved)
-			}
+		dir := t.TempDir()
+		client, err := membership.Adopt(dir, p.root)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !complete || pulls < 2 {
-			t.Fatalf("complete %t after %d pulls, want more than one", complete, pulls)
+		t.Cleanup(func() { _ = client.Close() })
+		mustSignCheckpoints(t, client, p.founder, 1)
+		time.Sleep(20 * time.Millisecond)
+		if _, err := p.group.SignRecord(mustIdentity(t), membership.Record{Kind: membership.KindJoin}); err != nil {
+			t.Fatal(err)
+		}
+		mustSignCheckpoints(t, p.group, p.founder, 1)
+		db, err := sql.Open("sqlite", filepath.Join(dir, "groups", p.groupID.DirName(), "membership.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		db.SetMaxOpenConns(1)
+		var asked atomic.Int64
+		p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+			if asked.Add(1) == 2 {
+				if _, err := db.Exec("BEGIN IMMEDIATE"); err != nil {
+					t.Errorf("fixture: lock the store: %v", err)
+				}
+			}
+			p.server.handleMembership(stream)
+		})
+
+		_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+		if complete || err == nil {
+			t.Fatalf("pull: complete %t, %v; want a failed one", complete, err)
+		}
+		if _, err := db.Exec("ROLLBACK"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err != nil || !complete {
+			t.Fatalf("next pull: complete %t, %v", complete, err)
+		}
+		if client.Canonical().ID != p.group.Canonical().ID {
+			t.Fatal("the node did not move to the group's branch")
 		}
 	})
+}
+
+// A branch longer than one pull reads: every pull must go on where the last one
+// stopped, also when the peer serves this node's own branch along with it.
+func TestPullsReadInALongBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		shared, own   int
+		peerHoldsBoth bool
+	}{
+		{name: "the peer holds its own", own: 2 * maxMembershipRounds * maxMembershipCheckpoints},
+		{name: "the peer holds both", shared: 100, own: 130, peerHoldsBoth: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newMembershipSyncPair(t)
+			client := p.adoptClient(t)
+			mustSignCheckpoints(t, p.group, p.founder, tc.shared)
+			mustCopyCheckpoints(t, p.group, client)
+			// Without a record of its own, the peer would sign the same ones.
+			time.Sleep(20 * time.Millisecond)
+			if _, err := p.group.SignRecord(mustIdentity(t), membership.Record{Kind: membership.KindJoin}); err != nil {
+				t.Fatal(err)
+			}
+			mustSignCheckpoints(t, client, p.founder, tc.own)
+			mustSignCheckpoints(t, p.group, p.founder, tc.own+1)
+			want := p.group.Canonical().ID
+			if p.group.HasCheckpoint(client.Canonical().ID) {
+				t.Fatal("fixture: the two are on one branch")
+			}
+			if tc.peerHoldsBoth {
+				mustCopyCheckpoints(t, client, p.group)
+			}
+			if p.group.Canonical().ID != want {
+				t.Fatal("fixture: the peer left its branch")
+			}
+
+			complete, pulls := false, 0
+			for ; !complete; pulls++ {
+				var adopted int
+				var err error
+				adopted, _, complete, err = FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+				if err != nil || adopted == 0 {
+					t.Fatalf("pull %d: adopted %d, %v", pulls+1, adopted, err)
+				}
+				if moved := client.Canonical().ID == want; moved != complete {
+					t.Fatalf("pull %d: complete %t, moved %t", pulls+1, complete, moved)
+				}
+			}
+			if pulls < 2 {
+				t.Fatal("fixture: one pull was enough")
+			}
+		})
+	}
+}
+
+func mustCopyCheckpoints(t *testing.T, from, to *membership.Group) {
+	t.Helper()
+	for _, cp := range from.CheckpointsSince(0) {
+		if _, err := to.ApplyCheckpoint(cp); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // A node whose own checkpoint covered a join that the group's branch does not
