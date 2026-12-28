@@ -38,12 +38,29 @@ func departsFounder(rec Record, founder entmoot.NodeInfo) bool {
 	}
 }
 
-// founderDeparture picks the proof among the records a checkpoint folds in: the
-// founder's ban of itself if there is one, since that proves both changes.
-func founderDeparture(founder entmoot.NodeInfo, effective []Record) *Record {
+// couldMove reports whether rec, if it is a rekey, could take effect on what
+// previous lists. A rekey to a member or to a banned identity moves nobody (see
+// applyRecord), so the founder stays and the record proves nothing. When the
+// destination only became free after previous, just the founder can sign.
+func couldMove(previous Checkpoint, rec Record) bool {
+	if rec.Kind != KindRekey {
+		return true
+	}
+	destination, err := rec.SubjectMemberID()
+	if err != nil {
+		return false
+	}
+	_, member := previous.member(destination)
+	return !member && !slices.Contains(previous.Banned, destination)
+}
+
+// founderDeparture picks the proof among the records a checkpoint after
+// previous folds in: the founder's ban of itself if there is one, since that
+// proves both changes.
+func founderDeparture(previous Checkpoint, effective []Record) *Record {
 	var proof *Record
 	for i := range effective {
-		if departsFounder(effective[i], founder) && (proof == nil || !proof.Banned) {
+		if departsFounder(effective[i], previous.Founder) && couldMove(previous, effective[i]) && (proof == nil || !proof.Banned) {
 			proof = &effective[i]
 		}
 	}
@@ -64,7 +81,7 @@ func verifyFounderDeparture(cp Checkpoint) error {
 	if err := VerifyRecord(*rec); err != nil {
 		return fmt.Errorf("founder departure: %w", err)
 	}
-	if rec.GroupID != cp.GroupID || rec.Timestamp > cp.Timestamp || !departsFounder(*rec, cp.Founder) {
+	if rec.GroupID != cp.GroupID || !coveredBy(cp, *rec) || !departsFounder(*rec, cp.Founder) {
 		return fmt.Errorf("%w: the founder departure is not one this checkpoint can cover", entmoot.ErrRosterReject)
 	}
 	return nil
@@ -82,7 +99,7 @@ func verifyFounderDeparted(cp, previous Checkpoint) error {
 		return nil
 	}
 	rec := cp.FounderDeparture
-	if rec == nil || coveredBy(previous, *rec) || (banned && !rec.Banned) {
+	if rec == nil || coveredBy(previous, *rec) || !couldMove(previous, *rec) || (banned && !rec.Banned) {
 		return fmt.Errorf("%w: checkpoint %d removes the founder without the founder's own record", ErrNotAuthorised, cp.Sequence)
 	}
 	return nil

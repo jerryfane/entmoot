@@ -2037,6 +2037,9 @@ func TestAdminCheckpointNeedsTheFoundersOwnDeparture(t *testing.T) {
 	f.apply(past)
 	f.join(f.founder)
 	f.grantAdmin(f.memberID(admin))
+	barred := mustIdentity(t)
+	f.join(barred)
+	f.apply(f.sign(f.founder, Record{Kind: KindRemove, Subject: f.info(barred), Banned: true}))
 	f.tick(10)
 	base := f.signCheckpoint(t)
 	founderID := f.memberID(f.founder)
@@ -2048,9 +2051,14 @@ func TestAdminCheckpointNeedsTheFoundersOwnDeparture(t *testing.T) {
 	ban := f.sign(f.founder, Record{Kind: KindRemove, Subject: f.info(f.founder), Banned: true})
 	removesOther := f.sign(f.founder, Record{Kind: KindRemove, Subject: f.info(admin)})
 	byAdmin := f.sign(admin, Record{Kind: KindRemove, Subject: f.info(f.founder), Banned: true})
-	later := f.sign(f.founder, Record{Kind: KindLeave, Timestamp: f.clockMS + 1_000})
+	toMember := f.sign(f.founder, Record{Kind: KindRekey, Subject: f.info(admin)})
+	toBarred := f.sign(f.founder, Record{Kind: KindRekey, Subject: f.info(barred)})
+	toNew := f.sign(f.founder, Record{Kind: KindRekey, Subject: f.info(mustIdentity(t))})
 	tampered := cloneRecord(leave)
 	tampered.Timestamp++
+	checkpointMS := f.clockMS + 5
+	sameTime := f.sign(f.founder, Record{Kind: KindLeave, Timestamp: checkpointMS})
+	later := f.sign(f.founder, Record{Kind: KindLeave, Timestamp: checkpointMS + 1_000})
 
 	for _, tc := range []struct {
 		name      string
@@ -2062,6 +2070,10 @@ func TestAdminCheckpointNeedsTheFoundersOwnDeparture(t *testing.T) {
 		{"no record, banned", nil, true, false},
 		{"a leave from before the founder came back", &past, false, false},
 		{"a leave dated after the checkpoint", &later, false, false},
+		{"a leave of the same time that the checkpoint does not cover", &sameTime, false, false},
+		{"a rekey to somebody who is already a member", &toMember, false, false},
+		{"a rekey to a banned identity", &toBarred, false, false},
+		{"a rekey to a new identity", &toNew, false, true},
 		{"a changed record", &tampered, false, false},
 		{"the founder removing somebody else", &removesOther, false, false},
 		{"the admin's own ban of the founder", &byAdmin, true, false},
@@ -2075,7 +2087,7 @@ func TestAdminCheckpointNeedsTheFoundersOwnDeparture(t *testing.T) {
 			if tc.banned {
 				state.Banned[founderID] = struct{}{}
 			}
-			body := state.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, f.clockMS+5)
+			body := state.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, checkpointMS)
 			body.FounderDeparture = tc.departure
 			peer := mustAdoptedCopy(t, base, nil)
 			cp, err := SignCheckpoint(admin, f.info(admin), body)

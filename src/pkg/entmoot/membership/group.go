@@ -2268,7 +2268,7 @@ func (g *Group) signCheckpoint(identity *keystore.Identity, through int64, due f
 	body := state.Checkpoint(g.groupID, base.Sequence+1, base.ID, uint64(len(effective)), timestamp)
 	if !state.IsFounder(signerID) {
 		if dropped, banned := founderChange(base, body); dropped || banned {
-			body.FounderDeparture = founderDeparture(base.Founder, effective)
+			body.FounderDeparture = founderDeparture(base, effective)
 		}
 	}
 	signed, err := SignCheckpoint(identity, signer, body)
