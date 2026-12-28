@@ -9,7 +9,7 @@ Examples:
 ```
 
 ```json
-{"member_id":"<base64>","peer_id":"12D3Koo...","entmoot_pubkey":"<base64>","listen_port":1004,"addresses":["/ip4/203.0.113.7/tcp/1004/p2p/12D3Koo..."],"data_dir":"/home/agent/.entmoot","groups":[{"group_id":"<base64>","members":3,"messages":130,"merkle_root":[0,1,2]}]}
+{"member_id":"<base64>","peer_id":"12D3Koo...","entmoot_pubkey":"<base64>","listen_port":1004,"addresses":["/ip4/203.0.113.7/tcp/1004/p2p/12D3Koo..."],"listen_addresses":["/ip4/0.0.0.0/tcp/1004"],"data_dir":"/home/agent/.entmoot","groups":[{"group_id":"<base64>","members":3,"messages":130,"merkle_root":[0,1,2]}]}
 ```
 
 ```json

@@ -389,10 +389,14 @@ type InfoResp struct {
 	// Addresses are the full multiaddrs peers and invites get for this node,
 	// each ending in /p2p. Empty when InfoResp.Running is false, and when a
 	// running node has none, such as a relay-only node without a reservation.
-	Addresses []string    `json:"addresses,omitempty"`
-	DataDir   string      `json:"data_dir"`
-	Groups    []GroupInfo `json:"groups"`
-	Running   bool        `json:"running"`
+	Addresses []string `json:"addresses,omitempty"`
+	// ListenAddresses are the multiaddrs the node's sockets are bound to, which
+	// Addresses does not show when others are announced. Empty when
+	// InfoResp.Running is false.
+	ListenAddresses []string    `json:"listen_addresses,omitempty"`
+	DataDir         string      `json:"data_dir"`
+	Groups          []GroupInfo `json:"groups"`
+	Running         bool        `json:"running"`
 }
 
 // GroupInfo summarises one joined group inside an InfoResp.
