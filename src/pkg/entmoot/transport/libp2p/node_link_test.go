@@ -139,7 +139,7 @@ func (p *livePair) mustStart(t *testing.T, ctx context.Context, i int, listen st
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
-	router, err := NewLiveRouter(ctx, h)
+	router, err := NewLiveRouter(ctx, h, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

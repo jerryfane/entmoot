@@ -40,7 +40,7 @@ because the issuer URL is required.
 For production restarts, prefer `entmootd serve` after the first successful
 join. `serve` loads persisted groups from disk and does not need the original
 invite file. Use `entmootd join --serve <invite>` only when you explicitly want
-the legacy join-and-run daemon mode.
+the legacy join-and-run daemon mode. It serves the groups joined before as well.
 
 On containerized agents, run joins through the installed wrapper:
 

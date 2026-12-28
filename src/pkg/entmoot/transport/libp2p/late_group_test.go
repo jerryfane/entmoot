@@ -49,7 +49,7 @@ func TestGroupAddedAfterPeersConnectSeesEachSubscription(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer hosts[i].Close()
-		if routers[i], err = NewLiveRouter(ctx, hosts[i]); err != nil {
+		if routers[i], err = NewLiveRouter(ctx, hosts[i], nil); err != nil {
 			t.Fatal(err)
 		}
 		defer routers[i].Close()
@@ -96,7 +96,7 @@ func TestRefusedSubscriptionIsAcceptedOnceThePeerIsAMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer node.Close()
-	router, err := NewLiveRouter(ctx, node)
+	router, err := NewLiveRouter(ctx, node, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestGroupAddedLaterHoldsAMemberThatAnnouncedManyTopics(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer node.Close()
-	router, err := NewLiveRouter(ctx, node)
+	router, err := NewLiveRouter(ctx, node, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestPeerRefusedBeforeTheGroupAndAMemberAfterItIsHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer node.Close()
-	router, err := NewLiveRouter(ctx, node)
+	router, err := NewLiveRouter(ctx, node, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

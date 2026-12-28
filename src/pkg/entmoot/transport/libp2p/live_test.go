@@ -197,7 +197,7 @@ func TestSharedRouterCarriesMultipleGroups(t *testing.T) {
 	}{{groupOne, membershipOne, "one"}, {groupTwo, membershipTwo, "two"}}
 	groups := make([][]*LiveGroup, len(hosts))
 	for i := range hosts {
-		router, err := NewLiveRouter(ctx, hosts[i])
+		router, err := NewLiveRouter(ctx, hosts[i], nil)
 		if err != nil {
 			t.Fatal(err)
 		}

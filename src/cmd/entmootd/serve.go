@@ -57,32 +57,8 @@ func cmdServe(gf *globalFlags, args []string) int {
 		command: "serve",
 		event:   "serving",
 		loadGroups: func(ctx context.Context, runtime *groupRuntime, _ groupDaemonLoadContext) (int, error) {
-			strict := len(groups) > 0
-			// A group carried over from the linear chain has no checkpoint
-			// until its founder mints one, and only the founder can. Take it
-			// from a peer first, and keep trying in the background: an
-			// operator who upgrades the founder should not have to restart
-			// every other node afterwards.
-			runtime.adoptPendingGroups(ctx, selectedGroups)
-			runtime.retryPendingAdoptions(ctx, selectedGroups)
-			for _, gid := range selectedGroups {
-				if !membership.Exists(gf.data, gid) {
-					continue
-				}
-				if _, _, err := runtime.AddLocalGroup(ctx, gid); err != nil {
-					switch {
-					case errors.Is(err, errLocalGroupNotMember), errors.Is(err, errLocalGroupIdentityMismatch):
-						if strict {
-							return exitNotMember, fmt.Errorf("group %s: %w", gid.String(), err)
-						}
-						slog.Warn("serve: skipping group that does not match local identity",
-							slog.String("group_id", gid.String()),
-							slog.String("err", err.Error()))
-						continue
-					default:
-						return exitTransport, fmt.Errorf("start group %s: %w", gid.String(), err)
-					}
-				}
+			if code, err := loadLocalGroups(ctx, runtime, selectedGroups, len(groups) > 0); err != nil {
+				return code, err
 			}
 			if runtime.Count() == 0 {
 				return exitGroupNotFound, errServeNoGroups
@@ -90,6 +66,48 @@ func cmdServe(gf *globalFlags, args []string) int {
 			return exitOK, nil
 		},
 	})
+}
+
+// loadLocalGroups adds groups this node has on disk. strict fails on a group
+// that does not match the local identity instead of skipping it.
+func loadLocalGroups(ctx context.Context, runtime *groupRuntime, groupIDs []entmoot.GroupID, strict bool) (int, error) {
+	// A group carried over from the linear chain has no checkpoint until its
+	// founder mints one, and only the founder can. Take it from a peer first,
+	// and keep trying in the background: an operator who upgrades the founder
+	// should not have to restart every other node afterwards.
+	runtime.adoptPendingGroups(ctx, groupIDs)
+	runtime.retryPendingAdoptions(ctx, groupIDs)
+	for _, gid := range groupIDs {
+		if !membership.Exists(runtime.dataDir, gid) {
+			continue
+		}
+		if _, _, err := runtime.AddLocalGroup(ctx, gid); err != nil {
+			switch {
+			case errors.Is(err, errLocalGroupNotMember), errors.Is(err, errLocalGroupIdentityMismatch):
+				if strict {
+					return exitNotMember, fmt.Errorf("group %s: %w", gid.String(), err)
+				}
+				slog.Warn("serve: skipping group that does not match local identity",
+					slog.String("group_id", gid.String()),
+					slog.String("err", err.Error()))
+			default:
+				return exitTransport, fmt.Errorf("start group %s: %w", gid.String(), err)
+			}
+		}
+	}
+	return exitOK, nil
+}
+
+// loadJoinedGroups adds every group `serve` would serve by default.
+func loadJoinedGroups(ctx context.Context, runtime *groupRuntime) (int, error) {
+	groupIDs, err := selectServeGroupIDs(runtime.dataDir, nil, slog.Default())
+	if errors.Is(err, errServeNoGroups) {
+		return exitOK, nil
+	}
+	if err != nil {
+		return exitTransport, err
+	}
+	return loadLocalGroups(ctx, runtime, groupIDs, false)
 }
 
 // selectServeGroupIDs resolves which groups this daemon will serve, from

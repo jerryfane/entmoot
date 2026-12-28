@@ -73,7 +73,7 @@ func TestGossipStatsCountsRealGossip(t *testing.T) {
 	for i := range hosts {
 		defer stores[i].Close()
 		var err error
-		routers[i], err = NewLiveRouter(ctx, hosts[i])
+		routers[i], err = NewLiveRouter(ctx, hosts[i], nil)
 		if err != nil {
 			t.Fatal(err)
 		}
