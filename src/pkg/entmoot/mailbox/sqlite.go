@@ -64,9 +64,8 @@ func OpenSQLiteCursorStore(dataDir string) (*SQLiteCursorStore, error) {
 	q := url.Values{}
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	dsn := "file:" + dbPath + "?" + q.Encode()
 
-	db, err := sqlitewal.Open(dsn)
+	db, err := sqlitewal.Open(dbPath, q)
 	if err != nil {
 		return nil, fmt.Errorf("mailbox: open sqlite %q: %w", dbPath, err)
 	}

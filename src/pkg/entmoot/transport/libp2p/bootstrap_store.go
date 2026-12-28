@@ -58,7 +58,7 @@ func OpenInviteLedger(dataDir string) (*InviteLedger, error) {
 	q := url.Values{}
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	db, err := sqlitewal.Open("file:" + filepath.Join(dataDir, "bootstrap-admission.db") + "?" + q.Encode())
+	db, err := sqlitewal.Open(filepath.Join(dataDir, "bootstrap-admission.db"), q)
 	if err != nil {
 		return nil, fmt.Errorf("libp2p: open invite ledger: %w", err)
 	}

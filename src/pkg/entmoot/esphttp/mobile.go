@@ -788,7 +788,7 @@ func OpenSQLiteStateStore(dataDir string) (*SQLiteStateStore, error) {
 	q := url.Values{}
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	db, err := sqlitewal.Open("file:" + dbPath + "?" + q.Encode())
+	db, err := sqlitewal.Open(dbPath, q)
 	if err != nil {
 		return nil, fmt.Errorf("esphttp: open state sqlite: %w", err)
 	}

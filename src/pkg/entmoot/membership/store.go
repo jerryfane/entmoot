@@ -222,7 +222,7 @@ func openStoreDB(path string) (*sql.DB, error) {
 	q.Set("mode", "rw")
 	q.Add("_pragma", "synchronous(FULL)")
 	q.Add("_pragma", "busy_timeout(100)")
-	db, err := sqlitewal.Open("file:" + path + "?" + q.Encode())
+	db, err := sqlitewal.Open(path, q)
 	if err != nil {
 		return nil, fmt.Errorf("membership: open sqlite %q: %w", path, err)
 	}

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -214,7 +215,7 @@ func stageBefore(current, target Stage) bool {
 }
 
 func openJournal(path string) (*sql.DB, error) {
-	db, err := sqlitewal.Open("file:" + path + "?_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)")
+	db, err := sqlitewal.Open(path, url.Values{"_pragma": {"busy_timeout(5000)", "synchronous(FULL)"}})
 	if err != nil {
 		return nil, err
 	}
