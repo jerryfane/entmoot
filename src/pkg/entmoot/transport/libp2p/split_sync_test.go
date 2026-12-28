@@ -316,51 +316,82 @@ func TestPullForgetsAFailedMoveItMadeAfterAll(t *testing.T) {
 	}
 }
 
-// A checkpoint of the node's own can cover a record that the group's branch has
+// A checkpoint of the node's own can cover records that the group's branch has
 // not folded in. If the owed move is made only after the peer answered, the node
-// refused that record, so the pull must ask again before it counts as complete.
+// refused those records, so the pull must ask again before it counts as
+// complete, also when a parallel pull made the move between two pages.
 func TestPullAsksAgainAfterALateMove(t *testing.T) {
-	join := func(t *testing.T, group *membership.Group) entmoot.MemberID {
-		t.Helper()
-		time.Sleep(20 * time.Millisecond)
-		identity := mustIdentity(t)
-		if _, err := group.SignRecord(identity, membership.Record{Kind: membership.KindJoin}); err != nil {
-			t.Fatal(err)
-		}
-		binding, err := BindingFromPublicKey(identity.PublicKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return binding.MemberID
-	}
-	p := newMembershipSyncPair(t)
-	client, refuseMoves, allowMoves := p.adoptUnmovable(t)
-	join(t, p.group)
-	mustSignCheckpoints(t, p.group, p.founder, 2)
-	late := join(t, p.group)
-	join(t, client)
-	mustSignCheckpoints(t, client, p.founder, 1)
-	refuseMoves()
-	if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil {
-		t.Fatal("fixture: the move did not fail")
-	}
-	if client.IsMemberID(late) || client.Canonical().Timestamp <= p.group.Canonical().Timestamp {
-		t.Fatal("fixture: the node's own checkpoint does not cover the record")
-	}
-	var asked atomic.Int64
-	p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
-		if asked.Add(1) == 1 {
-			allowMoves()
-		}
-		p.server.handleMembership(stream)
-	})
+	for _, tc := range []struct {
+		name     string
+		late     int // records the node's own checkpoint covers
+		recovers int64
+		parallel bool // whether another pull makes the move
+	}{
+		{"by this pull", 1, 1, false},
+		{"by a parallel pull between two pages", maxMembershipRecords + 8, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			join := func(group *membership.Group) entmoot.MemberID {
+				t.Helper()
+				identity := mustIdentity(t)
+				if _, err := group.SignRecord(identity, membership.Record{Kind: membership.KindJoin}); err != nil {
+					t.Fatal(err)
+				}
+				binding, err := BindingFromPublicKey(identity.PublicKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return binding.MemberID
+			}
+			p := newMembershipSyncPair(t)
+			client, refuseMoves, allowMoves := p.adoptUnmovable(t)
+			time.Sleep(20 * time.Millisecond)
+			join(p.group)
+			mustSignCheckpoints(t, p.group, p.founder, 2)
+			time.Sleep(20 * time.Millisecond)
+			late := make([]entmoot.MemberID, tc.late)
+			for i := range late {
+				late[i] = join(p.group)
+			}
+			time.Sleep(20 * time.Millisecond)
+			join(client)
+			mustSignCheckpoints(t, client, p.founder, 1)
+			missing := func() (n int) {
+				for _, id := range late {
+					if !client.IsMemberID(id) {
+						n++
+					}
+				}
+				return n
+			}
+			refuseMoves()
+			if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil {
+				t.Fatal("fixture: the move did not fail")
+			}
+			if n := missing(); n != tc.late {
+				t.Fatalf("fixture: the node's own checkpoint covers %d of %d records", n, tc.late)
+			}
+			var asked atomic.Int64
+			p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+				if asked.Add(1) == tc.recovers {
+					allowMoves()
+					if tc.parallel {
+						if err := client.Settle(); err != nil {
+							t.Errorf("fixture: %v", err)
+						}
+					}
+				}
+				p.server.handleMembership(stream)
+			})
 
-	_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
-	if err != nil || !complete || client.Canonical().ID != p.group.Canonical().ID {
-		t.Fatalf("pull: complete %t, %v, moved %t", complete, err, client.Canonical().ID == p.group.Canonical().ID)
-	}
-	if !client.IsMemberID(late) {
-		t.Fatal("the pull counts as complete without the record")
+			_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+			if err != nil || !complete || client.Canonical().ID != p.group.Canonical().ID {
+				t.Fatalf("pull: complete %t, %v, moved %t", complete, err, client.Canonical().ID == p.group.Canonical().ID)
+			}
+			if n := missing(); n != 0 {
+				t.Fatalf("the pull counts as complete without %d of %d records", n, tc.late)
+			}
+		})
 	}
 }
 
