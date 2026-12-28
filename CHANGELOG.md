@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A node on another checkpoint than its group no longer signs the next one on
+  its own branch when it could not read in the group's branch completely.
+
 ## [1.5.131] - 2026-12-28
 
 ### Added

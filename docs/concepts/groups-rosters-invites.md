@@ -187,8 +187,10 @@ pending or already retired, so an admin cannot seal away its own demotion or
 removal. An admin that signs before the founder's change reached it is refused
 the same way. Its own node, and every node that adopted its checkpoint before
 the founder's change reached it, is then apart from the others, until it
-synchronizes with a node that holds the founder's next checkpoint and moves to
-that one. What only the refused checkpoint contained is lost there.
+synchronizes with a node on the founder's branch and that branch wins. After a
+policy change that is at the founder's next checkpoint, after a removal it can
+take until the founder's branch is the longer one. What only the refused
+checkpoint contained is lost there.
 
 Expiry is not covered: a join dated
 inside an invite's validity window is still admitted after the invite

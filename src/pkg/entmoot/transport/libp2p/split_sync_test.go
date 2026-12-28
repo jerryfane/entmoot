@@ -1,8 +1,11 @@
 package libp2ptransport
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/libp2p/go-libp2p/core/network"
 
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
@@ -71,6 +74,63 @@ func TestPullFindsBackFromABranchOfItsOwn(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A node that knows the peer is on another branch and could not read it in must
+// not count the pull as complete: it would go on to sign on its own branch.
+func TestPullIsNotCompleteUntilTheOtherBranchIsRead(t *testing.T) {
+	t.Run("the request for the branch fails", func(t *testing.T) {
+		p := newMembershipSyncPair(t)
+		client := p.adoptClient(t)
+		mustSignCheckpoints(t, client, p.founder, 1)
+		time.Sleep(20 * time.Millisecond)
+		if _, err := p.group.SignRecord(mustIdentity(t), membership.Record{Kind: membership.KindJoin}); err != nil {
+			t.Fatal(err)
+		}
+		mustSignCheckpoints(t, p.group, p.founder, 1)
+		var asked atomic.Int64
+		p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+			if asked.Add(1) == 2 {
+				_ = stream.Reset()
+				return
+			}
+			p.server.handleMembership(stream)
+		})
+
+		_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+		if asked.Load() != 2 {
+			t.Fatalf("fixture: asked %d times", asked.Load())
+		}
+		if complete || err == nil {
+			t.Fatalf("pull: complete %t, %v; want a failed one", complete, err)
+		}
+		if _, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err != nil || !complete {
+			t.Fatalf("next pull: complete %t, %v", complete, err)
+		}
+		if client.Canonical().ID != p.group.Canonical().ID {
+			t.Fatal("the node did not move to the group's branch")
+		}
+	})
+	t.Run("the branch is longer than one pull reads", func(t *testing.T) {
+		p := newMembershipSyncPair(t)
+		client := p.adoptClient(t)
+		length := 2 * maxMembershipRounds * maxMembershipCheckpoints
+		mustSignCheckpoints(t, client, p.founder, length)
+		mustSignCheckpoints(t, p.group, p.founder, length+1)
+
+		complete, err, pulls := false, error(nil), 0
+		for ; !complete && pulls < 5; pulls++ {
+			if _, _, complete, err = FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err != nil {
+				t.Fatalf("pull %d: %v", pulls+1, err)
+			}
+			if moved := client.Canonical().ID == p.group.Canonical().ID; moved != complete {
+				t.Fatalf("pull %d: complete %t, moved %t", pulls+1, complete, moved)
+			}
+		}
+		if !complete || pulls < 2 {
+			t.Fatalf("complete %t after %d pulls, want more than one", complete, pulls)
+		}
+	})
 }
 
 // A node whose own checkpoint covered a join that the group's branch does not
