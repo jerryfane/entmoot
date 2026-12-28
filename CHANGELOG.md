@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   machines at once, no longer leave members on different policies. The update
   with the higher message id wins everywhere. Nodes that already differ agree
   after they are updated and restarted (#292).
+- A group keeps making checkpoints after its founder left, removed itself or
+  moved to a new identity. Before, every later checkpoint was refused, so old
+  records stayed and a revoked invite never became final. Nodes on an older
+  version refuse these checkpoints until they are updated.
 
 ## [1.5.130] - 2026-12-28
 

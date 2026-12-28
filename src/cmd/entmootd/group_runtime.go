@@ -1414,8 +1414,8 @@ func (r *groupRuntime) onlyLocalMember(session *groupSession) bool {
 // checkpoint makes every record dated before it stale, so a record a member
 // holds and this node does not is lost for good, and that member refuses the
 // checkpoint and every one after it. So:
-//   - only the founder's daemon seals. Every checkpoint lists the founder and
-//     the founder may always sign one, so it is always able to, and with one
+//   - only the founder's daemon seals. The founder may always sign a
+//     checkpoint, member or not, so it is always able to, and with one
 //     signer no two nodes cut sibling checkpoints over different records.
 //     Admins, including one that signed the change or received it first,
 //     never seal; while the founder's daemon is down a change waits for it,
