@@ -24,12 +24,18 @@ var ErrInvalidClient = errors.New("mailbox: invalid client")
 type Cursor struct {
 	MessageID   entmoot.MessageID `json:"message_id"`
 	TimestampMS int64             `json:"timestamp_ms"`
+	// Sequence is the message's arrival number in this node's store. Delivery
+	// goes by it (see store.ArrivalReader), not by the date. It is 0 in cursors
+	// stored by older versions.
+	Sequence int64 `json:"sequence,omitempty"`
 }
 
 // CursorStore persists per-client mailbox cursors.
 type CursorStore interface {
 	GetCursor(ctx context.Context, groupID entmoot.GroupID, clientID string) (Cursor, error)
-	AckCursor(ctx context.Context, groupID entmoot.GroupID, clientID string, cursor Cursor) (bool, error)
+	// AckCursor replaces the stored cursor if after says that cursor lies after
+	// it, and reports whether it did. No other ack comes in between.
+	AckCursor(ctx context.Context, groupID entmoot.GroupID, clientID string, cursor Cursor, after func(current Cursor) (bool, error)) (bool, error)
 	Close() error
 }
 
@@ -58,9 +64,20 @@ func NewWithCursorStore(st store.SearchableStore, cursors CursorStore, sink even
 	}, nil
 }
 
-// MessagesSince returns messages after cursor. When cursor is zero, the
-// stored client cursor is used. limit <= 0 means no limit.
+// MessagesSince returns the messages that arrived after cursor, in the order
+// they arrived. When cursor is zero, the stored client cursor is used. limit <=
+// 0 means no limit.
 func (s *Service) MessagesSince(ctx context.Context, groupID entmoot.GroupID, clientID string, cursor Cursor, limit int) ([]entmoot.Message, Cursor, error) {
+	arrivals, cursor, err := s.arrivalsSince(ctx, groupID, clientID, cursor, limit)
+	if err != nil {
+		return nil, Cursor{}, err
+	}
+	return messagesOf(arrivals), cursorFromArrivals(cursor, arrivals), nil
+}
+
+// arrivalsSince returns what arrived after cursor, or after the stored one when
+// cursor is zero, and the cursor it started from.
+func (s *Service) arrivalsSince(ctx context.Context, groupID entmoot.GroupID, clientID string, cursor Cursor, limit int) ([]store.Arrival, Cursor, error) {
 	if clientID == "" {
 		return nil, Cursor{}, ErrInvalidClient
 	}
@@ -71,36 +88,27 @@ func (s *Service) MessagesSince(ctx context.Context, groupID entmoot.GroupID, cl
 			return nil, Cursor{}, err
 		}
 	}
-	all, err := s.store.Range(ctx, groupID, 0, 0)
+	position, err := s.position(ctx, groupID, cursor)
 	if err != nil {
-		return nil, Cursor{}, fmt.Errorf("mailbox: range: %w", err)
+		return nil, Cursor{}, err
 	}
+	arrivals, err := s.store.ArrivalsAfter(ctx, groupID, position, limit)
+	if err != nil {
+		return nil, Cursor{}, fmt.Errorf("mailbox: read arrivals: %w", err)
+	}
+	return arrivals, cursor, nil
+}
 
-	start := 0
-	if cursor.MessageID != (entmoot.MessageID{}) {
-		found := false
-		for i, m := range all {
-			if m.ID == cursor.MessageID {
-				start = i + 1
-				found = true
-				break
-			}
-		}
-		if !found && cursor.TimestampMS > 0 {
-			start = afterTimestamp(all, cursor.TimestampMS)
-		}
-	} else if cursor.TimestampMS > 0 {
-		start = afterTimestamp(all, cursor.TimestampMS)
+// position returns the arrival number that delivery continues after.
+func (s *Service) position(ctx context.Context, groupID entmoot.GroupID, cursor Cursor) (int64, error) {
+	if cursor == (Cursor{}) {
+		return 0, nil
 	}
-	if start > len(all) {
-		start = len(all)
+	position, err := s.store.ArrivalPosition(ctx, groupID, cursor.MessageID, cursor.Sequence, cursor.TimestampMS)
+	if err != nil {
+		return 0, fmt.Errorf("mailbox: place cursor: %w", err)
 	}
-	out := append([]entmoot.Message(nil), all[start:]...)
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
-	next := cursorFromMessages(cursor, out)
-	return out, next, nil
+	return position, nil
 }
 
 // AckCursor advances the stored cursor for a client and group. Replaying the
@@ -118,7 +126,18 @@ func (s *Service) AckCursorContext(ctx context.Context, groupID entmoot.GroupID,
 	if cursor == (Cursor{}) {
 		return nil
 	}
-	advanced, err := s.cursors.AckCursor(ctx, groupID, clientID, cursor)
+	position, err := s.position(ctx, groupID, cursor)
+	if err != nil {
+		return err
+	}
+	cursor.Sequence = position
+	advanced, err := s.cursors.AckCursor(ctx, groupID, clientID, cursor, func(current Cursor) (bool, error) {
+		if current == (Cursor{}) {
+			return true, nil
+		}
+		currentPosition, err := s.position(ctx, groupID, current)
+		return position > currentPosition, err
+	})
 	if err != nil {
 		return err
 	}
@@ -151,35 +170,33 @@ func (s *Service) CursorContext(ctx context.Context, groupID entmoot.GroupID, cl
 
 // UnreadCount returns the number of messages after the stored cursor.
 func (s *Service) UnreadCount(ctx context.Context, groupID entmoot.GroupID, clientID string) (int, error) {
-	msgs, _, err := s.MessagesSince(ctx, groupID, clientID, Cursor{}, 0)
+	cursor, err := s.CursorContext(ctx, groupID, clientID)
 	if err != nil {
 		return 0, err
 	}
-	return len(msgs), nil
+	position, err := s.position(ctx, groupID, cursor)
+	if err != nil {
+		return 0, err
+	}
+	count, err := s.store.CountArrivalsAfter(ctx, groupID, position)
+	if err != nil {
+		return 0, fmt.Errorf("mailbox: count unread: %w", err)
+	}
+	return count, nil
 }
 
-func cursorFromMessages(fallback Cursor, msgs []entmoot.Message) Cursor {
-	if len(msgs) == 0 {
+func messagesOf(arrivals []store.Arrival) []entmoot.Message {
+	out := make([]entmoot.Message, len(arrivals))
+	for i, arrival := range arrivals {
+		out[i] = arrival.Message
+	}
+	return out
+}
+
+func cursorFromArrivals(fallback Cursor, arrivals []store.Arrival) Cursor {
+	if len(arrivals) == 0 {
 		return fallback
 	}
-	last := msgs[len(msgs)-1]
-	return Cursor{MessageID: last.ID, TimestampMS: last.Timestamp}
-}
-
-func afterTimestamp(msgs []entmoot.Message, timestampMS int64) int {
-	start := 0
-	for start < len(msgs) && msgs[start].Timestamp <= timestampMS {
-		start++
-	}
-	return start
-}
-
-func cursorAfter(a, b Cursor) bool {
-	if b == (Cursor{}) {
-		return true
-	}
-	if a.TimestampMS != b.TimestampMS {
-		return a.TimestampMS > b.TimestampMS
-	}
-	return string(a.MessageID[:]) > string(b.MessageID[:])
+	last := arrivals[len(arrivals)-1]
+	return Cursor{MessageID: last.Message.ID, TimestampMS: last.Message.Timestamp, Sequence: last.Seq}
 }

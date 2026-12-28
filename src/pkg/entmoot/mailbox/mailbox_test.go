@@ -3,6 +3,7 @@ package mailbox
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"entmoot/pkg/entmoot"
@@ -221,34 +222,125 @@ func TestMessageContextReturnsConversationWindowWithoutAdvancingCursor(t *testin
 	}
 }
 
-func TestCursorStoreIsMonotonic(t *testing.T) {
-	ctx := context.Background()
-	cursors := mustCursorStore(t)
-	gid := groupID(1)
-	newer := Cursor{MessageID: messageID(2), TimestampMS: 2}
-	older := Cursor{MessageID: messageID(1), TimestampMS: 1}
+// ackedMailbox is a mailbox whose client acknowledges what it reads.
+type ackedMailbox struct {
+	t   *testing.T
+	gid entmoot.GroupID
+	st  *store.SQLite
+	svc *Service
+}
 
-	advanced, err := cursors.AckCursor(ctx, gid, "ios-1", newer)
-	if err != nil {
-		t.Fatalf("AckCursor newer: %v", err)
+func newAckedMailbox(t *testing.T) ackedMailbox {
+	st := storetest.New(t)
+	return ackedMailbox{t: t, gid: groupID(1), st: st, svc: newTestService(t, st, nil)}
+}
+
+func (m ackedMailbox) put(msgs ...entmoot.Message) {
+	m.t.Helper()
+	for _, msg := range msgs {
+		if _, err := m.st.Put(context.Background(), m.gid, msg); err != nil {
+			m.t.Fatalf("Put: %v", err)
+		}
 	}
-	if !advanced {
-		t.Fatalf("AckCursor newer did not advance")
+}
+
+func (m ackedMailbox) ack(msg entmoot.Message) {
+	m.t.Helper()
+	if _, err := m.svc.AckMessage(context.Background(), m.gid, "ios-1", msg.ID); err != nil {
+		m.t.Fatalf("AckMessage: %v", err)
 	}
-	advanced, err = cursors.AckCursor(ctx, gid, "ios-1", older)
-	if err != nil {
-		t.Fatalf("AckCursor older: %v", err)
+}
+
+// wantUnread reads and acknowledges one message at a time until none is left.
+func (m ackedMailbox) wantUnread(want ...string) {
+	m.t.Helper()
+	ctx := context.Background()
+	if n, err := m.svc.UnreadCount(ctx, m.gid, "ios-1"); err != nil || n != len(want) {
+		m.t.Errorf("unread = %d, %v, want %d", n, err, len(want))
 	}
-	if advanced {
-		t.Fatalf("AckCursor older advanced")
+	var got []string
+	for range len(want) + 2 {
+		page, err := m.svc.Pull(ctx, m.gid, "ios-1", 1)
+		if err != nil {
+			m.t.Fatalf("Pull: %v", err)
+		}
+		if page.Count == 0 {
+			break
+		}
+		got = append(got, page.Messages[0].Content)
+		if _, err := m.svc.AckMessage(ctx, m.gid, "ios-1", page.Messages[0].MessageID); err != nil {
+			m.t.Fatalf("AckMessage: %v", err)
+		}
 	}
-	got, err := cursors.GetCursor(ctx, gid, "ios-1")
-	if err != nil {
-		t.Fatalf("GetCursor: %v", err)
+	if !slices.Equal(got, want) {
+		m.t.Fatalf("delivered %q, want %q", got, want)
 	}
-	if got != newer {
-		t.Fatalf("cursor = %+v, want %+v", got, newer)
+}
+
+// Messages whose date and id do not follow the order they are delivered in.
+// Each must be delivered once: an ack that did not count brought them back on
+// every pull.
+func TestMailboxDeliversEveryMessageOnce(t *testing.T) {
+	t.Run("a reply dated before its parent", func(t *testing.T) {
+		m := newAckedMailbox(t)
+		parent := messageWithContent(m.gid, 100, "parent")
+		reply := messageWithContent(m.gid, 50, "reply")
+		reply.Parents = []entmoot.MessageID{parent.ID}
+		reply.ID = canonical.MessageID(reply)
+		m.put(parent, reply)
+		m.wantUnread("parent", "reply")
+		m.wantUnread()
+	})
+	t.Run("the same date", func(t *testing.T) {
+		m := newAckedMailbox(t)
+		var want []string
+		for _, content := range []string{"a", "b", "c", "d", "e", "f"} {
+			msg := messageWithContent(m.gid, 100, content)
+			msg.Author.EntmootPubKey = []byte("key of " + content)
+			msg.ID = canonical.MessageID(msg)
+			m.put(msg)
+			want = append(want, content)
+		}
+		m.wantUnread(want...)
+		m.wantUnread()
+	})
+}
+
+// Sync stores older messages late. They must still be delivered.
+func TestMailboxDeliversAnOlderMessageStoredLate(t *testing.T) {
+	m := newAckedMailbox(t)
+	live := messageWithContent(m.gid, 100, "live")
+	m.put(live)
+	m.ack(live)
+	m.put(messageWithContent(m.gid, 50, "late"))
+	m.wantUnread("late")
+}
+
+// The number in the cursor outlives the message it was taken from.
+func TestMailboxContinuesWhenItsLastMessageWasPruned(t *testing.T) {
+	m := newAckedMailbox(t)
+	read := messageWithContent(m.gid, 10, "read")
+	m.put(read, messageWithContent(m.gid, 50, "unread"))
+	m.ack(read)
+	if n, err := m.st.PruneBefore(context.Background(), m.gid, 20); err != nil || n != 1 {
+		t.Fatalf("PruneBefore = %d, %v, want 1", n, err)
 	}
+	m.put(messageWithContent(m.gid, 10, "same date, stored late"))
+	m.wantUnread("unread", "same date, stored late")
+}
+
+// Acknowledging again, or an earlier message, must not move the cursor back.
+func TestAckOfAnEarlierMessageKeepsTheCursor(t *testing.T) {
+	m := newAckedMailbox(t)
+	first, second := messageWithContent(m.gid, 200, "first"), messageWithContent(m.gid, 100, "second")
+	m.put(first, second, messageWithContent(m.gid, 50, "third"))
+	m.ack(second)
+	m.ack(second)
+	m.ack(first)
+	if got := m.svc.Cursor(m.gid, "ios-1"); got != (Cursor{MessageID: second.ID, TimestampMS: 100, Sequence: 2}) {
+		t.Fatalf("cursor = %+v, want the second message", got)
+	}
+	m.wantUnread("third")
 }
 
 func TestMessagesSinceFallsBackToTimestampWhenCursorIDMissing(t *testing.T) {
@@ -266,10 +358,11 @@ func TestMessagesSinceFallsBackToTimestampWhenCursorIDMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MessagesSince: %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].Timestamp != 3 {
-		t.Fatalf("MessagesSince = %+v, want only timestamp 3", msgs)
+	// Nothing says whether the message dated 2 was read, so it comes again.
+	if len(msgs) != 2 || msgs[0].Timestamp != 2 || msgs[1].Timestamp != 3 {
+		t.Fatalf("MessagesSince = %+v, want timestamps 2 and 3", msgs)
 	}
-	if next.MessageID != msgs[0].ID || next.TimestampMS != msgs[0].Timestamp {
+	if next.MessageID != msgs[1].ID || next.TimestampMS != msgs[1].Timestamp {
 		t.Fatalf("next cursor = %+v, want last returned message", next)
 	}
 }

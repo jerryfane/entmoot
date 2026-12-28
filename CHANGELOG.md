@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Mailbox: a message is delivered once and never left out. Before, a reply dated
+  before its parent came back on every pull, and an older message that sync
+  stored late was never delivered. Messages now come in the order the node
+  stored them, no longer by date.
+
 ## [1.5.130] - 2026-12-28
 
 ### Fixed

@@ -121,23 +121,22 @@ func (s *Service) Pull(ctx context.Context, groupID entmoot.GroupID, clientID st
 	if fetchLimit > 0 {
 		fetchLimit++
 	}
-	msgs, next, err := s.MessagesSince(ctx, groupID, clientID, Cursor{}, fetchLimit)
+	arrivals, cursor, err := s.arrivalsSince(ctx, groupID, clientID, Cursor{}, fetchLimit)
 	if err != nil {
 		return PullResult{}, err
 	}
 	hasMore := false
-	if limit > 0 && len(msgs) > limit {
+	if limit > 0 && len(arrivals) > limit {
 		hasMore = true
-		msgs = msgs[:limit]
-		next = cursorFromMessages(s.currentCursor(ctx, groupID, clientID), msgs)
+		arrivals = arrivals[:limit]
 	}
 	return PullResult{
 		ClientID:   clientID,
 		GroupID:    groupID,
-		Count:      len(msgs),
+		Count:      len(arrivals),
 		HasMore:    hasMore,
-		NextCursor: next,
-		Messages:   MessagesView(msgs),
+		NextCursor: cursorFromArrivals(cursor, arrivals),
+		Messages:   MessagesView(messagesOf(arrivals)),
 	}, nil
 }
 
@@ -368,6 +367,9 @@ func (s *Service) AckMessage(ctx context.Context, groupID entmoot.GroupID, clien
 		return AckResult{}, err
 	}
 	cursor := Cursor{MessageID: msg.ID, TimestampMS: msg.Timestamp}
+	if cursor.Sequence, err = s.position(ctx, groupID, cursor); err != nil {
+		return AckResult{}, err
+	}
 	if err := s.AckCursorContext(ctx, groupID, clientID, cursor); err != nil {
 		return AckResult{}, err
 	}
@@ -425,14 +427,6 @@ func MessageView(m entmoot.Message) SyncMessage {
 		MessageID: m.ID, GroupID: m.GroupID, AuthorMemberID: memberID,
 		Topics: normTopics(m.Topics), Content: string(m.Content), TimestampMS: m.Timestamp,
 	}
-}
-
-func (s *Service) currentCursor(ctx context.Context, groupID entmoot.GroupID, clientID string) Cursor {
-	cursor, err := s.CursorContext(ctx, groupID, clientID)
-	if err != nil {
-		return Cursor{}
-	}
-	return cursor
 }
 
 func normTopics(t []string) []string {
