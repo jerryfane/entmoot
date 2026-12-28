@@ -20,6 +20,12 @@ import (
 	"entmoot/pkg/entmoot/keystore"
 )
 
+// IsRefusal reports whether the group refused a checkpoint or record because of
+// what it says. Any other error means this node could not store it.
+func IsRefusal(err error) bool {
+	return errors.Is(err, entmoot.ErrRosterReject) || errors.Is(err, entmoot.ErrSigInvalid)
+}
+
 // Errors a caller distinguishes. All wrap entmoot.ErrRosterReject so existing
 // callers that test for a rejected membership change keep working.
 var (
@@ -57,7 +63,10 @@ type Group struct {
 	lease       *writerLease
 	checkpoints map[entmoot.RosterEntryID]Checkpoint
 	canonicalID entmoot.RosterEntryID
-	records     map[entmoot.RosterEntryID]Record
+	// unsettled is whether the last choice of the canonical checkpoint could
+	// not be stored (see Settle).
+	unsettled bool
+	records   map[entmoot.RosterEntryID]Record
 	// history holds the records checkpoints have retired. Nothing projects
 	// or serves them: they exist so MemberAt can still place a member inside
 	// a window a checkpoint closed, which is what verifying a departed
@@ -1473,6 +1482,23 @@ func (g *Group) ApplyCheckpoint(cp Checkpoint) (bool, error) {
 	return applied, err
 }
 
+// Settle moves to the checkpoint the group's rule chooses if the last attempt
+// could not be stored. A checkpoint is stored before the move to it, so without
+// this the node would hold it, be offered it no more, and stay where it was.
+func (g *Group) Settle() error {
+	g.mu.Lock()
+	if !g.unsettled {
+		g.mu.Unlock()
+		return nil
+	}
+	err := g.settleCanonicalLocked()
+	g.mu.Unlock()
+	if err == nil {
+		g.changed()
+	}
+	return err
+}
+
 func (g *Group) applyCheckpoint(cp Checkpoint) (bool, error) {
 	if err := VerifyCheckpoint(cp); err != nil {
 		return false, err
@@ -1860,7 +1886,8 @@ func sameMembership(left, right State) bool {
 // records a dropped bound un-covers can be pulled back from a peer that still
 // holds them (see PendingFor and ReachableMemberInfos), which works until
 // every peer has folded one more checkpoint past the window.
-func (g *Group) settleCanonicalLocked() error {
+func (g *Group) settleCanonicalLocked() (err error) {
+	defer func() { g.unsettled = err != nil }()
 	// Walk forward from this node's anchor, not from the current canonical
 	// checkpoint: a better sibling can arrive after a worse one was already
 	// chosen, and every node must end up with the same answer regardless of
@@ -2239,6 +2266,9 @@ func (g *Group) signCheckpoint(identity *keystore.Identity, through int64, due f
 	}
 	signerID, err := entmoot.ResolvedMemberID(signer)
 	if err != nil {
+		return Checkpoint{}, false, err
+	}
+	if err := g.Settle(); err != nil {
 		return Checkpoint{}, false, err
 	}
 
