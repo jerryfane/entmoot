@@ -24,6 +24,7 @@ import (
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/esphttp"
 	"entmoot/pkg/entmoot/ipc"
+	"entmoot/pkg/entmoot/keylock"
 	"entmoot/pkg/entmoot/keystore"
 	"entmoot/pkg/entmoot/membership"
 	entpolicy "entmoot/pkg/entmoot/policy"
@@ -45,42 +46,7 @@ type espOperationExecutor struct {
 }
 
 var espInviteRosterLocks sync.Map
-var espOpenInviteRedeemLocks keyedMutexMap
-
-type keyedMutexMap struct {
-	mu    sync.Mutex
-	locks map[string]*keyedMutexEntry
-}
-
-type keyedMutexEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
-func (m *keyedMutexMap) Lock(key string) func() {
-	m.mu.Lock()
-	if m.locks == nil {
-		m.locks = make(map[string]*keyedMutexEntry)
-	}
-	entry := m.locks[key]
-	if entry == nil {
-		entry = &keyedMutexEntry{}
-		m.locks[key] = entry
-	}
-	entry.refs++
-	m.mu.Unlock()
-
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		m.mu.Lock()
-		entry.refs--
-		if entry.refs == 0 && m.locks[key] == entry {
-			delete(m.locks, key)
-		}
-		m.mu.Unlock()
-	}
-}
+var espOpenInviteRedeemLocks keylock.Map
 
 type groupCreatePayload struct {
 	Name              string            `json:"name,omitempty"`
