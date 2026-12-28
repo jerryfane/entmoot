@@ -112,6 +112,8 @@ func TestDeadConnectionBesideAnother(t *testing.T) {
 			})
 			if test.otherDead {
 				otherLink.cut()
+				// The remote node dialled this one, so its own check closes it.
+				_ = remote.Network().ClosePeer(local.ID())
 			}
 			if dead.IsClosed() || hasPubsubWriter(dead) != test.writer {
 				t.Fatalf("dead connection closed %v, used by GossipSub %v", dead.IsClosed(), hasPubsubWriter(dead))
@@ -119,10 +121,12 @@ func TestDeadConnectionBesideAnother(t *testing.T) {
 			if test.asked != nil {
 				remote.Network().SetStreamHandler(test.asked)
 			}
-			pair.routers[1].checkDialedConns(ctx, 500*time.Millisecond)
-			if !dead.IsClosed() {
-				t.Fatal("kept the dead connection")
-			}
+			// What was sent before the cut may arrive late and count as an
+			// answer, so one check may not be enough.
+			waitUntil(t, "the dead connection is closed", func() bool {
+				pair.routers[1].checkDialedConns(ctx, 500*time.Millisecond)
+				return dead.IsClosed()
+			})
 			announced := pair.routers[1].filter.announced
 			announced.mu.Lock()
 			_, restarted := announced.restarted[remote.ID()]
@@ -133,13 +137,15 @@ func TestDeadConnectionBesideAnother(t *testing.T) {
 			if test.asked != nil {
 				return // the remote node serves no streams any more
 			}
-			if restarted {
-				// The node dials its members again for membership sync.
-				if err := Redial(ctx, remote, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}); err != nil {
-					t.Fatal(err)
+			waitUntil(t, "both nodes hold each other's subscription", func() bool {
+				if restarted {
+					// The node connects to its members for membership sync. That
+					// leaves a living connection alone: to replace one that was
+					// just made can lose a subscription for up to a minute.
+					_ = remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()})
 				}
-			}
-			waitUntil(t, "both nodes hold each other's subscription", pair.subscribed)
+				return pair.subscribed()
+			})
 			pair.mustDeliverBothWays(t, ctx)
 		})
 	}
