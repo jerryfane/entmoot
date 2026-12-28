@@ -65,45 +65,34 @@ func cmdJoin(gf *globalFlags, args []string) int {
 		fmt.Fprintln(os.Stderr, "join: stop the running daemon before joining a new group")
 		return exitControlUnavail
 	}
-	// A brand-new node has no way to find a relay, so adopt the ones the
-	// inviter uses when the operator named none. Explicit -controlled-relay
-	// flags always win.
-	adoptedRelays := []string(nil)
-	if len(gf.controlledRelays) == 0 {
-		for _, input := range inputs {
-			if input.capability == nil {
-				continue
-			}
-			adoptedRelays = append(adoptedRelays, input.capability.Relays...)
-		}
-		adoptedRelays, _ = validateRelayHints(adoptedRelays)
-		if len(adoptedRelays) > 0 {
-			gf.controlledRelays = append(gf.controlledRelays, adoptedRelays...)
-			fmt.Fprintf(os.Stderr, "join: adopting %d relay(s) named by the invite:\n", len(adoptedRelays))
-			for _, relay := range adoptedRelays {
-				fmt.Fprintf(os.Stderr, "  %s\n", relay)
-			}
-		}
-	}
+	adoptedRelays := adoptInviteRelays(gf, inputs, *serveAfterJoin)
 	return runGroupDaemon(gf, groupDaemonOptions{
 		command:       "join",
 		event:         "joined",
 		exitAfterLoad: !*serveAfterJoin,
-		serveJoined:   *serveAfterJoin,
-		loadGroups: func(ctx context.Context, runtime *groupRuntime, loadCtx groupDaemonLoadContext) (int, error) {
+		loadGroups: func(ctx context.Context, runtime *groupRuntime, loadCtx groupDaemonLoadContext) ([]entmoot.GroupID, int, error) {
+			// Before the invites: a group that cannot be opened must stop the
+			// command while they are still unused.
+			if *serveAfterJoin {
+				if code, err := loadJoinedGroups(ctx, runtime); err != nil {
+					return nil, code, err
+				}
+			}
+			joined := make([]entmoot.GroupID, 0, len(inputs))
 			for _, input := range inputs {
 				capability, code, err := resolveJoinInput(ctx, input, loadCtx)
 				if err != nil {
-					return code, err
+					return nil, code, err
 				}
 				joinCtx, cancel := context.WithTimeout(ctx, *timeout)
 				_, _, err = runtime.AddCapability(joinCtx, *capability)
 				cancel()
 				if err != nil {
-					return exitTransport, fmt.Errorf("join group %s: %w", capability.GroupID.String(), err)
+					return nil, exitTransport, fmt.Errorf("join group %s: %w", capability.GroupID.String(), err)
 				}
+				joined = append(joined, capability.GroupID)
 				if err := persistJoinGroupMetadata(ctx, loadCtx.metadataStore, capability.GroupID, input.groupMetadata); err != nil {
-					return exitTransport, fmt.Errorf("persist group metadata %s: %w", capability.GroupID.String(), err)
+					return nil, exitTransport, fmt.Errorf("persist group metadata %s: %w", capability.GroupID.String(), err)
 				}
 				// Remember the adopted relays, or a restart of `serve` would
 				// come back with no way to be reached.
@@ -113,9 +102,45 @@ func cmdJoin(gf *globalFlags, args []string) int {
 					}
 				}
 			}
-			return exitOK, nil
+			slices.SortFunc(joined, func(a, b entmoot.GroupID) int { return bytes.Compare(a[:], b[:]) })
+			return joined, exitOK, nil
 		},
 	})
+}
+
+// adoptInviteRelays makes the node use the relays its invites name, and returns
+// them. A brand-new node has no way to find a relay, so it adopts the ones the
+// inviter uses when the operator named none. Explicit -controlled-relay flags
+// always win. With serve the node also keeps the relays adopted before, which
+// the members of its other groups reach it through.
+func adoptInviteRelays(gf *globalFlags, inputs []joinInput, serve bool) []string {
+	if len(gf.controlledRelays) != 0 {
+		return nil
+	}
+	var adopted []string
+	for _, input := range inputs {
+		if input.capability != nil {
+			adopted = append(adopted, input.capability.Relays...)
+		}
+	}
+	adopted, _ = validateRelayHints(adopted)
+	if len(adopted) == 0 {
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "join: adopting %d relay(s) named by the invite:\n", len(adopted))
+	for _, relay := range adopted {
+		fmt.Fprintf(os.Stderr, "  %s\n", relay)
+	}
+	relays := adopted
+	if serve {
+		stored, err := loadRelayHints(gf.data)
+		if err != nil {
+			slog.Warn("join: read adopted relays", slog.String("err", err.Error()))
+		}
+		relays, _ = validateRelayHints(slices.Concat(adopted, stored))
+	}
+	gf.controlledRelays = append(gf.controlledRelays, relays...)
+	return adopted
 }
 
 func loadJoinInputs(args []string) ([]joinInput, int) {
@@ -228,10 +253,8 @@ type groupDaemonOptions struct {
 	command       string
 	event         string
 	exitAfterLoad bool
-	loadGroups    func(context.Context, *groupRuntime, groupDaemonLoadContext) (int, error)
-	// serveJoined also serves every group joined before, after loadGroups. The
-	// event names only the groups loadGroups added.
-	serveJoined bool
+	// loadGroups adds the node's groups and returns those the event names.
+	loadGroups func(context.Context, *groupRuntime, groupDaemonLoadContext) ([]entmoot.GroupID, int, error)
 }
 
 type groupDaemonLoadContext struct {
@@ -449,14 +472,10 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 		fmt.Fprintf(os.Stderr, "%s: no group loader configured\n", opts.command)
 		return exitInvalidArgument
 	}
-	code, err := opts.loadGroups(rootCtx, runtime, groupDaemonLoadContext{
+	groups, code, err := opts.loadGroups(rootCtx, runtime, groupDaemonLoadContext{
 		identity:      s.identity,
 		metadataStore: espState,
 	})
-	groups := runtime.ActiveGroupIDs()
-	if err == nil && opts.serveJoined {
-		code, err = loadJoinedGroups(rootCtx, runtime)
-	}
 	if err != nil {
 		if code == exitInvalidArgument || code == exitNotMember || code == exitGroupNotFound {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", opts.command, err)

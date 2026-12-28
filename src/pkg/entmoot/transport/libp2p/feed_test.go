@@ -223,6 +223,42 @@ func TestFeedRefusesNonMembersAndBadRequests(t *testing.T) {
 	}
 }
 
+// A node may finish starting, or begin to stop, while it looks a group up. Both
+// the feed and the sync protocols must then not say "unauthorized".
+func TestGroupLookupDuringStartOrStopIsNotARefusal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for name, answers := range map[string][2]bool{"finished starting": {true, false}, "began to stop": {false, true}} {
+		t.Run(name, func(t *testing.T) {
+			node, client := mustHost(t, ctx, mustIdentity(t)), mustHost(t, ctx, mustIdentity(t))
+			// Each request asks once before the lookup and at most once after.
+			changing := func() func() bool {
+				var asked atomic.Int32
+				return func() bool { return answers[min(asked.Add(1), 2)-1] }
+			}
+			router, err := NewLiveRouter(ctx, node, changing())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = router.Close() })
+			server := &SyncServer{Host: node, Store: storetest.New(t), Unready: changing(),
+				Group: func(entmoot.GroupID) (*membership.Group, bool) { return nil, false }}
+			if err := server.Install(); err != nil {
+				t.Fatal(err)
+			}
+			connect(t, ctx, client, node)
+			if frame := openFeed(t, ctx, client, node.ID(), FeedRequest{Version: 1, GroupID: entmoot.GroupID{1}, Topics: []string{"a"}}).next(); frame.Error != SyncInternal {
+				t.Errorf("feed answered %+v, want %q", frame, SyncInternal)
+			}
+			response, _ := RequestMembership(ctx, client, peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()},
+				MembershipSyncRequest{Version: 1, RequestID: "standing", GroupID: entmoot.GroupID{1}})
+			if response.Error != SyncInternal {
+				t.Errorf("membership answered %q, want %q", response.Error, SyncInternal)
+			}
+		})
+	}
+}
+
 // A feed that falls behind keeps the newest feedQueueLength messages and
 // reports how many it dropped, so a slow client cannot hold the node's
 // memory or stall delivery to others.

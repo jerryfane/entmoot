@@ -56,14 +56,15 @@ func cmdServe(gf *globalFlags, args []string) int {
 	return runGroupDaemon(gf, groupDaemonOptions{
 		command: "serve",
 		event:   "serving",
-		loadGroups: func(ctx context.Context, runtime *groupRuntime, _ groupDaemonLoadContext) (int, error) {
+		loadGroups: func(ctx context.Context, runtime *groupRuntime, _ groupDaemonLoadContext) ([]entmoot.GroupID, int, error) {
 			if code, err := loadLocalGroups(ctx, runtime, selectedGroups, len(groups) > 0); err != nil {
-				return code, err
+				return nil, code, err
 			}
-			if runtime.Count() == 0 {
-				return exitGroupNotFound, errServeNoGroups
+			active := runtime.ActiveGroupIDs()
+			if len(active) == 0 {
+				return nil, exitGroupNotFound, errServeNoGroups
 			}
-			return exitOK, nil
+			return active, exitOK, nil
 		},
 	})
 }
@@ -87,7 +88,7 @@ func loadLocalGroups(ctx context.Context, runtime *groupRuntime, groupIDs []entm
 				if strict {
 					return exitNotMember, fmt.Errorf("group %s: %w", gid.String(), err)
 				}
-				slog.Warn("serve: skipping group that does not match local identity",
+				slog.Warn("skipping group that does not match local identity",
 					slog.String("group_id", gid.String()),
 					slog.String("err", err.Error()))
 			default:
@@ -132,7 +133,7 @@ func selectServeGroupIDs(dataRoot string, selected []string, logger *slog.Logger
 			}
 			if hasDeclinedDefaultMoot && gid == declinedDefaultMoot {
 				if logger != nil {
-					logger.Warn("serve: skipping declined default moot",
+					logger.Warn("skipping declined default moot",
 						slog.String("group_id", gid.String()))
 				}
 				continue
@@ -160,14 +161,14 @@ func selectServeGroupIDs(dataRoot string, selected []string, logger *slog.Logger
 	for _, gid := range gids {
 		if hasDeclinedDefaultMoot && gid == declinedDefaultMoot {
 			if logger != nil {
-				logger.Warn("serve: skipping declined default moot",
+				logger.Warn("skipping declined default moot",
 					slog.String("group_id", gid.String()))
 			}
 			continue
 		}
 		if !membership.Exists(dataRoot, gid) && !membership.LegacyExists(dataRoot, gid) {
 			if logger != nil {
-				logger.Warn("serve: skipping group with no membership state",
+				logger.Warn("skipping group with no membership state",
 					slog.String("group_id", gid.String()))
 			}
 			continue

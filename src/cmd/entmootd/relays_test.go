@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"entmoot/pkg/entmoot"
 )
 
 const testRelayA = "/ip4/198.51.100.7/tcp/4001/p2p/12D3KooWPXb5rMPAHKYBc5Cwx9dbDhjm2Dsqwt8gFkGe6kGNCDSp"
@@ -61,6 +63,48 @@ func TestDaemonHostConfigUsesAdoptedRelays(t *testing.T) {
 	}
 	if len(explicit.ControlledRelays) != 1 || explicit.ControlledRelays[0].ID.String() == config.ControlledRelays[0].ID.String() {
 		t.Fatalf("explicit relays = %v, want only the flag value", explicit.ControlledRelays)
+	}
+}
+
+// `join --serve` also serves the groups joined before, whose members may reach
+// this node only through the relays it adopted then.
+func TestJoinServeKeepsTheRelaysAdoptedBefore(t *testing.T) {
+	dir := t.TempDir()
+	if err := saveRelayHints(dir, []string{testRelayA}); err != nil {
+		t.Fatal(err)
+	}
+	inputs := []joinInput{{capability: &entmoot.BootstrapCapability{Relays: []string{testRelayB}}}}
+	for _, tc := range []struct {
+		name   string
+		serve  bool
+		flags  stringListFlag
+		want   []string
+		adopts int
+	}{
+		{"join --serve", true, nil, []string{testRelayB, testRelayA}, 1},
+		{"join", false, nil, []string{testRelayB}, 1},
+		{"explicit flag", true, stringListFlag{testRelayA}, []string{testRelayA}, 0},
+	} {
+		gf := &globalFlags{data: dir, listenPort: 1004, controlledRelays: tc.flags}
+		if adopted := adoptInviteRelays(gf, inputs, tc.serve); len(adopted) != tc.adopts {
+			t.Errorf("%s: adopted %v, want %d", tc.name, adopted, tc.adopts)
+		}
+		config, err := daemonHostConfig(gf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := parseControlledRelays(tc.want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(config.ControlledRelays) != len(want) {
+			t.Fatalf("%s: relays %v, want %v", tc.name, config.ControlledRelays, want)
+		}
+		for i := range want {
+			if config.ControlledRelays[i].ID != want[i].ID {
+				t.Errorf("%s: relay %d is %v, want %v", tc.name, i, config.ControlledRelays[i], want[i])
+			}
+		}
 	}
 }
 

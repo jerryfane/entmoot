@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,6 +16,35 @@ import (
 	"entmoot/pkg/entmoot/store"
 	"entmoot/pkg/entmoot/transport/libp2p"
 )
+
+// Plain `join` adds only the invited groups, so it must never act as if a group
+// it did not add were unknown.
+func TestDaemonThatExitsAfterLoadNeverCountsAsLoaded(t *testing.T) {
+	gid, root := daemonTestGroupID(0xae), t.TempDir()
+	founder, _ := mustDaemonIdentity(t)
+	mustCreateGroup(t, root, gid, founder, membership.DefaultPolicy())
+	identityPath := filepath.Join(root, "identity.json")
+	if err := founder.Save(identityPath); err != nil {
+		t.Fatal(err)
+	}
+	var runtime *groupRuntime
+	code, _, stderr := captureCommandOutput(t, func() int {
+		return runGroupDaemon(&globalFlags{data: root, identity: identityPath, p2pListen: stringListFlag{"/ip4/127.0.0.1/tcp/0"}}, groupDaemonOptions{
+			command: "join", event: "joined", exitAfterLoad: true,
+			loadGroups: func(ctx context.Context, loading *groupRuntime, _ groupDaemonLoadContext) ([]entmoot.GroupID, int, error) {
+				runtime = loading
+				_, _, err := loading.AddLocalGroup(ctx, gid)
+				return []entmoot.GroupID{gid}, exitTransport, err
+			},
+		})
+	})
+	if code != exitOK {
+		t.Fatalf("exit %d\n%s", code, stderr)
+	}
+	if runtime.loaded {
+		t.Fatal("counts as loaded")
+	}
+}
 
 // A node answers requests before it has loaded its groups, and while it closes
 // them. It must not tell a member of one that it is not a member: a browser
