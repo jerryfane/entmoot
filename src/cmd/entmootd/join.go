@@ -457,6 +457,7 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 		runtime.Close()
 		return code
 	}
+	runtime.markLoaded()
 	if runtime.Count() == 0 {
 		runtime.Close()
 		fmt.Fprintf(os.Stderr, "%s: no active groups\n", opts.command)

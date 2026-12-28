@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A page or node that asks for a group while the node is starting or stopping is
+  no longer told that it is not a member. A browser page took that as its
+  removal and did not reconnect until it was reloaded.
+
 ## [1.5.128] - 2026-12-27
 
 ### Changed

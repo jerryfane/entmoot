@@ -139,8 +139,11 @@ type syncSnapshot struct {
 
 // SyncServer serves bounded authenticated membership and history pages.
 type SyncServer struct {
-	Host          host.Host
-	Group         func(entmoot.GroupID) (*membership.Group, bool)
+	Host  host.Host
+	Group func(entmoot.GroupID) (*membership.Group, bool)
+	// Unready reports whether Group may not find a group this node has, because
+	// the node is starting or stopping. Optional.
+	Unready       func() bool
 	Store         store.MessageStore
 	LegacyHistory func(entmoot.GroupID) (*merkle.Tree, bool)
 	// PeerRecords supplies the group's verified record cache. Without it the
@@ -172,6 +175,22 @@ func (s *SyncServer) Install() error {
 	return nil
 }
 
+// errGroupsUnready refuses a request for a group this node may have but cannot
+// look up now.
+var errGroupsUnready = errors.New("libp2p: this node's groups are not available now")
+
+func (s *SyncServer) unready() bool { return s.Unready != nil && s.Unready() }
+
+// refusalCode is what a caller is told that authorize refused. A browser that
+// reads SyncUnauthorized takes it that it was removed, and stops for good, so a
+// node that cannot look the group up now must not say that.
+func refusalCode(err error) SyncErrorCode {
+	if errors.Is(err, errGroupsUnready) {
+		return SyncInternal
+	}
+	return SyncUnauthorized
+}
+
 // handlePeerRecords serves this node's own signed peer record plus the verified
 // records it holds for other members. Membership is the only credential: a
 // bootstrap capability cannot open this protocol, so a joining peer learns
@@ -185,7 +204,7 @@ func (s *SyncServer) handlePeerRecords(stream network.Stream) {
 		return
 	}
 	if err := s.authorize(stream, request.GroupID, nil, PeerRecordProtocol); err != nil {
-		s.writePeerRecords(stream, PeerRecordResponse{Version: 1, Error: SyncUnauthorized})
+		s.writePeerRecords(stream, PeerRecordResponse{Version: 1, Error: refusalCode(err)})
 		return
 	}
 	if _, ok := s.Group(request.GroupID); !ok {
@@ -222,8 +241,14 @@ func (s *SyncServer) now() time.Time {
 }
 
 func (s *SyncServer) authorize(stream network.Stream, groupID entmoot.GroupID, capability *entmoot.BootstrapCapability, requested protocol.ID) error {
+	// Asked on both sides of the lookup: the node may finish starting, or begin
+	// to stop, in between.
+	unready := s.unready()
 	group, ok := s.Group(groupID)
 	if !ok {
+		if unready || s.unready() {
+			return errGroupsUnready
+		}
 		return errors.New("unknown group")
 	}
 	remote := stream.Conn().RemotePeer()
@@ -333,7 +358,7 @@ func (s *SyncServer) handleHistory(stream network.Stream) {
 		return
 	}
 	if err := s.authorize(stream, request.GroupID, request.Capability, HistoryProtocol); err != nil {
-		response.Error = SyncUnauthorized
+		response.Error = refusalCode(err)
 		s.writeHistory(stream, response, maxHistoryListBytes)
 		return
 	}

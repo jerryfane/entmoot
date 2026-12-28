@@ -95,7 +95,9 @@ type groupRuntime struct {
 	mu       sync.RWMutex
 	sessions map[entmoot.GroupID]*groupSession
 	joining  map[entmoot.GroupID]chan struct{}
-	closed   bool
+	// loaded is whether the groups this node has at its start are added.
+	loaded bool
+	closed bool
 }
 
 type groupSession struct {
@@ -341,6 +343,7 @@ func newGroupRuntime(cfg groupRuntimeConfig) (*groupRuntime, error) {
 	syncServer := &libp2ptransport.SyncServer{
 		Host:             cfg.Host,
 		Group:            r.groupFor,
+		Unready:          r.unready,
 		Store:            cfg.Notify,
 		LegacyHistory:    r.legacyHistoryForGroup,
 		PeerRecords:      r.peerRecordsForGroup,
@@ -368,6 +371,21 @@ func (r *groupRuntime) groupFor(groupID entmoot.GroupID) (*membership.Group, boo
 		return nil, false
 	}
 	return session.group, true
+}
+
+// unready reports whether groupFor may miss a group this node has: until
+// markLoaded, and once the runtime closes.
+func (r *groupRuntime) unready() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return !r.loaded || r.closed
+}
+
+// markLoaded says that the groups this node has at its start are added.
+func (r *groupRuntime) markLoaded() {
+	r.mu.Lock()
+	r.loaded = true
+	r.mu.Unlock()
 }
 
 // gossipMembershipRecord forwards a record this node accepted from a peer to

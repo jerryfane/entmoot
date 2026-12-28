@@ -139,7 +139,7 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 		// nothing about who else is in the group. That record is verifiable,
 		// so it can act on it; the error code alone is not, and no node may
 		// evict itself on a peer's unproven word.
-		response.Error = SyncUnauthorized
+		response.Error = refusalCode(err)
 		if proof, found := s.removalRecordFor(stream, request.GroupID); found {
 			response.Error = SyncNotMember
 			response.Records = proof
@@ -148,8 +148,8 @@ func (s *SyncServer) handleMembership(stream network.Stream) {
 		return
 	}
 	group, ok := s.Group(request.GroupID)
-	if !ok {
-		response.Error = SyncUnauthorized
+	if !ok { // gone since authorize found it
+		response.Error = SyncInternal
 		s.writeMembership(stream, response)
 		return
 	}
@@ -873,13 +873,13 @@ func (s *SyncServer) handleMembershipPush(stream network.Stream) {
 		return
 	}
 	if err := s.authorize(stream, request.GroupID, request.Capability, MembershipPushProtocol); err != nil {
-		response.Error = SyncUnauthorized
+		response.Error = refusalCode(err)
 		s.writePush(stream, response)
 		return
 	}
 	group, ok := s.Group(request.GroupID)
-	if !ok {
-		response.Error = SyncUnauthorized
+	if !ok { // gone since authorize found it
+		response.Error = SyncInternal
 		s.writePush(stream, response)
 		return
 	}
