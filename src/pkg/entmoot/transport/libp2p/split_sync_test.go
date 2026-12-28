@@ -1,0 +1,145 @@
+package libp2ptransport
+
+import (
+	"testing"
+	"time"
+
+	"entmoot/pkg/entmoot/keystore"
+	"entmoot/pkg/entmoot/membership"
+)
+
+func mustSignCheckpoints(t *testing.T, group *membership.Group, by *keystore.Identity, count int) {
+	t.Helper()
+	for range count {
+		if _, signed, err := group.SignCheckpoint(by, true); err != nil || !signed {
+			t.Fatalf("sign checkpoint: signed=%t err=%v", signed, err)
+		}
+	}
+}
+
+// A peer serves only checkpoints above the caller's sequence, so a node on a
+// branch of its own must ask from where the two branches part.
+func TestPullFindsBackFromABranchOfItsOwn(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		shared, own, theirs   int
+		ownDatedLater, follow bool
+	}{
+		{name: "one checkpoint each", own: 1, theirs: 1, follow: true},
+		{name: "same length", shared: 2, own: 3, theirs: 3, follow: true},
+		{name: "the group is further", shared: 1, own: 2, theirs: 5, follow: true},
+		{name: "the group is several pages further", own: 1, theirs: 2*maxMembershipCheckpoints + 3, follow: true},
+		{name: "a long branch of its own", shared: 1, own: 11, theirs: 12, follow: true},
+		{name: "its own is later", shared: 1, own: 2, theirs: 2, ownDatedLater: true},
+		{name: "its own is further", shared: 1, own: 4, theirs: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newMembershipSyncPair(t)
+			client := p.adoptClient(t)
+			mustSignCheckpoints(t, p.group, p.founder, tc.shared)
+			for _, cp := range p.group.CheckpointsSince(0) {
+				if _, err := client.ApplyCheckpoint(cp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if client.Canonical().ID != p.group.Canonical().ID {
+				t.Fatal("fixture: the two do not start together")
+			}
+			// A checkpoint is dated at the newest record it folds in, so the
+			// side that admits somebody has the later one.
+			later, joiner := p.group, mustIdentity(t)
+			if tc.ownDatedLater {
+				later = client
+			}
+			time.Sleep(20 * time.Millisecond)
+			if _, err := later.SignRecord(joiner, membership.Record{Kind: membership.KindJoin}); err != nil {
+				t.Fatal(err)
+			}
+			mustSignCheckpoints(t, client, p.founder, tc.own)
+			mustSignCheckpoints(t, p.group, p.founder, tc.theirs)
+			want := client.Canonical()
+			if tc.follow {
+				want = p.group.Canonical()
+			}
+
+			_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+			if err != nil || !complete {
+				t.Fatalf("pull: complete %t, %v", complete, err)
+			}
+			if got := client.Canonical(); got.ID != want.ID {
+				t.Fatalf("at checkpoint %d %s, want %d %s", got.Sequence, got.ID, want.Sequence, want.ID)
+			}
+		})
+	}
+}
+
+// A node whose own checkpoint covered a join that the group's branch does not
+// must take that join after it moved over, in the same pull.
+func TestPullTakesTheRecordsOfTheBranchItMovedTo(t *testing.T) {
+	p := newMembershipSyncPair(t)
+	client := p.adoptClient(t)
+	mustSignCheckpoints(t, p.group, p.founder, 2)
+	time.Sleep(20 * time.Millisecond)
+	pending, folded := mustIdentity(t), mustIdentity(t)
+	if _, err := p.group.SignRecord(pending, membership.Record{Kind: membership.KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, err := client.SignRecord(folded, membership.Record{Kind: membership.KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	mustSignCheckpoints(t, client, p.founder, 1)
+	if client.Canonical().Timestamp <= p.group.Canonical().Timestamp {
+		t.Fatal("fixture: the node's own checkpoint does not cover the join")
+	}
+
+	if _, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err != nil || !complete {
+		t.Fatalf("pull: complete %t, %v", complete, err)
+	}
+	if client.Canonical().ID != p.group.Canonical().ID {
+		t.Fatal("the node did not move to the group's branch")
+	}
+	if !client.IsMemberID(*mustNode(t, pending).MemberID) {
+		t.Fatal("the join that only counts on the group's branch is missing")
+	}
+}
+
+// A peer on a branch this node must refuse is not a peer that failed: the
+// founder's daemon seals only after pulls that did not fail.
+func TestPullFromARefusedBranchDoesNotFail(t *testing.T) {
+	removed := mustIdentity(t)
+	p := newMembershipSyncPair(t, removed)
+	policy := p.group.State().Policy
+	policy.Admins = append(policy.Admins, p.clientMemberID)
+	if _, err := p.group.SignRecord(p.founder, membership.Record{Kind: membership.KindPolicy, Policy: &policy}); err != nil {
+		t.Fatal(err)
+	}
+	mustSignCheckpoints(t, p.group, p.founder, 1)
+	client, err := membership.Adopt(t.TempDir(), p.group.Canonical())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	time.Sleep(20 * time.Millisecond)
+	if _, err := client.SignRecord(p.founder, membership.Record{Kind: membership.KindRemove, Subject: mustNode(t, removed)}); err != nil {
+		t.Fatal(err)
+	}
+	mustSignCheckpoints(t, client, p.founder, 1)
+	time.Sleep(20 * time.Millisecond)
+	if _, err := p.group.SignRecord(mustIdentity(t), membership.Record{Kind: membership.KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	mustSignCheckpoints(t, p.group, p.member, 1) // without the removal
+	own, theirs := client.Canonical(), p.group.Canonical()
+	if own.Sequence != theirs.Sequence || own.Timestamp >= theirs.Timestamp {
+		t.Fatal("fixture: the refused checkpoint would not win if it were accepted")
+	}
+
+	_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+	if err != nil || !complete {
+		t.Fatalf("pull: complete %t, %v", complete, err)
+	}
+	if client.Canonical().ID != own.ID || client.HasCheckpoint(theirs.ID) {
+		t.Fatal("the node took a checkpoint that drops the founder's removal")
+	}
+}

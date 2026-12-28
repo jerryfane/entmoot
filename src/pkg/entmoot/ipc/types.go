@@ -392,7 +392,7 @@ type InfoResp struct {
 	Addresses []string `json:"addresses,omitempty"`
 	// ListenAddresses are the multiaddrs the node's sockets are bound to, which
 	// Addresses does not show when others are announced. Empty when
-	// InfoResp.Running is false.
+	// InfoResp.Running is false, and for a relay-only node, which has none.
 	ListenAddresses []string    `json:"listen_addresses,omitempty"`
 	DataDir         string      `json:"data_dir"`
 	Groups          []GroupInfo `json:"groups"`

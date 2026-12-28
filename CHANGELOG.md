@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version refuse these checkpoints until they are updated. If the new identity
   was still a member or banned at the last checkpoint, the founder must sign the
   next one.
+- A node that is on another checkpoint than the rest of its group, for example
+  because the others refused the one it signed, finds back to the group when it
+  synchronizes. Before, it was never offered the checkpoint the others had
+  chosen. Only the node itself needs the update.
 
 ## [1.5.130] - 2026-12-28
 
