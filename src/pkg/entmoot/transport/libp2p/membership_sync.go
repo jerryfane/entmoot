@@ -449,8 +449,8 @@ func followBranch(ctx context.Context, h host.Host, remote peer.AddrInfo, group 
 			if err == nil && cp.Sequence > next.Sequence {
 				next = membership.CheckpointRef{ID: cp.ID, Sequence: cp.Sequence}
 			}
-			if err != nil && failed == nil && !errors.Is(err, entmoot.ErrRosterReject) && !errors.Is(err, entmoot.ErrSigInvalid) {
-				failed = err // not refused: this node could not store it
+			if err != nil && failed == nil && !membership.IsRefusal(err) {
+				failed = err
 			}
 		}); err != nil {
 			return adopted, false, err
@@ -517,6 +517,9 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 	if group == nil {
 		return 0, 0, false, errors.New("libp2p: membership pull requires a local group")
 	}
+	if err := group.Settle(); err != nil {
+		return 0, 0, false, err
+	}
 	var firstErr error
 	var cursorTimestamp int64
 	var cursorID entmoot.RosterEntryID
@@ -532,8 +535,8 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		before := group.Canonical().ID
 		var adopted int
 		adopted, branchRead, branchErr = followBranch(ctx, h, remote, group, capability, response.CanonicalSequence)
-		if branchErr != nil && firstErr == nil && group.HasCheckpoint(response.Canonical) {
-			firstErr = branchErr // it has the checkpoint, but could not move to it
+		if err := group.Settle(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 		checkpoints += adopted
 		cursorTimestamp, cursorID = 0, entmoot.RosterEntryID{}

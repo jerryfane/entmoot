@@ -155,6 +155,99 @@ func TestPullIsNotCompleteUntilTheOtherBranchIsRead(t *testing.T) {
 	})
 }
 
+// A checkpoint is stored before the move to it. If only the move fails, the node
+// holds a checkpoint that nobody offers it again, so it must retry by itself.
+func TestFailedMoveToTheOtherBranchIsRetried(t *testing.T) {
+	for _, next := range []string{"pull", "sign"} {
+		t.Run(next, func(t *testing.T) {
+			p := newMembershipSyncPair(t)
+			dir := t.TempDir()
+			client, err := membership.Adopt(dir, p.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			mustSignCheckpoints(t, client, p.founder, 1)
+			time.Sleep(20 * time.Millisecond)
+			if _, err := p.group.SignRecord(mustIdentity(t), membership.Record{Kind: membership.KindJoin}); err != nil {
+				t.Fatal(err)
+			}
+			mustSignCheckpoints(t, p.group, p.founder, 1)
+			theirs := p.group.Canonical().ID
+			db, err := sql.Open("sqlite", filepath.Join(dir, "groups", p.groupID.DirName(), "membership.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if _, err := db.Exec(`CREATE TRIGGER no_move BEFORE UPDATE OF canonical_id ON membership_meta
+				BEGIN SELECT RAISE(ABORT, 'no move'); END;`); err != nil {
+				t.Fatal(err)
+			}
+
+			for pull := range 2 {
+				if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil {
+					t.Fatalf("pull %d reports no error", pull+1)
+				}
+			}
+			if !client.HasCheckpoint(theirs) || client.Canonical().ID == theirs {
+				t.Fatal("fixture: the node should hold the checkpoint and not be on it")
+			}
+			if _, err := db.Exec("DROP TRIGGER no_move"); err != nil {
+				t.Fatal(err)
+			}
+			if next == "sign" {
+				signed, ok, err := client.SignCheckpoint(p.founder, true)
+				if err != nil || !ok || signed.Previous != theirs {
+					t.Fatalf("signed %t on %s, %v; want on %s", ok, signed.Previous, err, theirs)
+				}
+				return
+			}
+			if _, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err != nil || !complete {
+				t.Fatalf("next pull: complete %t, %v", complete, err)
+			}
+			if client.Canonical().ID != theirs {
+				t.Fatal("the node did not move to the group's branch")
+			}
+		})
+	}
+}
+
+// The peer's branch may grow while it is read in. If a request for the rest
+// fails and the same pull then gets it anyway, the pull did not fail.
+func TestLookupErrorIsForgottenOnceTheBranchIsRead(t *testing.T) {
+	p := newMembershipSyncPair(t)
+	client := p.adoptClient(t)
+	mustSignCheckpoints(t, client, p.founder, 1)
+	time.Sleep(20 * time.Millisecond)
+	if _, err := p.group.SignRecord(mustIdentity(t), membership.Record{Kind: membership.KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	mustSignCheckpoints(t, p.group, p.founder, 1)
+	var asked atomic.Int64
+	p.serverHost.SetStreamHandler(MembershipProtocol, func(stream network.Stream) {
+		switch asked.Add(1) {
+		case 2:
+			for range maxMembershipCheckpoints + 1 {
+				if _, _, err := p.group.SignCheckpoint(p.founder, true); err != nil {
+					t.Errorf("fixture: %v", err)
+				}
+			}
+		case 3:
+			_ = stream.Reset()
+			return
+		}
+		p.server.handleMembership(stream)
+	})
+
+	_, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID)
+	if asked.Load() < 4 {
+		t.Fatalf("fixture: asked %d times", asked.Load())
+	}
+	if err != nil || !complete || client.Canonical().ID != p.group.Canonical().ID {
+		t.Fatalf("pull: complete %t, %v, moved %t", complete, err, client.Canonical().ID == p.group.Canonical().ID)
+	}
+}
+
 // A branch longer than one pull reads: every pull must go on where the last one
 // stopped, also when the peer serves this node's own branch along with it.
 func TestPullsReadInALongBranch(t *testing.T) {
