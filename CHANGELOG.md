@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.134] - 2026-12-29
+
 ### Fixed
 
 - A node announces live messages to every browser that follows the whole group,
