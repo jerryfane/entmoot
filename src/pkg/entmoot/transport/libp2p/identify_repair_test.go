@@ -266,7 +266,7 @@ func TestUnidentifiedFeedBrowserKeepsItsConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer node.Close()
-	router, err := NewLiveRouter(ctx, node)
+	router, err := NewLiveRouter(ctx, node, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

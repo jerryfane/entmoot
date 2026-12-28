@@ -219,7 +219,13 @@ func (r *LiveRouter) handleFeed(stream network.Stream) {
 		refuse(SyncMalformed)
 		return
 	}
+	// Asked on both sides of the lookup, as in SyncServer.authorize.
+	unready := r.unready != nil && r.unready()
 	group := r.liveGroup(request.GroupID)
+	if group == nil && (unready || r.unready != nil && r.unready()) {
+		refuse(SyncInternal)
+		return
+	}
 	if group == nil || !peerIsMember(r.host, group.cfg.Group, remote) {
 		refuse(SyncUnauthorized)
 		return

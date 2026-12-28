@@ -91,6 +91,9 @@ type LiveRouter struct {
 	cancel     context.CancelFunc
 	closeOnce  sync.Once
 
+	// unready is the SyncServer.Unready of a feed's group lookup. Optional.
+	unready func() bool
+
 	// groups are the live groups a feed may follow.
 	groupsMu sync.RWMutex
 	groups   map[entmoot.GroupID]*LiveGroup
@@ -135,7 +138,9 @@ func GroupTopic(groupID entmoot.GroupID) string {
 	return "/entmoot/group/2/" + base64.RawURLEncoding.EncodeToString(hash.Sum(nil))
 }
 
-func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
+// NewLiveRouter installs live delivery on h. unready reports whether the node
+// may not have added, or already closed, a group it has; nil means never.
+func NewLiveRouter(ctx context.Context, h host.Host, unready func() bool) (*LiveRouter, error) {
 	if h == nil {
 		return nil, errors.New("libp2p: host is required for live delivery")
 	}
@@ -165,7 +170,7 @@ func NewLiveRouter(ctx context.Context, h host.Host) (*LiveRouter, error) {
 		cancel()
 		return nil, fmt.Errorf("libp2p: create GossipSub: %w", err)
 	}
-	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: stale, stats: stats, cancel: cancel, groups: make(map[entmoot.GroupID]*LiveGroup)}
+	router := &LiveRouter{host: h, pubsub: ps, filter: filter, staleConns: stale, stats: stats, cancel: cancel, unready: unready, groups: make(map[entmoot.GroupID]*LiveGroup)}
 	h.SetStreamHandler(FeedProtocol, router.handleFeed)
 	go router.resyncLoop(routerCtx, resyncInterval, identifyGrace)
 	go router.checkDialedConnsLoop(routerCtx, dialedConnCheckInterval, dialedConnAnswerTimeout)
@@ -225,7 +230,7 @@ func (r *LiveRouter) AddGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, 
 // NewLiveGroup is a single-group convenience used by focused callers and
 // tests. Multi-group runtimes must create one LiveRouter and call AddGroup.
 func NewLiveGroup(ctx context.Context, cfg LiveConfig) (*LiveGroup, error) {
-	router, err := NewLiveRouter(ctx, cfg.Host)
+	router, err := NewLiveRouter(ctx, cfg.Host, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -14,6 +15,13 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	libp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"entmoot/pkg/entmoot"
+	"entmoot/pkg/entmoot/keystore"
+	"entmoot/pkg/entmoot/transport/libp2p"
 )
 
 // An operator whose daemon is already serving creates another group and
@@ -153,5 +161,91 @@ func TestGroupCreateWhileServingActivatesGroup(t *testing.T) {
 	// Each create says what it did about the daemon.
 	if first.DaemonActivation != "daemon_not_running" || second.DaemonActivation != "activated" {
 		t.Fatalf("daemon_activation without/with a running daemon: %q/%q, want daemon_not_running/activated", first.DaemonActivation, second.DaemonActivation)
+	}
+
+	// `join --serve` into a third group serves the second one as well, and
+	// once it runs it refuses only those who are no member (#463, #464).
+	third := createGroup("third")
+	if err := os.WriteFile(invite, []byte(mustRun("founder", "invite", "create", "-group", third.GroupID,
+		"-target-pubkey", joiner.EntmootPubKey, "-bootstrap", bootstrap, "-no-fallback-peers")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	joinLogPath := filepath.Join(dir, "join-serve.log")
+	joinLog, err := os.Create(joinLogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joinServe := command("joiner", "join", "--serve", invite)
+	joinServe.Stdout, joinServe.Stderr = joinLog, joinLog
+	if err := joinServe.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = joinLog.Close()
+	t.Cleanup(func() {
+		_ = joinServe.Process.Signal(syscall.SIGTERM)
+		_ = joinServe.Wait()
+	})
+	var serving struct {
+		Event     string            `json:"event"`
+		GroupIDs  []entmoot.GroupID `json:"group_ids"`
+		Addresses []string          `json:"addresses"`
+	}
+	for deadline := time.Now().Add(30 * time.Second); serving.Event == ""; time.Sleep(200 * time.Millisecond) {
+		raw, _ := os.ReadFile(joinLogPath)
+		if time.Now().After(deadline) {
+			t.Fatalf("join --serve never started:\n%s", raw)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &serving) == nil && serving.Event != "" {
+				break
+			}
+		}
+	}
+	if len(serving.GroupIDs) != 1 || serving.GroupIDs[0].String() != third.GroupID {
+		t.Fatalf("join --serve reports groups %v, want %s", serving.GroupIDs, third.GroupID)
+	}
+	if len(serving.Addresses) == 0 {
+		t.Fatal("join --serve reports no address")
+	}
+	address, err := peer.AddrInfoFromString(serving.Addresses[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondID, err := decodeGroupID(second.GroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The joiner never joined the first group.
+	firstID, err := decodeGroupID(first.GroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	founderIdentity, err := keystore.Load(filepath.Join(dir, "founder", "identity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stranger, _ := mustDaemonIdentity(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, asker := range []struct {
+		name     string
+		identity *keystore.Identity
+		groupID  entmoot.GroupID
+		want     libp2ptransport.SyncErrorCode
+	}{
+		{"a member of the group joined before", founderIdentity, secondID, ""},
+		{"a stranger to the group joined before", stranger, secondID, libp2ptransport.SyncUnauthorized},
+		{"a caller asking for a group the node does not have", founderIdentity, firstID, libp2ptransport.SyncUnauthorized},
+	} {
+		client, _, err := libp2ptransport.NewHost(ctx, asker.identity, libp2p.NoListenAddrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := libp2ptransport.RequestMembership(ctx, client, *address,
+			libp2ptransport.MembershipSyncRequest{Version: 1, RequestID: "standing", GroupID: asker.groupID})
+		_ = client.Close()
+		if response.Error != asker.want || err != nil && response.Error == "" {
+			t.Errorf("%s got %q (%v), want %q", asker.name, response.Error, err, asker.want)
+		}
 	}
 }

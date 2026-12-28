@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -15,23 +16,26 @@ import (
 	"entmoot/pkg/entmoot/transport/libp2p"
 )
 
-// A node answers requests before it has loaded its groups. It must not tell a
-// member of one that it is not a member: a browser stops for good on that.
-func TestMemberIsNotRefusedWhileGroupsLoad(t *testing.T) {
+// A node answers requests before it has loaded its groups, and while it closes
+// them. It must not tell a member of one that it is not a member: a browser
+// stops for good on that.
+func TestMemberIsNotRefusedWhileGroupsLoadOrClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	gid, root := daemonTestGroupID(0xac), t.TempDir()
+	gid, other, root := daemonTestGroupID(0xac), daemonTestGroupID(0xad), t.TempDir()
 	founder, _ := mustDaemonIdentity(t)
 	member, _ := mustDaemonIdentity(t)
 	stranger, _ := mustDaemonIdentity(t)
 	policy := membership.DefaultPolicy()
 	policy.JoinRule = membership.JoinRuleOpen
-	mustCreateGroup(t, root, gid, founder, policy)
-	group := mustOpenGroup(t, root, gid)
-	if _, err := group.SignRecord(member, membership.Record{Kind: membership.KindJoin}); err != nil {
-		t.Fatal(err)
+	for _, id := range []entmoot.GroupID{gid, other} {
+		mustCreateGroup(t, root, id, founder, policy)
+		group := mustOpenGroup(t, root, id)
+		if _, err := group.SignRecord(member, membership.Record{Kind: membership.KindJoin}); err != nil {
+			t.Fatal(err)
+		}
+		mustCloseGroup(t, group)
 	}
-	mustCloseGroup(t, group)
 
 	node, binding, err := libp2ptransport.NewHost(ctx, founder, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	if err != nil {
@@ -65,21 +69,76 @@ func TestMemberIsNotRefusedWhileGroupsLoad(t *testing.T) {
 		}
 		return response.Error
 	}
-
-	if code := ask(member, gid); code != libp2ptransport.SyncInternal {
-		t.Fatalf("while the groups load, a member got %q", code)
+	askFeed := func(identity *keystore.Identity, gid entmoot.GroupID) libp2ptransport.SyncErrorCode {
+		t.Helper()
+		client, _, err := libp2ptransport.NewHost(ctx, identity, libp2p.NoListenAddrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if err := client.Connect(ctx, peer.AddrInfo{ID: node.ID(), Addrs: node.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+		stream, err := client.NewStream(ctx, node.ID(), libp2ptransport.FeedProtocol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Reset()
+		_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := json.NewEncoder(stream).Encode(libp2ptransport.FeedRequest{Version: 1, GroupID: gid, Topics: []string{"a"}}); err != nil {
+			t.Fatal(err)
+		}
+		var frame libp2ptransport.FeedFrame
+		if err := json.NewDecoder(stream).Decode(&frame); err != nil {
+			t.Fatal(err)
+		}
+		return frame.Error
 	}
-	if _, _, err := runtime.AddLocalGroup(ctx, gid); err != nil {
-		t.Fatal(err)
+
+	doors := map[string]func(*keystore.Identity, entmoot.GroupID) libp2ptransport.SyncErrorCode{"membership": ask, "feed": askFeed}
+	for door, ask := range doors {
+		if code := ask(member, gid); code != libp2ptransport.SyncInternal {
+			t.Errorf("%s: while the groups load, a member got %q", door, code)
+		}
+	}
+	for _, id := range []entmoot.GroupID{gid, other} {
+		if _, _, err := runtime.AddLocalGroup(ctx, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 	runtime.markLoaded()
-	if code := ask(member, gid); code != "" {
-		t.Fatalf("a member got %q", code)
+	for door, ask := range doors {
+		if code := ask(member, gid); code != "" {
+			t.Errorf("%s: a member got %q", door, code)
+		}
+		if code := ask(stranger, gid); code != libp2ptransport.SyncUnauthorized {
+			t.Errorf("%s: a stranger got %q", door, code)
+		}
+		if code := ask(member, daemonTestGroupID(0x11)); code != libp2ptransport.SyncUnauthorized {
+			t.Errorf("%s: for a group the node does not have, %q", door, code)
+		}
 	}
-	if code := ask(stranger, gid); code != libp2ptransport.SyncUnauthorized {
-		t.Fatalf("a stranger got %q", code)
+
+	// Close cancels one session after the other. At the second, the first
+	// group is gone from the feeds and the host still answers.
+	closing := 0
+	for _, id := range []entmoot.GroupID{gid, other} {
+		session, _ := runtime.Get(id)
+		cancelSession := session.cancel
+		session.cancel = func() {
+			closing++
+			for door, ask := range doors {
+				for _, asked := range []entmoot.GroupID{gid, other} {
+					if code := ask(member, asked); code == libp2ptransport.SyncUnauthorized {
+						t.Errorf("%s: while the node closes, a member got %q", door, code)
+					}
+				}
+			}
+			cancelSession()
+		}
 	}
-	if code := ask(member, daemonTestGroupID(0x11)); code != libp2ptransport.SyncUnauthorized {
-		t.Fatalf("for a group the node does not have, %q", code)
+	runtime.Close()
+	if closing != 2 {
+		t.Fatalf("asked while %d of 2 groups closed", closing)
 	}
 }

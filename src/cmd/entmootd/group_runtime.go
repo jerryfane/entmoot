@@ -313,11 +313,6 @@ func newGroupRuntime(cfg groupRuntimeConfig) (*groupRuntime, error) {
 		_ = invites.Close()
 		return nil, err
 	}
-	liveRouter, err := libp2ptransport.NewLiveRouter(context.Background(), cfg.Host)
-	if err != nil {
-		_ = invites.Close()
-		return nil, err
-	}
 	r := &groupRuntime{
 		identity:         cfg.Identity,
 		dataDir:          cfg.DataDir,
@@ -332,13 +327,17 @@ func newGroupRuntime(cfg groupRuntimeConfig) (*groupRuntime, error) {
 		policyStore:      policyStore,
 		profiles:         cfg.Profiles,
 		invites:          invites,
-		liveRouter:       liveRouter,
 		sessions:         make(map[entmoot.GroupID]*groupSession),
 		pullTimeout:      membershipPullTimeout,
 		roundTimeout:     membershipRoundTimeout,
 		closedMemberWait: closedMemberWait,
 		joining:          make(map[entmoot.GroupID]chan struct{}),
 		policyEnforcers:  make(map[entmoot.GroupID]*groupPolicyEnforcer),
+	}
+	r.liveRouter, err = libp2ptransport.NewLiveRouter(context.Background(), cfg.Host, r.unready)
+	if err != nil {
+		_ = invites.Close()
+		return nil, err
 	}
 	syncServer := &libp2ptransport.SyncServer{
 		Host:             cfg.Host,
@@ -351,7 +350,7 @@ func newGroupRuntime(cfg groupRuntimeConfig) (*groupRuntime, error) {
 	}
 	if err := syncServer.Install(); err != nil {
 		_ = invites.Close()
-		_ = liveRouter.Close()
+		_ = r.liveRouter.Close()
 		return nil, err
 	}
 	return r, nil

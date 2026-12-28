@@ -89,6 +89,7 @@ func cmdJoin(gf *globalFlags, args []string) int {
 		command:       "join",
 		event:         "joined",
 		exitAfterLoad: !*serveAfterJoin,
+		serveJoined:   *serveAfterJoin,
 		loadGroups: func(ctx context.Context, runtime *groupRuntime, loadCtx groupDaemonLoadContext) (int, error) {
 			for _, input := range inputs {
 				capability, code, err := resolveJoinInput(ctx, input, loadCtx)
@@ -228,6 +229,9 @@ type groupDaemonOptions struct {
 	event         string
 	exitAfterLoad bool
 	loadGroups    func(context.Context, *groupRuntime, groupDaemonLoadContext) (int, error)
+	// serveJoined also serves every group joined before, after loadGroups. The
+	// event names only the groups loadGroups added.
+	serveJoined bool
 }
 
 type groupDaemonLoadContext struct {
@@ -445,10 +449,15 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 		fmt.Fprintf(os.Stderr, "%s: no group loader configured\n", opts.command)
 		return exitInvalidArgument
 	}
-	if code, err := opts.loadGroups(rootCtx, runtime, groupDaemonLoadContext{
+	code, err := opts.loadGroups(rootCtx, runtime, groupDaemonLoadContext{
 		identity:      s.identity,
 		metadataStore: espState,
-	}); err != nil {
+	})
+	groups := runtime.ActiveGroupIDs()
+	if err == nil && opts.serveJoined {
+		code, err = loadJoinedGroups(rootCtx, runtime)
+	}
+	if err != nil {
 		if code == exitInvalidArgument || code == exitNotMember || code == exitGroupNotFound {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", opts.command, err)
 		} else {
@@ -457,15 +466,16 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 		runtime.Close()
 		return code
 	}
-	runtime.markLoaded()
-	if runtime.Count() == 0 {
+	if !opts.exitAfterLoad {
+		runtime.markLoaded()
+	}
+	if len(groups) == 0 {
 		runtime.Close()
 		fmt.Fprintf(os.Stderr, "%s: no active groups\n", opts.command)
 		return exitGroupNotFound
 	}
 
 	if opts.exitAfterLoad {
-		groups := runtime.ActiveGroupIDs()
 		members := groupRuntimeMemberCount(runtime, groups)
 		joinedEvent := groupDaemonEvent(opts.event, gf, listenPort, runtime.Addresses(), groups, members, buildJoinHealthSummary(rootCtx, runtime, rawStore, s.identity.PublicKey), sockPath)
 		if data, err := json.Marshal(joinedEvent); err == nil {
@@ -509,7 +519,6 @@ func runGroupDaemon(gf *globalFlags, opts groupDaemonOptions) int {
 	}()
 
 	// Emit the one-line "joined" event on stdout.
-	groups := runtime.ActiveGroupIDs()
 	members := groupRuntimeMemberCount(runtime, groups)
 	joinedEvent := groupDaemonEvent(opts.event, gf, listenPort, runtime.Addresses(), groups, members, buildJoinHealthSummary(rootCtx, runtime, rawStore, s.identity.PublicKey), sockPath)
 	if data, err := json.Marshal(joinedEvent); err == nil {
