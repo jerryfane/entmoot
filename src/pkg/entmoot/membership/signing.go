@@ -397,6 +397,9 @@ func VerifyCheckpoint(cp Checkpoint) error {
 	if err := verifyFounderDeparture(cp); err != nil {
 		return err
 	}
+	if err := verifyFounderPolicy(cp); err != nil {
+		return err
+	}
 	if err := sortedUnique("banned member ids", len(cp.Banned), func(i int) []byte { return cp.Banned[i][:] }); err != nil {
 		return err
 	}

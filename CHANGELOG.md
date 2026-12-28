@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   moved to a new identity. Before, every later checkpoint was refused, so old
   records stayed and a revoked invite never became final. Nodes on an older
   version refuse these checkpoints until they are updated.
+- A delegated admin can no longer change the group's policy with a checkpoint,
+  for example to add admins or to open the group. Such a checkpoint must carry
+  the founder's own signed policy. Update all nodes of a group with delegated
+  admins together: older nodes refuse the new checkpoints, and updated nodes
+  refuse a policy change in a checkpoint that an older node signed for an admin.
 
 ## [1.5.130] - 2026-12-28
 

@@ -2,6 +2,7 @@ package membership
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -63,6 +64,8 @@ type Group struct {
 	// a window a checkpoint closed, which is what verifying a departed
 	// member's old messages needs.
 	history map[entmoot.RosterEntryID]Record
+	// retired lists history sorted by time (see retireLocked).
+	retired []retiredRecord
 	// windows holds the signed windows, by the checkpoint that ends each.
 	windows map[entmoot.RosterEntryID]SignedWindow
 	// verified is what Open found, until ClaimWriter saves it: a command that
@@ -321,9 +324,7 @@ func newGroup(dir string, groupID entmoot.GroupID, db *sql.DB) (*Group, error) {
 	for _, rec := range stored.records {
 		g.records[rec.ID] = rec
 	}
-	for _, rec := range stored.history {
-		g.history[rec.ID] = rec
-	}
+	g.retireLocked(stored.history)
 	for _, window := range stored.windows {
 		// Dropped when it does not verify, or when the checkpoints it lies
 		// between are gone; it can be asked for again.
@@ -1619,6 +1620,9 @@ func (g *Group) verifyCheckpointAuthorityLocked(cp, previous Checkpoint) error {
 		founder != mustMemberID(previous.Founder) || !bytes.Equal(cp.Founder.EntmootPubKey, previous.Founder.EntmootPubKey) {
 		return fmt.Errorf("%w: checkpoint changes the group's founder", entmoot.ErrRosterReject)
 	}
+	if err := verifyPolicyFromFounder(cp, previous); err != nil {
+		return err
+	}
 	return verifyFounderDeparted(cp, previous)
 }
 
@@ -1644,10 +1648,9 @@ func (g *Group) verifyCheckpointAuthorityLocked(cp, previous Checkpoint) error {
 // every node. Each founder record is judged by its own effect, so an admin's
 // checkpoint that merely lacks members' records is still adopted:
 //
-//   - a policy record by whether it leaves the signer an admin: the newest
-//     one held for the window decides, and the sealed policy is not compared,
-//     because a node holding only some of the founder's policy changes would
-//     otherwise refuse the founder's own current policy;
+//   - a policy record by whether the checkpoint seals the newest one, counting
+//     the one the checkpoint carries: a node holding only some of the
+//     founder's policy changes then accepts the founder's current policy;
 //   - a removal or unban by the subject's membership and ban;
 //   - a revocation by whether the sealed state revokes the invite.
 //
@@ -1657,8 +1660,9 @@ func (g *Group) verifyCheckpointAuthorityLocked(cp, previous Checkpoint) error {
 // admin had honestly not received yet is refused the same way; the founder's
 // daemon seals such changes itself (see SealDue).
 
-// windowProjection is the state this node's own window records project from a
-// checkpoint's predecessor, with the founder-signed records among them.
+// windowProjection is the state this node's own window records, and the policy
+// record the checkpoint carries, project from the checkpoint's predecessor,
+// with the founder-signed records this node holds.
 type windowProjection struct {
 	state   State
 	founder []Record
@@ -1670,20 +1674,23 @@ type windowProjection struct {
 func (g *Group) projectWindowLocked(cp, previous Checkpoint) (windowProjection, bool) {
 	founderID, founderErr := entmoot.ResolvedMemberID(previous.Founder)
 	var relevant, founderRecords []Record
-	for _, held := range []map[entmoot.RosterEntryID]Record{g.records, g.history} {
-		for _, rec := range held {
-			if rec.Timestamp < previous.Timestamp || rec.Timestamp > cp.Timestamp {
-				continue
-			}
+	relevant = g.retiredBetweenLocked(previous.Timestamp, cp.Timestamp)
+	for _, rec := range g.records {
+		if rec.Timestamp >= previous.Timestamp && rec.Timestamp <= cp.Timestamp {
 			relevant = append(relevant, rec)
-			if actor, err := rec.ActorMemberID(); err == nil && founderErr == nil && actor == founderID &&
-				bytes.Equal(rec.Actor.EntmootPubKey, previous.Founder.EntmootPubKey) {
-				founderRecords = append(founderRecords, rec)
-			}
 		}
 	}
 	if len(relevant) == 0 {
 		return windowProjection{}, false
+	}
+	for _, rec := range relevant {
+		if actor, err := rec.ActorMemberID(); err == nil && founderErr == nil && actor == founderID &&
+			bytes.Equal(rec.Actor.EntmootPubKey, previous.Founder.EntmootPubKey) {
+			founderRecords = append(founderRecords, rec)
+		}
+	}
+	if cp.FounderPolicy != nil {
+		relevant = append(relevant, *cp.FounderPolicy)
 	}
 	projected, _ := Project(previous, relevant)
 	return windowProjection{state: projected, founder: founderRecords}, true
@@ -1699,21 +1706,11 @@ func (g *Group) verifyFounderRecordsKeptLocked(cp Checkpoint, window windowProje
 	signer := mustMemberID(cp.Signer)
 	sealed := stateFrom(cp)
 	local := window.state
-	var newestPolicy *Record
-	for i, rec := range window.founder {
-		if rec.Kind == KindPolicy && (newestPolicy == nil || rec.Timestamp > newestPolicy.Timestamp ||
-			(rec.Timestamp == newestPolicy.Timestamp && bytes.Compare(rec.ID[:], newestPolicy.ID[:]) > 0)) {
-			newestPolicy = &window.founder[i]
-		}
-	}
 	for _, rec := range window.founder {
 		kept := true
 		switch rec.Kind {
 		case KindPolicy:
-			if rec.ID != newestPolicy.ID || rec.Policy == nil {
-				continue
-			}
-			kept = slices.Contains(rec.Policy.Admins, signer)
+			kept = samePolicy(local.Policy, sealed.Policy)
 		case KindRemove, KindUnban:
 			subject, err := rec.SubjectMemberID()
 			if err != nil {
@@ -1974,12 +1971,15 @@ func (g *Group) settleCanonicalLocked() error {
 		delete(g.checkpoints, id)
 	}
 	if retireBefore > 0 {
+		var retired []Record
 		for id, rec := range g.records {
 			if rec.Timestamp <= retireBefore {
-				g.history[id] = rec
+				retired = append(retired, rec)
 				delete(g.records, id)
 			}
 		}
+		slices.SortFunc(retired, func(left, right Record) int { return cmp.Compare(left.Timestamp, right.Timestamp) })
+		g.retireLocked(retired)
 	}
 	g.reproject()
 	return nil
@@ -2270,6 +2270,9 @@ func (g *Group) signCheckpoint(identity *keystore.Identity, through int64, due f
 		if dropped, banned := founderChange(base, body); dropped || banned {
 			body.FounderDeparture = founderDeparture(base, effective)
 		}
+		// Also when the policy ends up as it was: a node that holds only an
+		// earlier change of the window could not tell otherwise.
+		body.FounderPolicy = founderPolicy(effective)
 	}
 	signed, err := SignCheckpoint(identity, signer, body)
 	if err != nil {

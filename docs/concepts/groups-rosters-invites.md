@@ -181,10 +181,11 @@ is final, the founder refuses the record as stale, and the member's node
 follows the checkpoint and logs that it differed from the records it held.
 Such a change has to be made again. The founder's own records are the
 exception for a checkpoint an admin signed: a node holding a founder record
-that demotes the signer, or a founder removal, ban, unban or invite revocation,
+that sets the policy, or a founder removal, ban, unban or invite revocation,
 refuses an admin's checkpoint that undoes it, whether the record is still
 pending or already retired, so an admin cannot seal away its own demotion or
-removal.
+removal. An admin that signs before the founder's change reached it is refused
+the same way, until the founder's next checkpoint.
 Expiry is not covered: a join dated
 inside an invite's validity window is still admitted after the invite
 expires, until a later checkpoint covers that window.
@@ -337,7 +338,12 @@ The founder-signed group policy holds:
 - `checkpoint_every`: effective records between checkpoints, default 64.
 - `admins`: the delegated-admin set, at most 16, never containing the founder.
 
-Only the founder signs a `policy` record.
+Only the founder signs a `policy` record. An admin's checkpoint that changes the
+policy must carry the founder's signed record of exactly that policy, and other
+nodes refuse it otherwise. An admin cannot sign the checkpoint that takes away
+its own authority. One limit remains: if the founder changes the policy twice
+between two checkpoints, an admin's checkpoint can use the first change and
+omit the second. Nodes that hold the second record refuse it.
 
 ## Removal, bans, and moderation
 

@@ -396,9 +396,7 @@ func applyAuthority(state *State, rec Record, actor entmoot.MemberID) bool {
 		if !isFounder {
 			return false
 		}
-		policy := rec.Policy.Clone()
-		policy.Admins = withoutFounder(SortAdmins(policy.Admins), state)
-		state.Policy = policy
+		state.Policy = policyOf(rec, actor)
 		return true
 	case KindRemove:
 		subject, err := rec.SubjectMemberID()
@@ -444,21 +442,6 @@ func applyAuthority(state *State, rec Record, actor entmoot.MemberID) bool {
 	default:
 		return false
 	}
-}
-
-func withoutFounder(admins []entmoot.MemberID, state *State) []entmoot.MemberID {
-	founder, err := entmoot.ResolvedMemberID(state.Founder)
-	if err != nil {
-		return admins
-	}
-	out := make([]entmoot.MemberID, 0, len(admins))
-	for _, admin := range admins {
-		if admin == founder {
-			continue
-		}
-		out = append(out, admin)
-	}
-	return out
 }
 
 // admitJoin decides whether one join takes effect, and applies it.
