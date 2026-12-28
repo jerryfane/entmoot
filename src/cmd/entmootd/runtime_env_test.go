@@ -265,7 +265,9 @@ func TestRuntimeDiscoveryExpandsDefaultDaemonDataDir(t *testing.T) {
 	oldProcRoot := procRoot
 	procRoot = filepath.Join(dir, "proc")
 	defer func() { procRoot = oldProcRoot }()
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	// Only the daemon has this directory. Short, because it is part of a socket
+	// path, which may have 107 bytes.
+	t.Setenv("HOME", "/h")
 
 	homeDataDir := filepath.Join(os.Getenv("HOME"), ".entmoot")
 	pidRoot := filepath.Join(procRoot, "34567")
@@ -319,7 +321,12 @@ func TestRuntimeDiscoveryIgnoresUnrelatedDaemon(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("proc runtime discovery is linux-only")
 	}
-	dir := t.TempDir()
+	// Not t.TempDir: with the test's name in it the socket path gets too long.
+	dir, err := os.MkdirTemp("", "entmoot-runtime-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	oldProcRoot := procRoot
 	procRoot = filepath.Join(dir, "proc")
 	defer func() { procRoot = oldProcRoot }()
