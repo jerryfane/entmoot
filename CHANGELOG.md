@@ -9,8 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A node on another checkpoint than its group no longer signs the next one on
-  its own branch when it could not read in the group's branch completely.
+- A node on another checkpoint than its group finds back also when the two
+  branches are long. It then reads the group's branch in over several rounds.
+- A node that could not read in the group's branch completely, or could not
+  store it, no longer counts that round as complete. It waits longer before it
+  signs the next checkpoint on its own branch.
 
 ## [1.5.131] - 2026-12-28
 
