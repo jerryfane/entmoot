@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.130] - 2026-12-28
+
 ### Fixed
 
 - `entmootd join --serve` no longer uses up the invite when a group joined before
