@@ -306,7 +306,7 @@ func applyGroupPolicyUpdateLocal(ctx context.Context, store *entpolicy.FileStore
 	if err != nil {
 		return groupPolicyReport{}, err
 	}
-	result, err := store.ApplyUpdate(ctx, update)
+	result, err := store.ApplyUpdate(ctx, update, entmoot.MessageID{})
 	if err != nil {
 		return groupPolicyReport{}, err
 	}

@@ -442,6 +442,103 @@ func TestGroupRuntimeFounderPolicyRestartReplay(t *testing.T) {
 	assertRuntimeContentPolicy(t, ctx, restarted, false, "replayed-clear")
 }
 
+// Two updates of the founder can carry the same sequence. Whatever order they
+// arrive in, and also after a restart, every node must end with the same one.
+func TestGroupRuntimeSameSequencePoliciesConverge(t *testing.T) {
+	// The replay reads messages by date, so the winner must come once before
+	// and once after the other update.
+	t.Run("winner has the earlier date", func(t *testing.T) { testSameSequencePoliciesConverge(t, -1) })
+	t.Run("winner has the later date", func(t *testing.T) { testSameSequencePoliciesConverge(t, 1) })
+}
+
+func testSameSequencePoliciesConverge(t *testing.T, winnerStepMS int64) {
+	ctx := withTestContext(t)
+	root := t.TempDir()
+	gid := daemonTestGroupID(0xbb)
+	founder, founderInfo := mustDaemonIdentity(t)
+	mustCreateGroup(t, root, gid, founder, membership.DefaultPolicy())
+	group := mustOpenGroup(t, root, gid)
+	head := group.Canonical().ID
+	mustCloseGroup(t, group)
+	p := restrictiveRuntimePolicy()
+	now := time.Now().UnixMilli()
+
+	policyMessage := func(update entpolicy.Update, timestamp int64) entmoot.Message {
+		raw, err := json.Marshal(update)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := signing.NewLocalSigner(founderInfo, founder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		message, err := signing.SignMessage(ctx, signer, entmoot.Message{
+			Version: 2, GroupID: gid, Author: founderInfo, Timestamp: timestamp,
+			RosterHead: &head, Topics: []string{entpolicy.UpdateTopic}, Content: raw,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return message
+	}
+	loser := policyMessage(entpolicy.NewUpdate(gid, nil, now, 7), now)
+	winner := loser
+	for i := int64(1); bytes.Compare(winner.ID[:], loser.ID[:]) <= 0; i++ {
+		winner = policyMessage(entpolicy.NewUpdate(gid, &p, now, 7), now+i*winnerStepMS)
+	}
+
+	for name, order := range map[string][]entmoot.Message{
+		"winner last":  {loser, winner},
+		"winner first": {winner, loser},
+	} {
+		t.Run(name, func(t *testing.T) {
+			policies, err := entpolicy.OpenFileStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			messages, err := store.OpenSQLite(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer messages.Close()
+			received := mustOpenGroup(t, root, gid)
+			defer mustCloseGroup(t, received)
+			wrapped := &policyMessageStore{MessageStore: messages, group: received, policies: policies}
+			for _, message := range order {
+				if _, err := wrapped.Put(ctx, gid, message); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, ok, err := policies.Get(ctx, gid); err != nil || !ok || got != p {
+				t.Fatalf("policy = %+v ok=%t err=%v, want the one with the higher message id", got, ok, err)
+			}
+		})
+	}
+
+	// An older version kept the update that came first and no message id.
+	messages, err := store.OpenSQLite(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range []entmoot.Message{loser, winner} {
+		if _, err := messages.Put(ctx, gid, message); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := messages.Close(); err != nil {
+		t.Fatal(err)
+	}
+	policies, err := entpolicy.OpenFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.ApplyUpdate(ctx, entpolicy.NewUpdate(gid, nil, now, 7), entmoot.MessageID{}); err != nil {
+		t.Fatal(err)
+	}
+	node := startPolicyRuntimeNode(t, ctx, root, founder, gid)
+	assertRuntimePolicy(t, ctx, node, 7, &p)
+}
+
 // A new member's first message can reach a node before its join does. The join
 // must release it at once, not at the next membership round.
 func TestJoinReleasesTheFirstMessageThatOvertookIt(t *testing.T) {
