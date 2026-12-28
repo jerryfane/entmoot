@@ -346,11 +346,16 @@ member; only the founder may remove an admin; any authority may remove itself.
 A founder that left or removed itself is no longer a member but keeps its
 authority, and the group's checkpoints go on. Only the founder can end its own
 membership: an admin's checkpoint that drops or bans the founder must carry the
-founder's signed record of it, and other nodes refuse it otherwise. One limit
-remains: if the founder leaves and rejoins between two checkpoints, an admin's
-checkpoint can use the leave and omit the rejoin. The founder then joins again,
-with a join dated after that checkpoint; if it had banned itself, it first lifts
-the ban.
+founder's signed record of it, and other nodes refuse it otherwise. That record
+is judged against the checkpoint before alone, which has two consequences:
+
+- An admin's checkpoint can use the founder's record and omit another one of the
+  same window that undid it: a rejoin after a leave, or a join or ban that kept
+  the founder from moving to that identity. The founder then joins again, with a
+  join dated after that checkpoint; if it had banned itself, it first lifts the
+  ban.
+- If the founder moves to an identity that was still a member or banned in the
+  checkpoint before, only the founder can sign the next checkpoint.
 A `remove` that bans additionally bars the subject from rejoining, and only the
 founder may `unban`.
 

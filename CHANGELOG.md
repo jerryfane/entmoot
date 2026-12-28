@@ -22,7 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A group keeps making checkpoints after its founder left, removed itself or
   moved to a new identity. Before, every later checkpoint was refused, so old
   records stayed and a revoked invite never became final. Nodes on an older
-  version refuse these checkpoints until they are updated.
+  version refuse these checkpoints until they are updated. If the new identity
+  was still a member or banned at the last checkpoint, the founder must sign the
+  next one.
 
 ## [1.5.130] - 2026-12-28
 
