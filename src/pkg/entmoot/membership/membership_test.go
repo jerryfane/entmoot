@@ -1769,7 +1769,7 @@ func TestAdminCheckpointNeedsTheFoundersOwnPolicy(t *testing.T) {
 		{"a record dated after the checkpoint", both, record(f.founder, both, checkpointMS+1), nil, false},
 		{"a record of the same time that the checkpoint does not cover", both, record(f.founder, both, checkpointMS), nil, false},
 		{"a record the admin signed", both, record(admin, both, 0), nil, false},
-		{"a changed record", open, &tampered, nil, false},
+		{"a changed record", policy(JoinRuleOpen, adminID, otherID), &tampered, nil, false},
 		{"a record of another kind", kept, &leave, nil, false},
 		{"a record of another group", both, &foreign, nil, false},
 		{"the signer sealing its own demotion", demoting, set(demoting), nil, false},
