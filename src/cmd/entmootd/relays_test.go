@@ -149,10 +149,7 @@ func TestRelayHintsAreFilteredAndBounded(t *testing.T) {
 	for i := 0; i < maxRelayHints+4; i++ {
 		junk = append(junk, "/ip4/198.51.100.7/tcp/"+itoa(5000+i)+"/p2p/12D3KooWPXb5rMPAHKYBc5Cwx9dbDhjm2Dsqwt8gFkGe6kGNCDSp")
 	}
-	filtered, err := validateRelayHints(junk)
-	if err != nil {
-		t.Fatal(err)
-	}
+	filtered := validateRelayHints(junk)
 	if len(filtered) != maxRelayHints {
 		t.Fatalf("filtered = %d hints, want the cap of %d", len(filtered), maxRelayHints)
 	}

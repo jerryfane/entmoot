@@ -248,6 +248,9 @@ func checkDefaultListenPortFallback(t *testing.T, root, binary string, user *sys
 		if !slices.Contains(addresses, bound) {
 			t.Fatalf("%s reports listen addresses %v, want %s", source, addresses, bound)
 		}
+		if slices.Contains(addresses, "/p2p-circuit") {
+			t.Fatalf("%s reports the relay client as a socket: %v", source, addresses)
+		}
 	}
 	human := mustRun("founder", "doctor")
 	for _, line := range []string{"advertised " + founder.Addresses[0] + "\n", "listening " + bound + "\n"} {

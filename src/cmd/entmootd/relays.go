@@ -48,7 +48,7 @@ func loadRelayHints(dataDir string) ([]string, error) {
 	if stored.Version != 1 {
 		return nil, fmt.Errorf("unsupported relay hints version %d", stored.Version)
 	}
-	return validateRelayHints(stored.Relays)
+	return validateRelayHints(stored.Relays), nil
 }
 
 // mergeRelayHints returns relays followed by the ones stored before, so that
@@ -56,8 +56,7 @@ func loadRelayHints(dataDir string) ([]string, error) {
 // stored ones could not be read; the result is then relays alone.
 func mergeRelayHints(dataDir string, relays []string) ([]string, error) {
 	stored, readErr := loadRelayHints(dataDir)
-	merged, err := validateRelayHints(slices.Concat(relays, stored))
-	return merged, errors.Join(readErr, err)
+	return validateRelayHints(slices.Concat(relays, stored)), readErr
 }
 
 // saveRelayHints replaces the adopted relay set, merging with what is already
@@ -81,7 +80,7 @@ func saveRelayHints(dataDir string, relays []string) error {
 // validateRelayHints keeps only well-formed relay multiaddrs that name a peer,
 // bounded by maxRelayHints. Anything else is dropped rather than failing the
 // caller: these are hints, and a joiner with one usable relay should proceed.
-func validateRelayHints(relays []string) ([]string, error) {
+func validateRelayHints(relays []string) []string {
 	out := make([]string, 0, len(relays))
 	seen := make(map[string]struct{}, len(relays))
 	for _, raw := range relays {
@@ -109,5 +108,5 @@ func validateRelayHints(relays []string) ([]string, error) {
 			break
 		}
 	}
-	return out, nil
+	return out
 }

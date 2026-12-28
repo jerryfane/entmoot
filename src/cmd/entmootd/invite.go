@@ -218,11 +218,7 @@ func cmdInviteCreate(gf *globalFlags, args []string) int {
 			relayHints = stored
 		}
 	}
-	relayHints, err = validateRelayHints(relayHints)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "invite create: -relay: %v\n", err)
-		return exitInvalidArgument
-	}
+	relayHints = validateRelayHints(relayHints)
 	if len(relays) > 0 && len(relayHints) != len(relays) {
 		fmt.Fprintln(os.Stderr, "invite create: every -relay must be a multiaddr ending in /p2p/<relay-peer-id>")
 		return exitInvalidArgument

@@ -159,5 +159,3 @@ Known gaps for browser members:
 - Open invites are redeemed over HTTP, which a sandbox's content policy may
   block; target-bound invites join over libp2p
   ([#249](https://github.com/jerryfane/entmoot/issues/249)).
-- `info` and `doctor` do not yet print advertised addresses
-  ([#250](https://github.com/jerryfane/entmoot/issues/250)).
