@@ -152,7 +152,7 @@ func TestFileStoreApplyUpdateSequencesAndClear(t *testing.T) {
 	gid := testGroupID(0x47)
 	standard := Standard()
 	update := NewUpdate(gid, &standard, 1_000, 10)
-	result, err := store.ApplyUpdate(ctx, update)
+	result, err := store.ApplyUpdate(ctx, update, entmoot.MessageID{})
 	if err != nil || !result.Accepted {
 		t.Fatalf("ApplyUpdate accepted/err = %t/%v, want true/nil", result.Accepted, err)
 	}
@@ -175,7 +175,7 @@ func TestFileStoreApplyUpdateSequencesAndClear(t *testing.T) {
 		t.Fatalf("SnapshotUpdate: %v", err)
 	}
 	relaxed := Relaxed()
-	result, err = store.ApplyUpdate(ctx, NewUpdate(gid, &relaxed, 1_100, 11))
+	result, err = store.ApplyUpdate(ctx, NewUpdate(gid, &relaxed, 1_100, 11), entmoot.MessageID{})
 	if err != nil || !result.Accepted {
 		t.Fatalf("newer ApplyUpdate accepted/err = %t/%v, want true/nil", result.Accepted, err)
 	}
@@ -200,7 +200,7 @@ func TestFileStoreApplyUpdateSequencesAndClear(t *testing.T) {
 		t.Fatalf("Sequence after restore = %d/%t/%v, want 10/true/nil", seq, ok, err)
 	}
 
-	result, err = store.ApplyUpdate(ctx, NewUpdate(gid, &relaxed, 1_100, 10))
+	result, err = store.ApplyUpdate(ctx, NewUpdate(gid, &relaxed, 1_100, 10), entmoot.MessageID{})
 	if err != nil || result.Accepted {
 		t.Fatalf("stale ApplyUpdate accepted/err = %t/%v, want false/nil", result.Accepted, err)
 	}
@@ -212,7 +212,7 @@ func TestFileStoreApplyUpdateSequencesAndClear(t *testing.T) {
 		t.Fatalf("policy after stale = %+v ok=%t err=%v, want standard", got, ok, err)
 	}
 
-	result, err = store.ApplyUpdate(ctx, NewUpdate(gid, nil, 1_200, 12))
+	result, err = store.ApplyUpdate(ctx, NewUpdate(gid, nil, 1_200, 12), entmoot.MessageID{})
 	if err != nil || !result.Accepted {
 		t.Fatalf("clear ApplyUpdate accepted/err = %t/%v, want true/nil", result.Accepted, err)
 	}
@@ -221,6 +221,62 @@ func TestFileStoreApplyUpdateSequencesAndClear(t *testing.T) {
 	}
 	if seq, ok, err := store.Sequence(ctx, gid); err != nil || !ok || seq != 12 {
 		t.Fatalf("Sequence after clear = %d/%t/%v, want 12/true/nil", seq, ok, err)
+	}
+}
+
+// Every step opens the store again: the winner must be known after a restart.
+func TestFileStoreSameSequenceEndsWithTheHigherMessageID(t *testing.T) {
+	ctx := context.Background()
+	gid := testGroupID(0x48)
+	standard, relaxed := Standard(), Relaxed()
+	type step struct {
+		policy   *Policy
+		id       byte // 0 is a local override
+		accepted bool
+	}
+	for name, steps := range map[string][]step{
+		"lower id first":         {{&standard, 1, true}, {&relaxed, 2, true}, {&relaxed, 2, false}, {&standard, 1, false}},
+		"higher id first":        {{&relaxed, 2, true}, {&standard, 1, false}, {&relaxed, 2, false}},
+		"clear has the lower id": {{&relaxed, 2, true}, {nil, 1, false}},
+		"message unknown before": {{&standard, 0, true}, {&relaxed, 2, true}, {&standard, 0, false}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			for i, step := range steps {
+				store, err := OpenFileStore(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := store.ApplyUpdate(ctx, NewUpdate(gid, step.policy, 1_000, 10), entmoot.MessageID{step.id})
+				if err != nil || result.Accepted != step.accepted {
+					t.Fatalf("step %d accepted/err = %t/%v, want %t", i, result.Accepted, err, step.accepted)
+				}
+			}
+			store, err := OpenFileStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok, err := store.Get(ctx, gid); err != nil || !ok || got != relaxed {
+				t.Fatalf("policy = %+v ok=%t err=%v, want the one with the higher id", got, ok, err)
+			}
+			// Undoing a later update brings the winner's id back with it.
+			before, err := store.SnapshotUpdate(ctx, gid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplyUpdate(ctx, NewUpdate(gid, nil, 1_100, 11), entmoot.MessageID{9}); err != nil {
+				t.Fatal(err)
+			}
+			if restored, err := store.RestoreUpdateSnapshot(ctx, gid, before, 11); err != nil || !restored {
+				t.Fatalf("restored/err = %t/%v, want true", restored, err)
+			}
+			if result, err := store.ApplyUpdate(ctx, NewUpdate(gid, &standard, 1_000, 10), entmoot.MessageID{1}); err != nil || result.Accepted {
+				t.Fatalf("lower id after the undo accepted/err = %t/%v, want false", result.Accepted, err)
+			}
+			if result, err := store.ApplyUpdate(ctx, NewUpdate(gid, &standard, 1_000, 10), entmoot.MessageID{3}); err != nil || !result.Accepted {
+				t.Fatalf("higher id after the undo accepted/err = %t/%v, want true", result.Accepted, err)
+			}
+		})
 	}
 }
 

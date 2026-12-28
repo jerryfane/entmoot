@@ -271,7 +271,8 @@ peers, and changelog stay aligned.
    publication, live receipt, and history catch-up. It replays stored updates
    at startup before pruning, so upgrading also applies updates previously
    stored without a consumer. Only the founder can update policy; older
-   sequences never replace newer policy or clear operations.
+   sequences never replace newer policy or clear operations. Of two updates with
+   the same sequence, every node keeps the one with the higher message id.
 
    `runtime_applied: true` confirms the requested sequence and policy in the
    local durable store, not delivery to every peer. Check each peer's status;
