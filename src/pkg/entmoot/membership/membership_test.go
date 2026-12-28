@@ -1700,10 +1700,11 @@ func TestAdminCheckpointWithTheFoundersNewerPolicyIsAdopted(t *testing.T) {
 	f.tick(10)
 	narrowed := f.grantAdmin(f.memberID(admin))
 	f.tick(10)
-	current, _ := Project(base, []Record{widened, narrowed})
-	cp, err := SignCheckpoint(admin, f.info(admin), current.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, f.clockMS))
-	if err != nil {
-		t.Fatal(err)
+	signing := mustAdoptedCopy(t, base, []Record{widened, narrowed})
+	t.Cleanup(func() { _ = signing.Close() })
+	cp, signed, err := signing.SignCheckpoint(admin, true)
+	if err != nil || !signed {
+		t.Fatalf("admin checkpoint: signed=%t err=%v", signed, err)
 	}
 	peer := mustAdoptedCopy(t, base, []Record{widened})
 	t.Cleanup(func() { _ = peer.Close() })
@@ -1712,6 +1713,236 @@ func TestAdminCheckpointWithTheFoundersNewerPolicyIsAdopted(t *testing.T) {
 	}
 	if peer.Canonical().ID != cp.ID {
 		t.Fatal("the admin's checkpoint did not become canonical")
+	}
+}
+
+// A delegated admin may seal the founder's policy, not write one: a checkpoint
+// it signs with another policy than the one before needs the founder's own
+// record of exactly that policy, on nodes that never saw a policy record too.
+func TestAdminCheckpointNeedsTheFoundersOwnPolicy(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin, other := mustIdentity(t), mustIdentity(t)
+	f.join(admin)
+	f.join(other)
+	f.tick(10)
+	past := f.grantAdmin(f.memberID(admin), f.memberID(other))
+	f.tick(10)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+
+	policy := func(rule string, admins ...entmoot.MemberID) Policy {
+		return Policy{JoinRule: rule, CheckpointEvery: base.Policy.CheckpointEvery, Admins: SortAdmins(admins)}
+	}
+	record := func(by *keystore.Identity, set Policy, at int64) *Record {
+		rec := f.sign(by, Record{Kind: KindPolicy, Policy: &set, Timestamp: at})
+		return &rec
+	}
+	adminID, otherID := f.memberID(admin), f.memberID(other)
+	kept := base.Policy
+	both := policy(JoinRuleInvite, adminID, otherID)
+	open := policy(JoinRuleOpen, adminID)
+	demoting := policy(JoinRuleInvite, otherID)
+	checkpointMS := f.clockMS + 1_000
+	set := func(p Policy) *Record { return record(f.founder, p, 0) }
+	tampered := cloneRecord(*set(both))
+	tampered.Policy.JoinRule = JoinRuleOpen
+	leave := f.sign(f.founder, Record{Kind: KindLeave})
+	foreign := Record{Kind: KindPolicy, Policy: &both, GroupID: entmoot.GroupID{9}, Actor: f.info(f.founder), Timestamp: f.clockMS}
+	foreign, err := SignRecord(f.founder, foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		sealed   Policy
+		proof    *Record
+		held     []Record
+		accepted bool
+	}{
+		{"unchanged, no record", kept, nil, nil, true},
+		{"another admin, no record", both, nil, nil, false},
+		{"an open group, no record", open, nil, nil, false},
+		{"the founder's record", both, set(both), nil, true},
+		{"the founder's record names the founder too", both, set(policy(JoinRuleInvite, adminID, otherID, f.memberID(f.founder))), nil, true},
+		{"the founder's record of another policy", open, set(both), nil, false},
+		{"a record from before the last checkpoint", both, &past, nil, false},
+		{"a record dated after the checkpoint", both, record(f.founder, both, checkpointMS+1), nil, false},
+		{"a record of the same time that the checkpoint does not cover", both, record(f.founder, both, checkpointMS), nil, false},
+		{"a record the admin signed", both, record(admin, both, 0), nil, false},
+		{"a changed record", policy(JoinRuleOpen, adminID, otherID), &tampered, nil, false},
+		{"a record of another kind", kept, &leave, nil, false},
+		{"a record of another group", both, &foreign, nil, false},
+		{"the signer sealing its own demotion", demoting, set(demoting), nil, false},
+		{"unchanged, but this node holds a newer policy", kept, nil, []Record{*set(both)}, false},
+		{"an older record than this node holds", both, set(both), []Record{*set(open)}, false},
+		{"a newer record than this node holds", open, set(open), []Record{past, *record(f.founder, both, f.clockMS-5)}, true},
+		{"the policy was changed and set back", kept, set(kept), []Record{*record(f.founder, both, f.clockMS-5)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, _ := Project(base, nil)
+			state.Policy = tc.sealed
+			body := state.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, checkpointMS)
+			body.FounderPolicy = tc.proof
+			peer, err := Adopt(t.TempDir(), base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			for _, rec := range tc.held {
+				if _, err := peer.Apply(rec); err != nil && !errors.Is(err, ErrStale) {
+					t.Fatal(err)
+				}
+			}
+			cp, err := SignCheckpoint(admin, f.info(admin), body)
+			if err == nil {
+				_, err = peer.ApplyCheckpoint(cp)
+			}
+			if tc.accepted && (err != nil || !samePolicy(peer.Canonical().Policy, tc.sealed)) {
+				t.Fatalf("refused: %v", err)
+			}
+			if !tc.accepted && !errors.Is(err, entmoot.ErrRosterReject) {
+				t.Fatalf("not refused: %v", err)
+			}
+		})
+	}
+}
+
+// A node that knows the founder's policy only from the founder's checkpoint
+// must not go back to an admin's later sibling with the old one, whatever
+// arrives first and however far the admin's branch reaches.
+func TestFoundersCheckpointOverrulesAnAdminsOldPolicy(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin, other := mustIdentity(t), mustIdentity(t)
+	f.join(admin)
+	f.join(other)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+	f.tick(10)
+	replaced := f.grantAdmin(f.memberID(admin), f.memberID(other))
+	f.tick(10)
+	first := f.grantAdmin(f.memberID(other))
+	sealed := f.signCheckpoint(t)
+	f.tick(10)
+	second := f.grantAdmin(f.memberID(admin), f.memberID(other))
+
+	sign := func(by *keystore.Identity, previous Checkpoint, policy Policy, proof *Record) Checkpoint {
+		t.Helper()
+		f.tick(10)
+		state, _ := Project(previous, nil)
+		state.Policy = policy
+		body := state.Checkpoint(f.groupID, previous.Sequence+1, previous.ID, 0, f.clockMS)
+		body.FounderPolicy = proof
+		cp, err := SignCheckpoint(by, f.info(by), body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+	old := sign(admin, base, base.Policy, nil)
+	longer := sign(admin, old, base.Policy, nil)
+	takenOver := sign(f.founder, longer, base.Policy, nil)
+	between := sign(admin, base, policyOf(replaced, f.memberID(f.founder)), &replaced)
+	newer := sign(admin, base, policyOf(second, f.memberID(f.founder)), &second)
+	afterNewer := sign(admin, newer, newer.Policy, nil)
+	if !coveredBy(sealed, replaced) || !coveredBy(sealed, first) || coveredBy(sealed, second) {
+		t.Fatal("fixture: the founder's checkpoint does not lie between its two policies")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		branch []Checkpoint
+		want   Checkpoint
+	}{
+		{"a later sibling with the old policy", []Checkpoint{old}, sealed},
+		{"a longer branch with the old policy", []Checkpoint{old, longer}, sealed},
+		{"a sibling with a record the founder replaced before sealing", []Checkpoint{between}, sealed},
+		{"a branch the founder signed on top of", []Checkpoint{old, longer, takenOver}, takenOver},
+		{"a sibling with a newer record of the founder", []Checkpoint{newer}, newer},
+		{"a branch that goes on from a newer record", []Checkpoint{newer, afterNewer}, afterNewer},
+	} {
+		for order, checkpoints := range map[string][]Checkpoint{
+			"founder first": append([]Checkpoint{sealed}, tc.branch...),
+			"founder last":  append(slices.Clone(tc.branch), sealed),
+		} {
+			t.Run(tc.name+", "+order, func(t *testing.T) {
+				peer := mustAdoptedCopy(t, base, nil)
+				defer peer.Close()
+				for _, cp := range checkpoints {
+					if _, err := peer.ApplyCheckpoint(cp); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got := peer.Canonical(); got.ID != tc.want.ID {
+					t.Fatalf("canonical is checkpoint %d by the founder=%t, want %d by the founder=%t",
+						got.Sequence, founderSigned(got), tc.want.Sequence, founderSigned(tc.want))
+				}
+			})
+		}
+	}
+}
+
+// An admin whose own branch reaches further than the founder's checkpoint does
+// not go on signing a policy the founder has replaced: no node would follow.
+func TestAdminDoesNotSignAPolicyTheFounderReplaced(t *testing.T) {
+	f := newFixture(t, DefaultPolicy())
+	admin, other := mustIdentity(t), mustIdentity(t)
+	f.join(admin)
+	f.join(other)
+	f.grantAdmin(f.memberID(admin))
+	base := f.signCheckpoint(t)
+	node := mustAdoptedCopy(t, base, nil)
+	t.Cleanup(func() { _ = node.Close() })
+	for range 2 {
+		if _, signed, err := node.SignCheckpoint(admin, true); err != nil || !signed {
+			t.Fatalf("admin checkpoint: signed=%t err=%v", signed, err)
+		}
+	}
+	ahead := node.Canonical()
+
+	f.tick(10)
+	f.grantAdmin(f.memberID(admin), f.memberID(other))
+	sealed := f.signCheckpoint(t)
+	if _, err := node.ApplyCheckpoint(sealed); err != nil {
+		t.Fatal(err)
+	}
+	if sealed.Timestamp <= ahead.Timestamp || node.Canonical().ID != ahead.ID {
+		t.Fatal("fixture: the admin's branch is not ahead of an otherwise newer founder checkpoint")
+	}
+	f.tick(10)
+	join := f.sign(mustIdentity(t), Record{Kind: KindJoin, Invite: new(f.invite(f.founder, nil, 1))})
+	if _, err := node.Apply(join); err != nil {
+		t.Fatal(err)
+	}
+	if _, signed, err := node.SignCheckpoint(admin, true); signed || !errors.Is(err, ErrNotAuthorised) {
+		t.Fatalf("admin checkpoint: signed=%t err=%v, want a refusal", signed, err)
+	}
+	if node.Canonical().ID != ahead.ID {
+		t.Fatal("the refused checkpoint changed the canonical one")
+	}
+}
+
+// Records retired by earlier checkpoints are found by time, also when a late
+// record or a restart brings them in out of order.
+func TestRetiredRecordsAreFoundByTime(t *testing.T) {
+	g := &Group{history: map[entmoot.RosterEntryID]Record{}}
+	at := func(ms int64, id byte) Record { return Record{ID: entmoot.RosterEntryID{id}, Timestamp: ms} }
+	g.retireLocked([]Record{at(30, 3), at(10, 1), at(20, 2)})
+	if got := g.retiredBetweenLocked(10, 20); len(got) != 2 || got[0].ID[0] != 1 || got[1].ID[0] != 2 {
+		t.Fatalf("records from 10 to 20: %v, want 1 and 2", got)
+	}
+	g.retireLocked([]Record{at(40, 4), at(50, 5)})
+	g.retireLocked([]Record{at(20, 6), at(40, 4)})
+	var got []byte
+	for _, rec := range g.retiredBetweenLocked(20, 40) {
+		got = append(got, rec.ID[0])
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []byte{2, 3, 4, 6}) {
+		t.Fatalf("records from 20 to 40: %v, want 2 3 4 6", got)
+	}
+	if got := g.retiredBetweenLocked(51, 60); len(got) != 0 {
+		t.Fatalf("records after the last one: %v", got)
 	}
 }
 
@@ -2103,6 +2334,28 @@ func TestAdminCheckpointNeedsTheFoundersOwnDeparture(t *testing.T) {
 			}
 			if got := peer.IsMemberID(founderID); got == tc.accepted {
 				t.Fatalf("founder is a member = %t", got)
+			}
+		})
+	}
+
+	// A checkpoint that needs no proof carries none: nothing would judge it.
+	for name, by := range map[string]*keystore.Identity{"an admin": admin, "the founder": f.founder} {
+		t.Run("a departure that "+name+" does not need", func(t *testing.T) {
+			state, _ := Project(base, nil)
+			dropped := by == f.founder
+			if dropped {
+				delete(state.Members, founderID)
+			}
+			body := state.Checkpoint(f.groupID, base.Sequence+1, base.ID, 0, checkpointMS)
+			body.FounderDeparture = &leave
+			cp, err := SignCheckpoint(by, f.info(by), body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := mustAdoptedCopy(t, base, nil)
+			defer peer.Close()
+			if _, err := peer.ApplyCheckpoint(cp); !errors.Is(err, entmoot.ErrRosterReject) {
+				t.Fatalf("not refused: %v", err)
 			}
 		})
 	}

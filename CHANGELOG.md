@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because the others refused the one it signed, finds back to the group when it
   synchronizes. Before, it was never offered the checkpoint the others had
   chosen. Only the node itself needs the update.
+- A delegated admin can no longer change the group's policy with a checkpoint,
+  for example to add admins or to open the group. Such a checkpoint must carry
+  the founder's own signed policy. Update all nodes of a group with delegated
+  admins together: older nodes refuse the new checkpoints, and updated nodes
+  refuse a policy change in a checkpoint that an older node signed for an admin.
 
 ## [1.5.130] - 2026-12-28
 

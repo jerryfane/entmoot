@@ -181,10 +181,14 @@ is final, the founder refuses the record as stale, and the member's node
 follows the checkpoint and logs that it differed from the records it held.
 Such a change has to be made again. The founder's own records are the
 exception for a checkpoint an admin signed: a node holding a founder record
-that demotes the signer, or a founder removal, ban, unban or invite revocation,
+that sets the policy, or a founder removal, ban, unban or invite revocation,
 refuses an admin's checkpoint that undoes it, whether the record is still
 pending or already retired, so an admin cannot seal away its own demotion or
-removal.
+removal. An admin that signs before the founder's change reached it is refused
+the same way. Its own node is then on that checkpoint alone, until it
+synchronizes with a node that holds the founder's next checkpoint and moves to
+that one. What only the refused checkpoint contained is lost there.
+
 Expiry is not covered: a join dated
 inside an invite's validity window is still admitted after the invite
 expires, until a later checkpoint covers that window.
@@ -337,7 +341,19 @@ The founder-signed group policy holds:
 - `checkpoint_every`: effective records between checkpoints, default 64.
 - `admins`: the delegated-admin set, at most 16, never containing the founder.
 
-Only the founder signs a `policy` record.
+Only the founder signs a `policy` record. An admin's checkpoint that changes the
+policy must carry the founder's signed record of exactly that policy, and other
+nodes refuse it otherwise. An admin cannot sign the checkpoint that takes away
+its own authority. A node that knows the founder's policy only from a checkpoint
+the founder signed keeps to that one: it does not follow an admin's branch that
+seals another policy after it, unless the founder signed on top of that branch.
+
+Two limits remain, both only for nodes that do not hold the founder's record:
+
+- If the founder changes the policy twice between two checkpoints, an admin's
+  checkpoint can use the first change and omit the second.
+- An admin can date a branch before the founder's checkpoint. If that branch has
+  more checkpoints than the founder's, it is followed with the old policy.
 
 ## Removal, bans, and moderation
 
@@ -356,6 +372,7 @@ is judged against the checkpoint before alone, which has two consequences:
   ban.
 - If the founder moves to an identity that was still a member or banned in the
   checkpoint before, only the founder can sign the next checkpoint.
+
 A `remove` that bans additionally bars the subject from rejoining, and only the
 founder may `unban`.
 

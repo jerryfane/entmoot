@@ -104,6 +104,51 @@ func TestPullTakesTheRecordsOfTheBranchItMovedTo(t *testing.T) {
 	}
 }
 
+// An admin that sealed before it knew of its demotion is refused by the others.
+// Its node must come back to them, although its own checkpoint is the later one.
+func TestPullBringsBackTheNodeOfADemotedAdmin(t *testing.T) {
+	p := newMembershipSyncPair(t)
+	policy := p.group.State().Policy
+	demoted := policy.Clone()
+	policy.Admins = append(policy.Admins, p.clientMemberID)
+	if _, err := p.group.SignRecord(p.founder, membership.Record{Kind: membership.KindPolicy, Policy: &policy}); err != nil {
+		t.Fatal(err)
+	}
+	mustSignCheckpoints(t, p.group, p.founder, 1)
+	client, err := membership.Adopt(t.TempDir(), p.group.Canonical())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	time.Sleep(20 * time.Millisecond)
+	if _, err := p.group.SignRecord(p.founder, membership.Record{Kind: membership.KindPolicy, Policy: &demoted}); err != nil {
+		t.Fatal(err)
+	}
+	mustSignCheckpoints(t, p.group, p.founder, 1)
+	time.Sleep(20 * time.Millisecond)
+	if _, err := client.SignRecord(mustIdentity(t), membership.Record{Kind: membership.KindJoin}); err != nil {
+		t.Fatal(err)
+	}
+	mustSignCheckpoints(t, client, p.member, 1)
+	own, theirs := client.Canonical(), p.group.Canonical()
+	if own.Sequence != theirs.Sequence || own.Timestamp <= theirs.Timestamp {
+		t.Fatal("fixture: the admin's checkpoint is not the later sibling")
+	}
+	if _, err := p.group.ApplyCheckpoint(own); err == nil {
+		t.Fatal("fixture: the group accepts the admin's checkpoint")
+	}
+
+	if _, _, complete, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err != nil || !complete {
+		t.Fatalf("pull: complete %t, %v", complete, err)
+	}
+	if client.Canonical().ID != theirs.ID {
+		t.Fatal("the admin's node stayed on the checkpoint the others refuse")
+	}
+	if len(client.State().Policy.Admins) != 0 {
+		t.Fatal("the demoted admin is still one on its own node")
+	}
+}
+
 // A peer on a branch this node must refuse is not a peer that failed: the
 // founder's daemon seals only after pulls that did not fail.
 func TestPullFromARefusedBranchDoesNotFail(t *testing.T) {
