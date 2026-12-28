@@ -521,20 +521,23 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 	if group == nil {
 		return 0, 0, false, errors.New("libp2p: membership pull requires a local group")
 	}
-	var firstErr error
-	// owed is why this node could not move to the checkpoint the group's rule
-	// chooses, as of the last attempt. It still asks: it can store records, and
-	// so learn of a removal.
-	owed := group.Settle()
+	// A node that cannot move to the checkpoint the group's rule chooses still
+	// asks: it can store records, and so learn of a removal. owed is why it
+	// could not, as of the end of the pull.
+	_ = group.Settle()
+	var firstErr, owed error
 	var cursorTimestamp int64
 	var cursorID entmoot.RosterEntryID
+	// judgedBy is the checkpoint this node was on when it judged the first
+	// record since the cursor was last at the start.
+	var judgedBy entmoot.RosterEntryID
 	followed, branchRead := false, true
 	var branchErr error
 	// follow reads in the branch the peer is on, once per pull, makes a move
-	// still owed, and reports whether this node moved. It then needs the records
-	// that count there: those it got were judged by the checkpoint it was on.
+	// still owed, and reports whether this node moved since judgedBy, by this
+	// pull or a parallel one. It may then have refused records that count now,
+	// so it needs them again from the start.
 	follow := func(response MembershipSyncResponse) (moved bool) {
-		before := group.Canonical().ID
 		if !followed && !group.HasCheckpoint(response.Canonical) {
 			followed = true
 			var adopted int
@@ -543,7 +546,7 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			checkpoints += adopted
 		}
 		owed = group.Settle()
-		if group.Canonical().ID == before {
+		if group.Canonical().ID == judgedBy {
 			return false
 		}
 		cursorTimestamp, cursorID = 0, entmoot.RosterEntryID{}
@@ -608,13 +611,15 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 		if err := applyCheckpoints(ctx, group, response, func(_ membership.Checkpoint, applied bool, applyErr error) {
 			if applied {
 				checkpoints++
-				progressed = true
-				owed = applyErr // stored, so only the move can have failed
+				progressed = true // an error is then only a move still owed
 			} else if applyErr != nil && !unplaced.skip(applyErr) && firstErr == nil {
 				firstErr = applyErr
 			}
 		}); err != nil {
 			return checkpoints, records, false, err
+		}
+		if cursorTimestamp == 0 && cursorID == (entmoot.RosterEntryID{}) {
+			judgedBy = group.Canonical().ID
 		}
 		for _, record := range response.Records {
 			applied, applyErr := group.Apply(record)
@@ -652,6 +657,7 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			cursorID = response.NextID
 		}
 	}
+	owed = group.Settle()
 	return finish(false)
 }
 
