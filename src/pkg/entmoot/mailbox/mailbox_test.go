@@ -3,6 +3,7 @@ package mailbox
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 	"entmoot/pkg/entmoot/store/storetest"
 )
 
-func TestMessagesSinceAndAckCursor(t *testing.T) {
+func TestPullAndAckCursor(t *testing.T) {
 	ctx := context.Background()
 	st := storetest.New(t)
 	gid := groupID(1)
@@ -25,14 +26,14 @@ func TestMessagesSinceAndAckCursor(t *testing.T) {
 	}
 	svc := newTestService(t, st, nil)
 
-	msgs, next, err := svc.MessagesSince(ctx, gid, "ios-1", Cursor{}, 2)
+	page, err := svc.Pull(ctx, gid, "ios-1", 2)
 	if err != nil {
-		t.Fatalf("MessagesSince: %v", err)
+		t.Fatalf("Pull: %v", err)
 	}
-	if len(msgs) != 2 {
-		t.Fatalf("MessagesSince len = %d, want 2", len(msgs))
+	if page.Count != 2 {
+		t.Fatalf("Pull count = %d, want 2", page.Count)
 	}
-	if err := svc.AckCursor(gid, "ios-1", next); err != nil {
+	if err := svc.AckCursor(gid, "ios-1", page.NextCursor); err != nil {
 		t.Fatalf("AckCursor: %v", err)
 	}
 	count, err := svc.UnreadCount(ctx, gid, "ios-1")
@@ -43,19 +44,19 @@ func TestMessagesSinceAndAckCursor(t *testing.T) {
 		t.Fatalf("UnreadCount = %d, want 1", count)
 	}
 
-	msgs, _, err = svc.MessagesSince(ctx, gid, "ios-1", Cursor{}, 0)
+	page, err = svc.Pull(ctx, gid, "ios-1", 0)
 	if err != nil {
-		t.Fatalf("MessagesSince after ack: %v", err)
+		t.Fatalf("Pull after ack: %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].Timestamp != 3 {
-		t.Fatalf("MessagesSince after ack = %+v, want only timestamp 3", msgs)
+	if page.Count != 1 || page.Messages[0].TimestampMS != 3 {
+		t.Fatalf("Pull after ack = %+v, want only timestamp 3", page.Messages)
 	}
 }
 
-func TestMessagesSinceRejectsEmptyClient(t *testing.T) {
+func TestPullRejectsEmptyClient(t *testing.T) {
 	svc := newTestService(t, storetest.New(t), nil)
-	if _, _, err := svc.MessagesSince(context.Background(), groupID(1), "", Cursor{}, 0); err == nil {
-		t.Fatalf("MessagesSince accepted empty client")
+	if _, err := svc.Pull(context.Background(), groupID(1), "", 0); !errors.Is(err, ErrInvalidClient) {
+		t.Fatalf("Pull without a client: %v, want ErrInvalidClient", err)
 	}
 }
 
@@ -383,6 +384,41 @@ func TestMailboxStartsAgainOnAReplacedStore(t *testing.T) {
 	m.wantUnread("first", "second")
 }
 
+// A store restored from a backup keeps its id and gives the numbers after the
+// backup a second time. The cursor's number is then another message's.
+func TestMailboxMissesNothingOnARestoredStore(t *testing.T) {
+	m := newAckedMailbox(t)
+	live, backup := t.TempDir(), t.TempDir()
+	open := func(dir string) {
+		t.Helper()
+		st, err := store.OpenSQLite(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		m.st = st
+		if m.svc, err = NewWithCursorStore(st, m.svc.cursors, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open(live)
+	m.put(messageWithContent(m.gid, 10, "one"))
+	if err := m.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CopyFS(backup, os.DirFS(live)); err != nil {
+		t.Fatal(err)
+	}
+	open(live)
+	three := messageWithContent(m.gid, 30, "three")
+	m.put(messageWithContent(m.gid, 20, "two"), three)
+	m.ack(three)
+
+	open(backup)
+	m.put(messageWithContent(m.gid, 40, "four"), messageWithContent(m.gid, 50, "five"), messageWithContent(m.gid, 60, "six"))
+	m.wantUnread("one", "four", "five", "six")
+}
+
 // raceCursorStore lets another ack in between the read and the write of one.
 type raceCursorStore struct {
 	CursorStore
@@ -434,7 +470,7 @@ func TestAckKeepsALaterAckThatCameInBetween(t *testing.T) {
 
 // Nothing says which of these messages the client has read: the store does not
 // hold the cursor's message, and it numbered all of its own on arrival.
-func TestMessagesSinceStartsAgainWhenTheCursorIsUnknown(t *testing.T) {
+func TestPullStartsAgainWhenTheCursorIsUnknown(t *testing.T) {
 	ctx := context.Background()
 	st := storetest.New(t)
 	gid := groupID(1)
@@ -445,15 +481,18 @@ func TestMessagesSinceStartsAgainWhenTheCursorIsUnknown(t *testing.T) {
 	}
 	svc := newTestService(t, st, nil)
 
-	msgs, next, err := svc.MessagesSince(ctx, gid, "ios-1", Cursor{MessageID: messageID(99), TimestampMS: 2}, 0)
+	if err := svc.AckCursor(gid, "ios-1", Cursor{MessageID: messageID(99), TimestampMS: 2}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := svc.Pull(ctx, gid, "ios-1", 0)
 	if err != nil {
-		t.Fatalf("MessagesSince: %v", err)
+		t.Fatalf("Pull: %v", err)
 	}
-	if len(msgs) != 3 || msgs[0].Timestamp != 1 || msgs[2].Timestamp != 3 {
-		t.Fatalf("MessagesSince = %+v, want all three", msgs)
+	if page.Count != 3 || page.Messages[0].TimestampMS != 1 || page.Messages[2].TimestampMS != 3 {
+		t.Fatalf("Pull = %+v, want all three", page.Messages)
 	}
-	if next.MessageID != msgs[2].ID || next.TimestampMS != msgs[2].Timestamp {
-		t.Fatalf("next cursor = %+v, want last returned message", next)
+	if last := page.Messages[2]; page.NextCursor.MessageID != last.MessageID || page.NextCursor.TimestampMS != last.TimestampMS {
+		t.Fatalf("next cursor = %+v, want last returned message", page.NextCursor)
 	}
 }
 

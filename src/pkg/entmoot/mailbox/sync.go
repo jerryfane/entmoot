@@ -120,7 +120,7 @@ func (s *Service) Pull(ctx context.Context, groupID entmoot.GroupID, clientID st
 	if fetchLimit > 0 {
 		fetchLimit++
 	}
-	arrivals, cursor, err := s.arrivalsSince(ctx, groupID, clientID, Cursor{}, fetchLimit)
+	arrivals, cursor, err := s.unread(ctx, groupID, clientID, fetchLimit)
 	if err != nil {
 		return PullResult{}, err
 	}

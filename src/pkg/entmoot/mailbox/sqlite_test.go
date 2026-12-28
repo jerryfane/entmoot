@@ -7,19 +7,42 @@ import (
 	"testing"
 
 	"entmoot/pkg/entmoot/store"
-	"entmoot/pkg/entmoot/store/storetest"
 )
 
 // A cursor stored before cursors had a number keeps its place.
 func TestCursorOfAnOlderVersionKeepsItsPlace(t *testing.T) {
 	ctx := context.Background()
 	gid, dir := groupID(1), t.TempDir()
-	st := storetest.New(t)
+	st, err := store.OpenSQLite(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := int64(1); i <= 3; i++ {
 		if _, err := st.Put(ctx, gid, message(gid, i)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sql.Open("sqlite", filepath.Join(dir, "groups", gid.DirName(), "messages.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := messages.Exec(`
+DROP TRIGGER messages_arrival_insert;
+DROP TRIGGER messages_arrival_delete;
+DROP TABLE message_arrivals;
+DROP TABLE arrival_store;`); err != nil {
+		t.Fatalf("make it a store of an older version: %v", err)
+	}
+	if err := messages.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = store.OpenSQLite(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
 	read := message(gid, 2)
 	db, err := sql.Open("sqlite", filepath.Join(dir, "mailbox.sqlite"))
 	if err != nil {

@@ -128,6 +128,9 @@ func TestArrivalPosition(t *testing.T) {
 	if _, err := s.GetArrival(context.Background(), gid, entmoot.MessageID{0x99}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetArrival of an unknown message: %v, want ErrNotFound", err)
 	}
+	if n, err := s.PruneBefore(context.Background(), gid, 15); err != nil || n != 1 {
+		t.Fatalf("PruneBefore = %d, %v, want 1", n, err)
+	}
 	number := func(seq int64) ArrivalNumber { return ArrivalNumber{Store: held.Store, Seq: seq} }
 	none, gone := ArrivalNumber{}, entmoot.MessageID{0x99}
 	for _, tc := range []struct {
@@ -140,6 +143,7 @@ func TestArrivalPosition(t *testing.T) {
 		{"its number", number(2), second.ID, 20, 2},
 		{"its number, held under a later one", number(1), second.ID, 20, 1},
 		{"its number, message pruned", number(1), gone, 30, 1},
+		{"a number another message has", number(3), second.ID, 20, 2},
 		{"no number, message held", none, second.ID, 20, 2},
 		{"no number, message pruned: its date again", none, gone, 20, 1},
 		{"no number, message pruned, newest date", none, gone, 40, 3},
@@ -169,6 +173,23 @@ func TestArrivalPositionOfAnOlderCursorIncludesLateMessages(t *testing.T) {
 		t.Fatalf("PruneBefore = %d, %v, want 3", n, err)
 	}
 	wantPosition(t, s, gid, ArrivalNumber{}, entmoot.MessageID{0x99}, 100, 2)
+}
+
+// The same when the cursor's own message is held and came after the upgrade, as
+// an older version that still shares the cursors leaves it.
+func TestArrivalPositionOfAHeldOlderCursorIncludesLateMessages(t *testing.T) {
+	root, gid, author := t.TempDir(), randGroupID(t), testAuthor(1, 0xAA)
+	s, err := OpenSQLite(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putAll(t, s, gid, mkMsg(t, gid, author, 100, "read"))
+	s, _ = upgradeOlderStore(t, s, root, gid)
+	live := mkMsg(t, gid, author, 200, "live")
+	putAll(t, s, gid, mkMsg(t, gid, author, 50, "late"), live)
+	wantPosition(t, s, gid, ArrivalNumber{}, live.ID, 200, 1)
+	// Another store gave the same message the same number, after other messages.
+	wantPosition(t, s, gid, ArrivalNumber{Store: "other", Seq: 3}, live.ID, 200, 1)
 }
 
 // An older version delivered a reply after its parent, whatever the dates.

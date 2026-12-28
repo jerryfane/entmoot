@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 
 	"entmoot/pkg/entmoot"
@@ -194,18 +193,29 @@ func (s *SQLite) ArrivalPosition(ctx context.Context, groupID entmoot.GroupID, n
 	}
 	// The number counts even when the message is held under another one: then it
 	// was pruned and came again, maybe after messages the reader has not seen.
+	// It does not count when another message has it: then this store was restored
+	// from a backup and gave the number a second time.
 	if number.Store == storeID && number.Seq > 0 && number.Seq <= highest {
-		return number.Seq, nil
+		var givenAgain bool
+		if err := db.QueryRowContext(ctx, `
+			SELECT EXISTS (SELECT 1 FROM message_arrivals WHERE seq = ? AND message_id <> ?);`, number.Seq, id[:],
+		).Scan(&givenAgain); err != nil {
+			return 0, fmt.Errorf("store: arrival number: %w", err)
+		}
+		if !givenAgain {
+			return number.Seq, nil
+		}
 	}
-	_, err = s.GetArrival(ctx, groupID, id)
-	if err == nil {
-		return positionInDateOrder(ctx, db, id)
-	}
-	if !errors.Is(err, ErrNotFound) {
+	// What arrived after the upgrade the reader may not have seen, whatever the
+	// date and whether or not its last message is still held.
+	position, held, err := positionInDateOrder(ctx, db, id)
+	if err != nil {
 		return 0, err
 	}
-	// The reader cannot have seen the messages dated later. What arrived after
-	// the upgrade it may not have seen, whatever the date.
+	if held {
+		return min(position, upgradedThrough), nil
+	}
+	// The reader cannot have seen the messages dated later.
 	var first sql.NullInt64
 	if err := db.QueryRowContext(ctx, `
 		SELECT min(a.seq)
@@ -220,13 +230,14 @@ func (s *SQLite) ArrivalPosition(ctx context.Context, groupID entmoot.GroupID, n
 	return min(highest, upgradedThrough), nil
 }
 
-// positionInDateOrder places a reader without a number whose last message is
-// still held. An older version gave it the messages in the order of Range, so
-// it has not seen the ones after id there, whatever their number.
-func positionInDateOrder(ctx context.Context, db *sql.DB, id entmoot.MessageID) (int64, error) {
+// positionInDateOrder places a reader without a number by its last message, and
+// reports whether that is still held. An older version gave it the messages in
+// the order of Range, so it has not seen the ones after id there, whatever their
+// number.
+func positionInDateOrder(ctx context.Context, db *sql.DB, id entmoot.MessageID) (position int64, held bool, err error) {
 	arrivals, err := queryArrivals(ctx, db, `;`)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	messages := make([]entmoot.Message, len(arrivals))
 	seqs := make(map[entmoot.MessageID]int64, len(arrivals))
@@ -234,17 +245,20 @@ func positionInDateOrder(ctx context.Context, db *sql.DB, id entmoot.MessageID) 
 		messages[i] = arrival.Message
 		seqs[arrival.Message.ID] = arrival.Seq
 	}
+	position, held = seqs[id]
+	if !held {
+		return 0, false, nil
+	}
 	ordered, err := topoOrder(messages)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	// 0 if a prune removed the message since the look above: read all again.
-	position, seen := seqs[id], false
+	seen := false
 	for _, message := range ordered {
 		if seen {
 			position = min(position, seqs[message.ID]-1)
 		}
 		seen = seen || message.ID == id
 	}
-	return position, nil
+	return position, true, nil
 }

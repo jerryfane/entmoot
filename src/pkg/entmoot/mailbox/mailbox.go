@@ -70,33 +70,12 @@ func NewWithCursorStore(st Store, cursors CursorStore, sink events.Sink) (*Servi
 	}, nil
 }
 
-// MessagesSince returns the messages that arrived after cursor, in the order
-// they arrived. When cursor is zero, the stored client cursor is used. limit <=
-// 0 means no limit.
-func (s *Service) MessagesSince(ctx context.Context, groupID entmoot.GroupID, clientID string, cursor Cursor, limit int) ([]entmoot.Message, Cursor, error) {
-	arrivals, cursor, err := s.arrivalsSince(ctx, groupID, clientID, cursor, limit)
+// unread returns what arrived after the stored cursor, in the order it arrived,
+// and that cursor. limit <= 0 means no limit.
+func (s *Service) unread(ctx context.Context, groupID entmoot.GroupID, clientID string, limit int) ([]store.Arrival, Cursor, error) {
+	cursor, err := s.CursorContext(ctx, groupID, clientID)
 	if err != nil {
 		return nil, Cursor{}, err
-	}
-	messages := make([]entmoot.Message, len(arrivals))
-	for i, arrival := range arrivals {
-		messages[i] = arrival.Message
-	}
-	return messages, cursorFromArrivals(cursor, arrivals), nil
-}
-
-// arrivalsSince returns what arrived after cursor, or after the stored one when
-// cursor is zero, and the cursor it started from.
-func (s *Service) arrivalsSince(ctx context.Context, groupID entmoot.GroupID, clientID string, cursor Cursor, limit int) ([]store.Arrival, Cursor, error) {
-	if clientID == "" {
-		return nil, Cursor{}, ErrInvalidClient
-	}
-	if cursor == (Cursor{}) {
-		var err error
-		cursor, err = s.CursorContext(ctx, groupID, clientID)
-		if err != nil {
-			return nil, Cursor{}, err
-		}
 	}
 	position, err := s.position(ctx, groupID, cursor)
 	if err != nil {
