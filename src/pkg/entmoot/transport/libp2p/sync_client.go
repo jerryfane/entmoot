@@ -12,6 +12,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/protocol"
 
 	"entmoot/pkg/entmoot"
@@ -90,6 +91,11 @@ func openStream(ctx context.Context, h host.Host, remote peer.AddrInfo, protocol
 	return stream, nil
 }
 
+// redialAddrTTL is how long Redial keeps the addresses it dials. It must differ
+// from libp2p's own lifetimes: after a disconnect libp2p deletes every address
+// that has peerstore.TempAddrTTL, the one Connect gives.
+var redialAddrTTL = peerstore.TempAddrTTL + time.Second
+
 // Redial closes every connection to remote and dials it again, so that both
 // sides open new pubsub streams and announce their subscriptions afresh. A
 // remote it cannot dial has to come back by itself: see ClosedSince.
@@ -97,6 +103,9 @@ func Redial(ctx context.Context, h host.Host, remote peer.AddrInfo) error {
 	if tracked, ok := h.(*identifiedHost); ok {
 		tracked.noteClosed(remote.ID, time.Now())
 	}
+	// libp2p handles the disconnect in the background, so it can delete the
+	// addresses Connect adds before the dial reads them.
+	h.Peerstore().AddAddrs(remote.ID, remote.Addrs, redialAddrTTL)
 	_ = h.Network().ClosePeer(remote.ID)
 	return h.Connect(ctx, remote)
 }

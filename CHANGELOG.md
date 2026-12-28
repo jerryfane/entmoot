@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removal and did not reconnect until it was reloaded.
 - `entmootd join --serve` also serves the groups the node joined before. It
   served only the invited ones and refused the members of all others.
+- Reconnecting to a node can no longer fail with "no addresses" when its address
+  is known only from the invite. This was rare.
 
 ## [1.5.128] - 2026-12-27
 

@@ -97,9 +97,8 @@ func TestDeadConnectionBesideAnother(t *testing.T) {
 					_ = stream.Reset()
 				}
 			}
-			_ = remote.Network().ClosePeer(local.ID())
 			remote.Peerstore().ClearAddrs(local.ID()) // it would dial past the link
-			if err := remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: otherAddrs}); err != nil {
+			if err := Redial(ctx, remote, peer.AddrInfo{ID: local.ID(), Addrs: otherAddrs}); err != nil {
 				t.Fatal(err)
 			}
 			var other network.Conn
@@ -136,8 +135,7 @@ func TestDeadConnectionBesideAnother(t *testing.T) {
 			}
 			if restarted {
 				// The node dials its members again for membership sync.
-				_ = remote.Network().ClosePeer(local.ID())
-				if err := remote.Connect(ctx, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}); err != nil {
+				if err := Redial(ctx, remote, peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}); err != nil {
 					t.Fatal(err)
 				}
 			}
