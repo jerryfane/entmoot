@@ -29,6 +29,7 @@ import (
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/canonical"
 	"entmoot/pkg/entmoot/espnotify"
+	"entmoot/pkg/entmoot/keylock"
 	"entmoot/pkg/entmoot/mailbox"
 	"entmoot/pkg/entmoot/signing"
 	"entmoot/pkg/entmoot/store"
@@ -517,6 +518,11 @@ type Handler struct {
 	// connectSlots bounds concurrent connect roster checks so refused
 	// connects cannot queue ahead of member-device reads.
 	connectSlots chan struct{}
+	// signRequestLocks is held per sign request while it is completed or
+	// rejected, idempotencyLocks per Idempotency-Key while its request runs.
+	// This process is the only one that does either.
+	signRequestLocks keylock.Map
+	idempotencyLocks keylock.Map
 }
 
 // ValidateCredentials is the one rule for a Handler's auth mode and bearer
@@ -1706,6 +1712,7 @@ func (h *Handler) handleCompleteSignRequest(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "bad_request", "signature is required")
 		return
 	}
+	defer h.signRequestLocks.Lock(id)()
 	req, ok, err := h.state.GetSignRequest(r.Context(), id)
 	if err != nil {
 		h.writeSignRequestMutation(w, r, SignRequest{}, err)
@@ -1736,6 +1743,10 @@ func (h *Handler) handleCompleteSignRequest(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "bad_request", "signature must be a base64 Ed25519 signature")
 		return
 	}
+	// A client that hangs up from here on must not leave the request pending
+	// after its operation ran: the retry would run it again. The operations
+	// have time limits of their own.
+	r = r.WithContext(context.WithoutCancel(r.Context()))
 	var publishResult *PublishResult
 	var operationResult json.RawMessage
 	if req.Kind == signRequestKindMessagePublish {
@@ -1764,6 +1775,7 @@ func signRequestRequiresPayloadDigest(kind string) bool {
 }
 
 func (h *Handler) handleRejectSignRequest(w http.ResponseWriter, r *http.Request, id string) {
+	defer h.signRequestLocks.Lock(id)()
 	req, ok, err := h.state.GetSignRequest(r.Context(), id)
 	if err != nil {
 		h.writeSignRequestMutation(w, r, SignRequest{}, err)
@@ -2891,6 +2903,8 @@ func (h *Handler) withIdempotency(w http.ResponseWriter, r *http.Request, routeS
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	requestHash := idempotencyRequestHash(r, body)
+	// A retry that overtakes the first attempt waits for its answer.
+	defer h.idempotencyLocks.Lock(scope + "\x00" + key)()
 	rec, found, err := h.state.GetIdempotencyRecord(r.Context(), scope, key)
 	if err != nil {
 		h.logger.Error("esphttp: idempotency lookup", slog.String("err", err.Error()))
@@ -2913,7 +2927,8 @@ func (h *Handler) withIdempotency(w http.ResponseWriter, r *http.Request, routeS
 		response = []byte("{}")
 	}
 	if status >= http.StatusOK && status < http.StatusMultipleChoices {
-		if err := h.state.SaveIdempotencyRecord(r.Context(), IdempotencyRecord{
+		// Also for a client that hung up: it is the one that will retry.
+		if err := h.state.SaveIdempotencyRecord(context.WithoutCancel(r.Context()), IdempotencyRecord{
 			Scope:       scope,
 			Key:         key,
 			RequestHash: requestHash,

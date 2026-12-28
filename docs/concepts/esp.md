@@ -72,6 +72,13 @@ Clients must not treat `payload` as signing material.
 Mobile clients should use `Idempotency-Key` on mutating ESP requests. This
 lets the app safely retry across flaky mobile networks without creating
 duplicate sign requests or re-completing operations with ambiguous outcomes.
+A retry sent while the first attempt still runs waits for it and gets the same
+answer.
+
+A sign request is completed or rejected once. When two calls race, the second
+waits and gets `409 sign_request_not_pending` if the first one succeeded. Expiry
+is checked before the operation starts; an operation that started in time counts
+as completed, also when the client hung up meanwhile.
 
 For initial timeline rendering, mobile clients can use
 `GET /v1/groups/{group_id}/history`. This returns a bounded latest-message page

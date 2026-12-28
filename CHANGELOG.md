@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   members of the older groups still reach the node through them.
 - A node that already remembers eight relays now keeps the relays of a new invite
   and drops the oldest ones. Before, the new relay could be the one dropped.
+- ESP: a sign request runs its operation only once when it is completed twice at
+  the same time, or again after the client hung up. It could create a second
+  invite. Rejecting it meanwhile no longer overwrites the result.
+- ESP: a retry with the same `Idempotency-Key` that arrives while the first
+  attempt still runs gets its answer instead of running a second time.
 
 ## [1.5.129] - 2026-12-28
 
