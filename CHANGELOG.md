@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version refuse these checkpoints until they are updated. If the new identity
   was still a member or banned at the last checkpoint, the founder must sign the
   next one.
+- A node that is on another checkpoint than the rest of its group, for example
+  because the others refused the one it signed, finds back to the group when it
+  synchronizes. Before, it was never offered the checkpoint the others had
+  chosen. Only the node itself needs the update.
 - A delegated admin can no longer change the group's policy with a checkpoint,
   for example to add admins or to open the group. Such a checkpoint must carry
   the founder's own signed policy. Update all nodes of a group with delegated
@@ -37,9 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuse a policy change in a checkpoint that an older node signed for an admin.
   A node that follows admin checkpoints with an older policy than the one the
   founder sealed goes back to the founder's checkpoint when it is updated, and
-  members admitted since then have to join again. To keep them, the founder
-  signs a checkpoint before the update (`entmootd roster checkpoint`) and then
-  sets the policy again.
+  members admitted since then have to join again, each after moving the group's
+  old store on their node out of the way. To keep them, the founder signs a
+  checkpoint before the update (`entmootd roster checkpoint`) and then sets the
+  policy again. Update a node only after it has that checkpoint.
 
 ## [1.5.130] - 2026-12-28
 

@@ -186,8 +186,9 @@ refuses an admin's checkpoint that undoes it, whether the record is still
 pending or already retired, so an admin cannot seal away its own demotion or
 removal. An admin that signs before the founder's change reached it is refused
 the same way. Its own node, and every node that adopted its checkpoint before
-the founder's change reached it, then stays on that checkpoint, apart from the
-others, and later checkpoints of the founder do not bring it back.
+the founder's change reached it, is then apart from the others, until it
+synchronizes with a node that holds the founder's next checkpoint and moves to
+that one. What only the refused checkpoint contained is lost there.
 
 Expiry is not covered: a join dated
 inside an invite's validity window is still admitted after the invite

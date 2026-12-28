@@ -1252,6 +1252,24 @@ func (g *Group) canonicalChainLocked() iter.Seq[Checkpoint] {
 	}
 }
 
+// CheckpointRef names a checkpoint without its contents.
+type CheckpointRef struct {
+	ID       entmoot.RosterEntryID
+	Sequence uint64
+}
+
+// CanonicalChain names the retained checkpoints that lead to the canonical one,
+// newest first.
+func (g *Group) CanonicalChain() []CheckpointRef {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	var chain []CheckpointRef
+	for cp := range g.canonicalChainLocked() {
+		chain = append(chain, CheckpointRef{cp.ID, cp.Sequence})
+	}
+	return chain
+}
+
 // chainFromLocked returns the canonical chain from a retained checkpoint to the
 // canonical one, oldest first. A checkpoint off that chain stands alone.
 func (g *Group) chainFromLocked(from entmoot.RosterEntryID) []Checkpoint {
