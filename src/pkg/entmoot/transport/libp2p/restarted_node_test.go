@@ -374,7 +374,7 @@ func newUDPLink(t *testing.T, port int) *udpLink {
 			if err != nil {
 				return
 			}
-			if from.Port != port {
+			if from.Port == back.LocalAddr().(*net.UDPAddr).Port {
 				l.drained <- struct{}{}
 				continue
 			}

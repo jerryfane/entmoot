@@ -604,6 +604,10 @@ func fetchMembership(ctx context.Context, h host.Host, remote peer.AddrInfo, gro
 			if firstErr == nil {
 				firstErr = requestErr
 			}
+			// Also say when this node's own store is what fails.
+			if owed = group.Settle(); owed != nil {
+				firstErr = errors.Join(firstErr, owed)
+			}
 			return checkpoints, records, false, firstErr
 		}
 		unplaced.canonical = response.Canonical
