@@ -257,7 +257,7 @@ func readStatus(path string) (Status, bool, error) {
 	} else if err != nil {
 		return Status{}, false, err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?mode=ro")
 	if err != nil {
 		return Status{}, false, err
 	}
@@ -428,7 +428,7 @@ func checkpointSQLiteFiles(root string) error {
 		if !strings.HasSuffix(path, ".sqlite") || filepath.Base(path) == journalName {
 			return nil
 		}
-		db, err := sql.Open("sqlite", "file:"+path+"?mode=rw&_pragma=busy_timeout(5000)")
+		db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?mode=rw&_pragma=busy_timeout(5000)")
 		if err != nil {
 			return err
 		}
@@ -521,7 +521,7 @@ func readRosterSQLite(path string, gid entmoot.GroupID) ([]entmoot.RosterEntry, 
 	} else if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?mode=ro")
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +569,7 @@ func validateMessagesSQLite(path string, gid entmoot.GroupID) error {
 	} else if err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?mode=ro")
 	if err != nil {
 		return err
 	}
@@ -614,7 +614,7 @@ func readLegacyMessageIDs(path string) ([]entmoot.MessageID, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?mode=ro")
 	if err != nil {
 		return nil, err
 	}
@@ -719,7 +719,7 @@ func importLegacyGroups(groups []groupState) error {
 			continue
 		}
 		path := filepath.Join(group.Dir, "roster.sqlite")
-		db, err := sql.Open("sqlite", "file:"+path)
+		db, err := sql.Open("sqlite", sqlitewal.FileURI(path))
 		if err != nil {
 			return err
 		}
@@ -992,7 +992,7 @@ func LoadLegacyHistoryTree(groupDir string, groupID entmoot.GroupID, entries []e
 }
 
 func commitUpgradeEntry(path string, groupID entmoot.GroupID, cp checkpoint) error {
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?mode=rw")
 	if err != nil {
 		return err
 	}
@@ -1203,7 +1203,7 @@ func migrateRoster(path string) error {
 	} else if err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?mode=rw")
 	if err != nil {
 		return err
 	}
@@ -1233,7 +1233,7 @@ func migrateMessages(path string) error {
 	} else if err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?mode=rw")
 	if err != nil {
 		return err
 	}
@@ -1304,7 +1304,7 @@ func migrateESP(path string, mappings *legacyIdentityResolver) error {
 	} else if err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?mode=rw")
 	if err != nil {
 		return err
 	}

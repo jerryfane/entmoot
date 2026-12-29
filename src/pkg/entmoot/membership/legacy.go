@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"entmoot/internal/sqlitewal"
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/canonical"
 )
@@ -61,7 +62,7 @@ func LoadLegacyChain(root string, groupID entmoot.GroupID) (*LegacyChain, error)
 	}
 	q := url.Values{}
 	q.Set("mode", "ro")
-	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?"+q.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("membership: open legacy chain: %w", err)
 	}

@@ -169,7 +169,7 @@ func storeCommitted(path string, groupID entmoot.GroupID) (bool, error) {
 	// Match ordinary store connections: concurrent cold readers can briefly
 	// contend while SQLite opens/checkpoints WAL files. Busy is not absence.
 	q.Add("_pragma", "busy_timeout(100)")
-	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
+	db, err := sql.Open("sqlite", sqlitewal.FileURI(path)+"?"+q.Encode())
 	if err != nil {
 		return false, fmt.Errorf("membership: open sqlite %q: %w", path, err)
 	}
