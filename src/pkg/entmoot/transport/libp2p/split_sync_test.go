@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -207,6 +208,14 @@ func TestFailedMoveToTheOtherBranchIsRetried(t *testing.T) {
 			}
 			if !client.HasCheckpoint(theirs) || client.Canonical().ID == theirs {
 				t.Fatal("fixture: the node should hold the checkpoint and not be on it")
+			}
+			// With no peer to ask, the pull still says that the store fails.
+			p.serverHost.SetStreamHandler(MembershipProtocol, func(s network.Stream) { _ = s.Reset() })
+			if _, _, _, err := FetchMembership(p.ctx, p.clientHost, p.remote, client, p.clientMemberID); err == nil || !strings.Contains(err.Error(), "no move") {
+				t.Fatalf("pull from a peer that does not answer: %v, want the store's error too", err)
+			}
+			if err := p.server.Install(); err != nil {
+				t.Fatal(err)
 			}
 			allowMoves()
 			if next == "sign" {
