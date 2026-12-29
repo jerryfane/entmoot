@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"entmoot/internal/sqlitewal"
 	"entmoot/pkg/entmoot"
 	"entmoot/pkg/entmoot/store"
 
@@ -606,13 +607,7 @@ func openReadOnlySQLite(dbPath string) (db *sql.DB, closeDB func(), err error) {
 			return nil, nil, fmt.Errorf("stat source -shm: %w", err)
 		}
 	}
-	dsn := (&url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(dbPath),
-		RawQuery: q.Encode(),
-	}).String()
-
-	db, err = sql.Open("sqlite", dsn)
+	db, err = sql.Open("sqlite", sqlitewal.FileURI(dbPath)+"?"+q.Encode())
 	if err != nil {
 		removeCopy()
 		return nil, nil, fmt.Errorf("open source sqlite %q: %w", dbPath, err)

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A data folder may have `#`, `?` or `%` in its path. With a `#`, a node wrote
+  its data to another file, which other accounts could read; with `?` or `%` it
+  did not start.
+- When a membership pull fails, the error also says whether the node's own store
+  is failing.
+
 ## [1.5.134] - 2026-12-29
 
 ### Fixed
